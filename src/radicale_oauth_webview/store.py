@@ -1,0 +1,199 @@
+"""SQLite store for per-device app passwords.
+
+Shared by the Radicale auth plugin (verify) and the web app/CLI (create, list,
+revoke). App passwords are long random secrets generated here, so they are
+stored as SHA-256 digests: a slow KDF (bcrypt/argon2) adds nothing against a
+~119-bit secret and would make every CalDAV request expensive.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Iterator, Optional
+
+DEFAULT_DB = "/var/lib/radicale/apppass/apppass.db"
+
+# 31 symbols, no 0/o/1/l/i so passwords are easy to type on a phone.
+ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+GROUPS = 6
+GROUP_LEN = 4  # 24 symbols * log2(31) ~= 119 bits of entropy
+
+# Only write last_used_at when it is older than this (CalDAV sync is chatty).
+LAST_USED_RESOLUTION = 300
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
+MAX_LABEL_LEN = 64
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id           TEXT PRIMARY KEY,
+    username     TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    hash         TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_username
+    ON app_passwords(username);
+CREATE TABLE IF NOT EXISTS user_settings (
+    username   TEXT PRIMARY KEY,
+    timezone   TEXT,
+    week_start INTEGER NOT NULL DEFAULT 6,
+    clock24    INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def db_path() -> str:
+    return os.environ.get("RADICALE_APPPASS_DB", DEFAULT_DB)
+
+
+def normalize(password: str) -> str:
+    """Ignore dashes, spaces and case so users can type it either way."""
+    return password.replace("-", "").replace(" ", "").lower()
+
+
+def digest(password: str) -> str:
+    return hashlib.sha256(normalize(password).encode("utf-8")).hexdigest()
+
+
+def generate_password() -> str:
+    chars = [secrets.choice(ALPHABET) for _ in range(GROUPS * GROUP_LEN)]
+    return "-".join("".join(chars[i:i + GROUP_LEN])
+                    for i in range(0, len(chars), GROUP_LEN))
+
+
+def valid_username(username: str) -> bool:
+    return bool(USERNAME_RE.match(username))
+
+
+@dataclass(frozen=True)
+class AppPassword:
+    id: str
+    username: str
+    label: str
+    created_at: int
+    last_used_at: Optional[int]
+    revoked_at: Optional[int]
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "AppPassword":
+        return cls(row["id"], row["username"], row["label"],
+                   row["created_at"], row["last_used_at"], row["revoked_at"])
+
+
+@dataclass(frozen=True)
+class UserSettings:
+    timezone: Optional[str] = None  # None = use the server default
+    week_start: int = 6             # 0 = Monday ... 6 = Sunday
+    clock24: bool = False
+
+
+class Store:
+    def __init__(self, path: Optional[str] = None) -> None:
+        self.path = path or db_path()
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with self._conn() as c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.executescript(SCHEMA)
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        # One short-lived connection per operation: Radicale and gunicorn are
+        # multi-threaded/multi-process and sqlite connections are not shared.
+        c = sqlite3.connect(self.path, timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA busy_timeout=10000")
+            yield c
+            c.commit()
+        finally:
+            c.close()
+
+    def create(self, username: str, label: str) -> tuple[AppPassword, str]:
+        if not valid_username(username):
+            raise ValueError("invalid username")
+        label = " ".join(label.split())
+        if not label or len(label) > MAX_LABEL_LEN:
+            raise ValueError(f"label must be 1-{MAX_LABEL_LEN} characters")
+        password = generate_password()
+        entry = AppPassword(uuid.uuid4().hex, username, label,
+                            int(time.time()), None, None)
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (entry.id, entry.username, entry.label, digest(password),
+                 entry.created_at))
+        return entry, password
+
+    def list(self, username: Optional[str] = None,
+             include_revoked: bool = False) -> list[AppPassword]:
+        query = "SELECT * FROM app_passwords WHERE 1=1"
+        params: list = []
+        if username is not None:
+            query += " AND username = ?"
+            params.append(username)
+        if not include_revoked:
+            query += " AND revoked_at IS NULL"
+        query += " ORDER BY created_at DESC"
+        with self._conn() as c:
+            return [AppPassword.from_row(r) for r in c.execute(query, params)]
+
+    def revoke(self, entry_id: str, username: Optional[str] = None) -> bool:
+        """Revoke by id; when ``username`` is given it must own the entry."""
+        query = ("UPDATE app_passwords SET revoked_at = ?"
+                 " WHERE id = ? AND revoked_at IS NULL")
+        params: list = [int(time.time()), entry_id]
+        if username is not None:
+            query += " AND username = ?"
+            params.append(username)
+        with self._conn() as c:
+            return c.execute(query, params).rowcount == 1
+
+    def get_settings(self, username: str) -> UserSettings:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM user_settings WHERE username = ?",
+                            (username,)).fetchone()
+        if row is None:
+            return UserSettings()
+        return UserSettings(row["timezone"], row["week_start"], bool(row["clock24"]))
+
+    def save_settings(self, username: str, settings: UserSettings) -> None:
+        if settings.week_start not in range(7):
+            raise ValueError("invalid week start")
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO user_settings (username, timezone, week_start, clock24)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET"
+                " timezone = excluded.timezone, week_start = excluded.week_start,"
+                " clock24 = excluded.clock24",
+                (username, settings.timezone, settings.week_start, int(settings.clock24)))
+
+    def verify(self, username: str, password: str) -> bool:
+        if not username or not password:
+            return False
+        now = int(time.time())
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id, username, last_used_at FROM app_passwords"
+                " WHERE hash = ? AND revoked_at IS NULL",
+                (digest(password),)).fetchone()
+            if row is None or row["username"] != username:
+                return False
+            last = row["last_used_at"]
+            if last is None or now - last >= LAST_USED_RESOLUTION:
+                c.execute("UPDATE app_passwords SET last_used_at = ? WHERE id = ?",
+                          (now, row["id"]))
+        return True

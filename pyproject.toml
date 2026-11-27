@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "radicale-oauth-webview"
+dynamic = ["version"]
+description = "Radicale auth plugin with per-device app passwords, plus an OIDC-protected web calendar"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["radicale", "caldav", "carddav", "oidc", "oauth2", "app-passwords", "calendar"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Framework :: Flask",
+    "Topic :: Office/Business :: Scheduling",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# The Radicale plugin needs nothing beyond Radicale itself.
+web = [
+    "flask>=3.0",
+    "authlib>=1.3",
+    "requests>=2.31",
+    "gunicorn>=22",
+    "icalendar>=6.0",
+    "recurring-ical-events>=3.3",
+    "defusedxml>=0.7",
+    "tzdata",
+]
+test = ["pytest>=8", "radicale>=3.5", "radicale-oauth-webview[web]"]
+
+[project.urls]
+Source = "https://github.com/hometinker12/radicale-oauth-webview"
+Issues = "https://github.com/hometinker12/radicale-oauth-webview/issues"
+
+[project.scripts]
+radicale-apppass = "radicale_oauth_webview.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "radicale_oauth_webview.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"radicale_oauth_webview.web" = ["templates/*.html", "static/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
