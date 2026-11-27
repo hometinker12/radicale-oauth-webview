@@ -1,2 +1,211 @@
 # radicale-oauth-webview
-Authentication plugin for Radicale with support for app passwords, includes a web interface to view calendar/lists and setup app passwords.
+
+Authentication plugin for [Radicale](https://radicale.org) with per-device **app passwords**,
+plus a small **web calendar** behind OpenID Connect (OAuth) sign-in where users view their
+calendars and tasks, manage collections, and create app passwords for their phones.
+
+```
+browser ──OIDC sign-in──► reverse proxy ──► web        calendar.example.com
+                                             │  calendar, agenda, tasks, settings
+                                             │  internal network, signed per-user credential
+                                             ▼
+phones ──app password───► reverse proxy ──► radicale   dav.example.com (CalDAV/CardDAV)
+(DAVx⁵, iOS, Thunderbird)                    │  owner_only rights
+                                             ▼
+                              data/collections   data/apppass/apppass.db
+```
+
+**Why:** CalDAV/CardDAV clients only speak HTTP Basic auth, so they can't do an OAuth
+redirect or MFA. This project keeps your identity provider (Authentik, Keycloak, Authelia, …)
+in charge of who gets in, and gives each device its own random, revocable password.
+
+## Features
+
+- **Web calendar**: month and agenda views, event details, recurring events and
+  timezones handled, color per calendar, task lists with due dates and overdue flags.
+  Works on phones. No JavaScript.
+- **Settings**: create, rename, recolor and delete calendars, task lists and address books;
+  create and revoke app passwords with "last synced" times; timezone, week start, 12/24-hour clock.
+- **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
+  No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
+- **Admin CLI** for creating and revoking app passwords without the web app.
+
+Event and task editing happens in your calendar apps; the web view is read-only for now.
+
+## Security model
+
+- **App passwords**: 24 random characters (~119 bits), shown once, stored as SHA-256
+  digests (a slow hash adds nothing at that entropy and would make every sync request
+  expensive), bound to one username, revocable per device.
+- **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
+  computed per request, never stored or sent to a browser, valid only for that user.
+  Radicale's `owner_only` rights still apply.
+- **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
+  names and unverified emails; optional group allow-list; CSRF token on every POST;
+  `Secure`/`HttpOnly`/`SameSite=Lax` session cookie; strict CSP with no scripts;
+  `no-store` caching. Deleting a collection requires typing its name.
+- **Containers**: non-root, read-only root filesystem, all capabilities dropped,
+  `no-new-privileges`, no published ports. Radicale's built-in web UI is disabled.
+- **If the identity provider is down**, phones keep syncing; only the web app is unavailable.
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## Quick start (Docker Compose)
+
+Requires Docker with Compose, a reverse proxy that terminates TLS (examples use Traefik),
+and an OIDC provider.
+
+1. **Clone** this repo on the Docker host.
+2. **Create an OIDC client** at your identity provider: confidential client, redirect URI
+   `https://calendar.example.com/callback`, scopes `openid profile email` (plus a groups
+   claim if you use `OIDC_ALLOWED_GROUPS`).
+3. **Initialize**: `sh scripts/init.sh` creates `shared.env` and `web.env` with fresh secrets
+   and a `data/` folder owned by uid 1000 (the user both containers run as).
+4. **Edit `web.env`**: set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and
+   `RADICALE_URL`. See [Configuration](#configuration).
+5. **Network**: both containers join an external Docker network named `proxy` (override with
+   `PROXY_NETWORK` in `.env`, see `.env.example`). It must be the network your proxy is on.
+6. **Start**: `docker compose up -d --build`
+7. **Route** two hostnames through your proxy (below), open `https://calendar.example.com`,
+   sign in, create a calendar in **Settings**, then an app password for each device.
+
+### Traefik example (file provider)
+
+The containers are reachable on the proxy network as `rowv-web:8000` and
+`rowv-radicale:5232`.
+
+```yaml
+http:
+  routers:
+    rowv-web:
+      rule: Host(`calendar.example.com`)
+      entryPoints: [websecure]
+      service: rowv-web
+      middlewares: [rowv-ratelimit]
+      tls: { certResolver: myresolver }
+    rowv-dav:
+      rule: Host(`dav.example.com`)
+      entryPoints: [websecure]
+      service: rowv-dav
+      middlewares: [rowv-ratelimit, rowv-strip-auth-headers]
+      tls: { certResolver: myresolver }
+  middlewares:
+    rowv-ratelimit:
+      rateLimit: { average: 20, burst: 50 }
+    rowv-strip-auth-headers:
+      headers:
+        customRequestHeaders:
+          X-Remote-User: ""
+          X-Remote-Addr: ""
+          X-Script-Name: ""
+  services:
+    rowv-web:
+      loadBalancer: { servers: [ { url: "http://rowv-web:8000" } ] }
+    rowv-dav:
+      loadBalancer: { servers: [ { url: "http://rowv-radicale:5232" } ] }
+```
+
+Add HTTP→HTTPS redirects as your setup requires. Any reverse proxy works the same way:
+one host to the web container, one to Radicale.
+
+**Single hostname instead?** Uncomment `script_name = /dav` in `config/radicale/config`,
+set `RADICALE_URL=https://calendar.example.com/dav/`, and route
+``Host(`calendar.example.com`) && (Path(`/dav`) || PathPrefix(`/dav/`))`` to Radicale. Clients
+that skip `/.well-known` discovery then need `/dav/` typed in, so two hostnames is the default.
+
+## Connecting devices
+
+Create an app password in **Settings → Devices**, then:
+
+- **Android**: [DAVx⁵](https://www.davx5.com/) → **+** → *Login with URL and user name* →
+  base URL `https://dav.example.com/`, your user name, the app password. Calendars and tasks
+  then appear in any calendar or tasks app (Fossify Calendar, Etar, jtx Board, Tasks.org, …).
+- **iOS / macOS**: Settings → Calendar → Accounts → Add Account → Other → CalDAV account.
+- **Thunderbird**: New Calendar → On the Network → `https://dav.example.com/`.
+
+If a client is given the web address instead, `/.well-known/caldav` there redirects to `RADICALE_URL`.
+
+## Configuration
+
+### `web.env` (web container)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WEB_SECRET_KEY` | *required* | Signs session cookies (generated by `init.sh`). |
+| `OIDC_ISSUER` | *required* | Issuer URL; `/.well-known/openid-configuration` is appended. |
+| `OIDC_CLIENT_ID` | *required* | OIDC client ID. |
+| `OIDC_CLIENT_SECRET` | | Client secret (confidential clients). |
+| `OIDC_SCOPES` | `openid profile email` | Requested scopes. |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username (`email` requires `email_verified`). |
+| `OIDC_ALLOWED_GROUPS` | | Comma-separated; if set, the user must be in one of them. |
+| `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
+| `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
+| `RADICALE_URL` | | Public DAV URL shown for device setup and used by the `/.well-known` redirect. |
+| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale (set in `compose.yaml`). |
+| `DEFAULT_TIMEZONE` | `UTC` | Until a user picks one in Settings. |
+| `SITE_NAME` | `Radicale` | Header and tab title. |
+| `WEB_INSECURE_COOKIES` | `false` | Allow cookies over plain HTTP. Local testing only. |
+
+### `shared.env` (both containers)
+
+| Variable | Description |
+| --- | --- |
+| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user. |
+
+### Radicale
+
+`config/radicale/config` is mounted read-only. The plugin reads `RADICALE_APPPASS_DB` and
+`RADICALE_APPPASS_SERVICE_SECRET` from the environment because Radicale rejects unknown
+config options. To use the plugin in an existing Radicale install:
+
+```ini
+[auth]
+type = radicale_oauth_webview.auth
+lc_username = True
+```
+
+## Admin CLI
+
+```sh
+docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
+docker compose exec radicale /app/bin/radicale-apppass list
+docker compose exec radicale /app/bin/radicale-apppass revoke <id>
+```
+
+Use it to bootstrap, or as a break-glass when the identity provider is unavailable.
+
+## Backups
+
+Back up `data/` (calendars, contacts and the app password database) and the env files.
+
+## Container images
+
+Two images are built from this repo:
+
+| Image | Dockerfile | Contents |
+| --- | --- | --- |
+| `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
+| `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
+
+Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels; the Radicale
+image also takes `RADICALE_TAG` to pin the upstream version. `compose.yaml` builds locally
+unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
+
+## Development
+
+```sh
+python -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -e ".[test]"
+pytest
+```
+
+The tests run the plugin and the web app against a real Radicale over HTTP (OIDC is mocked):
+collection management, cross-user isolation, recurrence and timezone handling, CSRF,
+escaping, credential forgery and revocation.
+
+## Roadmap
+
+- Create/edit events and complete tasks from the web view
+- Week and day views
+- Sharing calendars between users
