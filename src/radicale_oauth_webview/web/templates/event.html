@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ e.summary }}{% endblock %}
+{% block content %}
+<p><a href="{{ back }}">‹ Back to calendar</a></p>
+<section class="card">
+  <h1>{{ e.summary }}</h1>
+  <dl class="details">
+    <dt>When</dt><dd>{{ when_text }}{% if e.recurring %} <span class="badge">Repeats</span>{% endif %}</dd>
+    <dt>Calendar</dt><dd><span class="dot {{ coll.css }}"></span>{{ coll.name }}</dd>
+    {% if e.location %}<dt>Where</dt><dd>{{ e.location }}</dd>{% endif %}
+    {% if e.url %}<dt>Link</dt><dd class="wrap">{{ e.url }}</dd>{% endif %}
+  </dl>
+  {% if e.description %}<div class="description">{{ e.description }}</div>{% endif %}
+</section>
+{% endblock %}

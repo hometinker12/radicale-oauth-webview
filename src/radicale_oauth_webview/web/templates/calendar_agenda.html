@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Agenda{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <a class="button ghost" href="{{ url_for('agenda', start=prev) }}" aria-label="Earlier">‹</a>
+  <a class="button ghost" href="{{ url_for('agenda', start=next) }}" aria-label="Later">›</a>
+  <h1>{{ first | date }} – {{ last | date }}</h1>
+  <a class="button ghost" href="{{ url_for('agenda') }}">Today</a>
+  <span class="spacer"></span>
+  <div class="segmented">
+    <a href="{{ url_for('calendar', month=first.strftime('%Y-%m')) }}">Month</a>
+    <a href="{{ url_for('agenda') }}" aria-current="page">Agenda</a>
+  </div>
+</div>
+{% include "_legend.html" %}
+{% if days %}
+<ol class="agenda">
+  {% for day, events in days %}
+  <li>
+    <h2 class="{% if day == today %}today{% endif %}">{{ day | date }}</h2>
+    <ul>
+      {% for e in events %}
+      <li>
+        <a class="row {{ e.collection.css }}" href="{{ event_url(e) }}">
+          <span class="dot {{ e.collection.css }}"></span>
+          <span class="time">{% if e.all_day %}All day{% else %}{{ e.start | clock }}{% endif %}</span>
+          <span class="what">{{ e.summary }}{% if e.location %} <span class="muted">· {{ e.location }}</span>{% endif %}</span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+  </li>
+  {% endfor %}
+</ol>
+{% elif calendars %}
+<p class="empty">Nothing scheduled in these 60 days.</p>
+{% endif %}
+{% endblock %}

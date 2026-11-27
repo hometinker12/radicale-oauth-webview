@@ -1,0 +1,509 @@
+"""Web calendar for Radicale: OIDC sign-in, calendar/task views, settings.
+
+Configuration (environment variables):
+
+  WEB_SECRET_KEY                   required, signs session cookies
+  RADICALE_APPPASS_SERVICE_SECRET  required, shared with the Radicale plugin
+  OIDC_ISSUER                      required, e.g. https://auth.example.com/application/o/calendar/
+  OIDC_CLIENT_ID                   required
+  OIDC_CLIENT_SECRET               required for confidential clients
+  OIDC_USERNAME_CLAIM              default: preferred_username
+  OIDC_GROUPS_CLAIM                default: groups
+  OIDC_ALLOWED_GROUPS              comma-separated; if set, user must be in one
+  OIDC_SCOPES                      default: "openid profile email"
+  LOWERCASE_USERNAMES              default: true (pair with Radicale lc_username = True)
+  RADICALE_INTERNAL_URL            default: http://radicale:5232
+  RADICALE_URL                     public DAV URL shown for DAVx5 setup
+  DEFAULT_TIMEZONE                 default: UTC
+  RADICALE_APPPASS_DB              SQLite path shared with the Radicale plugin
+  SITE_NAME                        shown in the header and tab title (default: Radicale)
+  WEB_INSECURE_COOKIES             set to 1 only for local http testing
+"""
+
+from __future__ import annotations
+
+import functools
+import hmac
+import os
+import re
+import secrets
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Mapping, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+
+from authlib.integrations.flask_client import OAuth
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+                   request, session, url_for)
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+from radicale_oauth_webview import service
+from radicale_oauth_webview.web import calview
+from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError
+from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
+
+MAX_COLLECTION_NAME = 80
+_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _required(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"environment variable {name} is required")
+    return value
+
+
+def config_from_env() -> dict:
+    return dict(
+        SECRET_KEY=_required("WEB_SECRET_KEY"),
+        SERVICE_SECRET=_required("RADICALE_APPPASS_SERVICE_SECRET"),
+        OIDC_ISSUER=_required("OIDC_ISSUER"),
+        OIDC_CLIENT_ID=_required("OIDC_CLIENT_ID"),
+        OIDC_CLIENT_SECRET=os.environ.get("OIDC_CLIENT_SECRET", ""),
+        OIDC_SCOPES=os.environ.get("OIDC_SCOPES", "openid profile email"),
+        USERNAME_CLAIM=os.environ.get("OIDC_USERNAME_CLAIM", "preferred_username"),
+        GROUPS_CLAIM=os.environ.get("OIDC_GROUPS_CLAIM", "groups"),
+        ALLOWED_GROUPS={g.strip() for g in
+                        os.environ.get("OIDC_ALLOWED_GROUPS", "").split(",") if g.strip()},
+        LOWERCASE_USERNAMES=_env_bool("LOWERCASE_USERNAMES", True),
+        RADICALE_INTERNAL_URL=os.environ.get("RADICALE_INTERNAL_URL", "http://radicale:5232"),
+        RADICALE_URL=os.environ.get("RADICALE_URL", ""),
+        DEFAULT_TIMEZONE=os.environ.get("DEFAULT_TIMEZONE", "UTC"),
+        SITE_NAME=os.environ.get("SITE_NAME", "Radicale").strip() or "Radicale",
+        DB_PATH=None,
+        SESSION_COOKIE_SECURE=not _env_bool("WEB_INSECURE_COOKIES", False),
+    )
+
+
+def username_from_claims(claims: Mapping[str, Any], cfg: Mapping[str, Any]) -> Optional[str]:
+    """Map verified OIDC claims to a Radicale username, or None to deny."""
+    claim = cfg["USERNAME_CLAIM"]
+    username = claims.get(claim)
+    if not isinstance(username, str):
+        return None
+    if claim == "email" and claims.get("email_verified") is not True:
+        return None
+    if cfg["LOWERCASE_USERNAMES"]:
+        username = username.lower()
+    if not valid_username(username):
+        return None
+    allowed = cfg["ALLOWED_GROUPS"]
+    if allowed:
+        groups = claims.get(cfg["GROUPS_CLAIM"]) or []
+        if isinstance(groups, str):
+            groups = [groups]
+        if not allowed.intersection(groups):
+            return None
+    return username
+
+
+def _zone(name: Optional[str], fallback: str) -> ZoneInfo:
+    for candidate in (name, fallback, "UTC"):
+        if candidate:
+            try:
+                return ZoneInfo(candidate)
+            except (ZoneInfoNotFoundError, ValueError):
+                continue
+    return ZoneInfo("UTC")
+
+
+def fmt_clock(value: Any, clock24: bool) -> str:
+    if not isinstance(value, datetime):
+        return ""
+    if clock24:
+        return f"{value:%H:%M}"
+    hour = value.hour % 12 or 12
+    suffix = "am" if value.hour < 12 else "pm"
+    return f"{hour}{'' if value.minute == 0 else f':{value.minute:02d}'}{suffix}"
+
+
+def fmt_date(value: Any) -> str:
+    if isinstance(value, datetime):
+        value = value.date()
+    if not isinstance(value, date):
+        return ""
+    return f"{value:%a}, {value:%b} {value.day}, {value.year}"
+
+
+def fmt_range(start: Any, end: Any, all_day: bool, clock24: bool) -> str:
+    if all_day:
+        last = end - timedelta(days=1)
+        if last <= start:
+            return f"{fmt_date(start)} · all day"
+        return f"{fmt_date(start)} – {fmt_date(last)} · all day"
+    if start.date() == end.date():
+        if start == end:
+            return f"{fmt_date(start)} · {fmt_clock(start, clock24)}"
+        return f"{fmt_date(start)} · {fmt_clock(start, clock24)} – {fmt_clock(end, clock24)}"
+    return (f"{fmt_date(start)} {fmt_clock(start, clock24)} – "
+            f"{fmt_date(end)} {fmt_clock(end, clock24)}")
+
+
+def create_app(test_config: Optional[dict] = None) -> Flask:
+    app = Flask(__name__)
+    app.config.update(config_from_env() if test_config is None else test_config)
+    if len(app.config["SERVICE_SECRET"]) < service.MIN_SECRET_LEN:
+        raise RuntimeError("RADICALE_APPPASS_SERVICE_SECRET is too short")
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_NAME="cal_session",
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    )
+    # Trust one proxy hop (Traefik) for scheme/host so redirect URIs are https.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
+
+    store = Store(app.config.get("DB_PATH"))
+    timezones = sorted(available_timezones())
+
+    oauth = OAuth(app)
+    issuer = app.config["OIDC_ISSUER"].rstrip("/")
+    app.extensions["oidc_client"] = oauth.register(
+        "oidc",
+        client_id=app.config["OIDC_CLIENT_ID"],
+        client_secret=app.config["OIDC_CLIENT_SECRET"] or None,
+        server_metadata_url=issuer + "/.well-known/openid-configuration",
+        client_kwargs={"scope": app.config["OIDC_SCOPES"], "code_challenge_method": "S256"},
+    )
+
+    def oidc():
+        return app.extensions["oidc_client"]
+
+    # -- request helpers -------------------------------------------------------
+
+    def user() -> str:
+        return session["user"]
+
+    def dav() -> DavClient:
+        u = user()
+        return DavClient(app.config["RADICALE_INTERNAL_URL"], u,
+                         service.service_password(app.config["SERVICE_SECRET"], u))
+
+    def prefs() -> UserSettings:
+        if "prefs" not in g:
+            g.prefs = store.get_settings(user())
+        return g.prefs
+
+    def tz() -> ZoneInfo:
+        return _zone(prefs().timezone, app.config["DEFAULT_TIMEZONE"])
+
+    def login_required(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            if not session.get("user"):
+                if request.method == "GET":
+                    return redirect(url_for("index"))
+                abort(401)
+            return view(*args, **kwargs)
+        return wrapper
+
+    def collection_or_404(client: DavClient, collection_id: str):
+        coll = client.get_collection(collection_id)
+        if coll is None:
+            abort(404)
+        return coll
+
+    @app.before_request
+    def csrf_protect():
+        if request.method == "POST":
+            sent = request.form.get("csrf", "")
+            expected = session.get("csrf", "")
+            if not expected or not hmac.compare_digest(sent, expected):
+                abort(400, "Your session expired. Go back, reload the page and try again.")
+
+    @app.context_processor
+    def template_globals():
+        signed_in = bool(session.get("user"))
+        return {
+            "user": session.get("user"),
+            "csrf": session.get("csrf", ""),
+            "clock24": prefs().clock24 if signed_in else False,
+            "site_name": app.config.get("SITE_NAME", "Radicale"),
+        }
+
+    app.add_template_filter(fmt_date, "date")
+    app.add_template_filter(lambda v: fmt_clock(v, g.prefs.clock24 if "prefs" in g else False), "clock")
+
+    @app.template_filter("ts")
+    def ts(value: Optional[int]) -> str:
+        if value is None:
+            return "never"
+        when = datetime.fromtimestamp(value, timezone.utc)
+        if session.get("user"):
+            when = when.astimezone(tz())
+            return f"{fmt_date(when)} {fmt_clock(when, prefs().clock24)}"
+        return f"{when:%Y-%m-%d %H:%M} UTC"
+
+    @app.template_global()
+    def when(e) -> str:
+        return fmt_range(e.start, e.end, e.all_day, prefs().clock24)
+
+    @app.template_global()
+    def event_url(e) -> str:
+        start = e.start.isoformat()
+        return url_for("event", c=e.collection.id, i=e.item, start=start)
+
+    @app.after_request
+    def security_headers(resp: Response):
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; img-src 'self'; "
+            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.errorhandler(DavError)
+    def dav_error(e: DavError):
+        app.logger.error("calendar server error: %s", e)
+        return render_template("error.html", title="Calendar server unavailable",
+                               message="The calendar server didn't respond correctly. "
+                                       "Try again in a moment."), 502
+
+    for code, title in ((400, "Bad request"), (401, "Not signed in"),
+                        (403, "Access denied"), (404, "Not found")):
+        def handler(e, code=code, title=title):
+            msg = getattr(e, "description", "") or title
+            return render_template("error.html", title=title, message=msg), code
+        app.register_error_handler(code, handler)
+
+    # -- auth --------------------------------------------------------------------
+
+    @app.get("/healthz")
+    def healthz():
+        return "ok"
+
+    # A DAV client pointed at the web host looks here (RFC 6764): send it to Radicale.
+    @app.route("/.well-known/caldav", methods=["GET", "HEAD", "PROPFIND"])
+    @app.route("/.well-known/carddav", methods=["GET", "HEAD", "PROPFIND"])
+    def well_known():
+        if not app.config["RADICALE_URL"]:
+            abort(404)
+        return redirect(app.config["RADICALE_URL"], code=301)
+
+    @app.get("/")
+    def index():
+        if session.get("user"):
+            return redirect(url_for("calendar"))
+        return render_template("login.html")
+
+    @app.get("/login")
+    def login():
+        return oidc().authorize_redirect(url_for("callback", _external=True))
+
+    @app.get("/callback")
+    def callback():
+        token = oidc().authorize_access_token()  # validates state, nonce, PKCE, id_token
+        claims = dict(token.get("userinfo") or {})
+        needs_more = (app.config["USERNAME_CLAIM"] not in claims or
+                      (app.config["ALLOWED_GROUPS"] and app.config["GROUPS_CLAIM"] not in claims))
+        if needs_more:
+            claims.update(oidc().userinfo(token=token))
+        username = username_from_claims(claims, app.config)
+        if not username:
+            abort(403, "Your account isn't allowed to use this calendar.")
+        session.clear()
+        session.permanent = True
+        session["user"] = username
+        session["csrf"] = secrets.token_urlsafe(32)
+        return redirect(url_for("calendar"))
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("index"))
+
+    # -- calendar views ------------------------------------------------------------
+
+    @app.get("/collections.css")
+    @login_required
+    def collections_css():
+        lines = [f".{c.css}{{--cal:{c.color}}}" for c in dav().list_collections()]
+        return Response("\n".join(lines) + "\n", mimetype="text/css")
+
+    def _load_events(client: DavClient, colls, start: datetime, end: datetime):
+        events = []
+        for c in colls:
+            events += calview.expand_events(client.events(c, start, end), c, start, end, tz())
+        return events
+
+    @app.get("/calendar")
+    @login_required
+    def calendar():
+        zone = tz()
+        today = datetime.now(zone).date()
+        m = _MONTH_RE.match(request.args.get("month", ""))
+        year, month = (int(m.group(1)), int(m.group(2))) if m else (today.year, today.month)
+        if not (1 <= month <= 12 and 1900 <= year <= 2200):
+            year, month = today.year, today.month
+        week_start = prefs().week_start
+        grid_start, grid_end = calview.month_bounds(year, month, week_start)
+        client = dav()
+        colls = client.list_collections()
+        cals = [c for c in colls if c.events]
+        events = _load_events(client, cals, datetime.combine(grid_start, time(), zone),
+                              datetime.combine(grid_end, time(), zone))
+        prev_m = date(year, month, 1) - timedelta(days=1)
+        next_m = date(year, month, 28) + timedelta(days=7)
+        return render_template(
+            "calendar_month.html", nav="calendar", calendars=cals,
+            weeks=calview.build_month(year, month, week_start, events, today),
+            headers=calview.weekday_headers(week_start),
+            title=f"{date(year, month, 1):%B %Y}",
+            prev=f"{prev_m:%Y-%m}", next=f"{next_m:%Y-%m}")
+
+    @app.get("/agenda")
+    @login_required
+    def agenda():
+        zone = tz()
+        today = datetime.now(zone).date()
+        try:
+            first = date.fromisoformat(request.args.get("start", ""))
+        except ValueError:
+            first = today
+        last = first + timedelta(days=59)
+        client = dav()
+        cals = [c for c in client.list_collections() if c.events]
+        events = _load_events(client, cals, datetime.combine(first, time(), zone),
+                              datetime.combine(last + timedelta(days=1), time(), zone))
+        return render_template(
+            "calendar_agenda.html", nav="calendar", calendars=cals,
+            days=calview.agenda(events, first, last), first=first, last=last, today=today,
+            prev=(first - timedelta(days=60)).isoformat(),
+            next=(last + timedelta(days=1)).isoformat())
+
+    @app.get("/event")
+    @login_required
+    def event():
+        client = dav()
+        coll = collection_or_404(client, request.args.get("c", ""))
+        try:
+            ics = client.get_item(coll, request.args.get("i", ""))
+        except ValueError:
+            abort(404)
+        detail = calview.event_detail(ics, tz(), request.args.get("start"))
+        if detail is None:
+            abort(404)
+        back = url_for("calendar", month=f"{detail.start:%Y-%m}")
+        return render_template("event.html", nav="calendar", e=detail, coll=coll, back=back,
+                               when_text=fmt_range(detail.start, detail.end, detail.all_day,
+                                                   prefs().clock24))
+
+    @app.get("/tasks")
+    @login_required
+    def tasks():
+        zone = tz()
+        now = datetime.now(zone)
+        client = dav()
+        lists = []
+        for c in client.list_collections():
+            if c.tasks:
+                items = calview.parse_tasks(client.todos(c), zone, now)
+                lists.append((c, [t for t in items if not t.completed],
+                              [t for t in items if t.completed]))
+        return render_template("tasks.html", nav="tasks", lists=lists)
+
+    # -- settings -------------------------------------------------------------------
+
+    @app.get("/settings")
+    @login_required
+    def settings():
+        return render_template(
+            "settings.html", nav="settings", collections=dav().list_collections(),
+            entries=store.list(user()), prefs=prefs(), timezones=timezones,
+            current_tz=str(tz()), radicale_url=app.config["RADICALE_URL"],
+            label_max=MAX_LABEL_LEN, name_max=MAX_COLLECTION_NAME)
+
+    def _form_name() -> str:
+        name = " ".join(request.form.get("name", "").split())
+        if not name or len(name) > MAX_COLLECTION_NAME:
+            abort(400, f"Name must be 1–{MAX_COLLECTION_NAME} characters.")
+        return name
+
+    @app.post("/settings/collections")
+    @login_required
+    def create_collection():
+        kind = request.form.get("kind", "")
+        if kind not in KINDS:
+            abort(400, "Unknown collection type.")
+        name = _form_name()
+        dav().create_collection(kind, name, request.form.get("color", ""))
+        flash(f"Created “{name}”.")
+        return redirect(url_for("settings"))
+
+    @app.get("/settings/collections/<collection_id>")
+    @login_required
+    def edit_collection(collection_id: str):
+        coll = collection_or_404(dav(), collection_id)
+        return render_template("collection_edit.html", nav="settings", coll=coll,
+                               name_max=MAX_COLLECTION_NAME)
+
+    @app.post("/settings/collections/<collection_id>")
+    @login_required
+    def update_collection(collection_id: str):
+        client = dav()
+        coll = collection_or_404(client, collection_id)
+        name = _form_name()
+        client.update_collection(coll, name, request.form.get("color"))
+        flash(f"Saved “{name}”.")
+        return redirect(url_for("settings"))
+
+    @app.get("/settings/collections/<collection_id>/delete")
+    @login_required
+    def confirm_delete_collection(collection_id: str):
+        coll = collection_or_404(dav(), collection_id)
+        return render_template("collection_delete.html", nav="settings", coll=coll)
+
+    @app.post("/settings/collections/<collection_id>/delete")
+    @login_required
+    def delete_collection(collection_id: str):
+        client = dav()
+        coll = collection_or_404(client, collection_id)
+        if request.form.get("confirm_name", "").strip() != coll.name:
+            flash("The name you typed didn't match, so nothing was deleted.", "error")
+            return redirect(url_for("confirm_delete_collection", collection_id=collection_id))
+        client.delete_collection(coll)
+        flash(f"Deleted “{coll.name}”.")
+        return redirect(url_for("settings"))
+
+    @app.post("/settings/app-passwords")
+    @login_required
+    def create_app_password():
+        try:
+            entry, password = store.create(user(), request.form.get("label", ""))
+        except ValueError as e:
+            abort(400, str(e))
+        return render_template("created.html", nav="settings", entry=entry, password=password,
+                               radicale_url=app.config["RADICALE_URL"])
+
+    @app.post("/settings/app-passwords/<entry_id>/revoke")
+    @login_required
+    def revoke_app_password(entry_id: str):
+        if store.revoke(entry_id, username=user()):
+            flash("App password revoked. That device will stop syncing.")
+        return redirect(url_for("settings"))
+
+    @app.post("/settings/preferences")
+    @login_required
+    def save_preferences():
+        zone = request.form.get("timezone", "")
+        if zone not in timezones:
+            abort(400, "Unknown timezone.")
+        try:
+            week_start = int(request.form.get("week_start", "6"))
+        except ValueError:
+            abort(400, "Invalid week start.")
+        if week_start not in (0, 6):
+            abort(400, "Invalid week start.")
+        store.save_settings(user(), UserSettings(zone, week_start,
+                                                 request.form.get("clock") == "24"))
+        flash("Preferences saved.")
+        return redirect(url_for("settings"))
+
+    return app

@@ -1,0 +1,270 @@
+"""The web app end to end, against a real Radicale (OIDC is mocked)."""
+
+import re
+from datetime import date
+
+import pytest
+
+from radicale_oauth_webview.web import create_app, fmt_clock, username_from_claims
+from radicale_oauth_webview.web.dav import DavClient, clean_color
+from radicale_oauth_webview import service
+
+BASE_CFG = {
+    "SECRET_KEY": "test",
+    "SERVICE_SECRET": "s" * 40,
+    "OIDC_ISSUER": "https://idp.invalid/",
+    "OIDC_CLIENT_ID": "calendar",
+    "OIDC_CLIENT_SECRET": "x",
+    "OIDC_SCOPES": "openid profile email",
+    "USERNAME_CLAIM": "preferred_username",
+    "GROUPS_CLAIM": "groups",
+    "ALLOWED_GROUPS": set(),
+    "LOWERCASE_USERNAMES": True,
+    "RADICALE_URL": "https://dav.example.com/",
+    "DEFAULT_TIMEZONE": "America/New_York",
+    "SESSION_COOKIE_SECURE": False,
+    "SITE_NAME": "Test Calendar",
+    "TESTING": True,
+}
+
+
+@pytest.fixture
+def app(radicale_server):
+    application = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
+                              "RADICALE_INTERNAL_URL": radicale_server["url"],
+                              "SERVICE_SECRET": radicale_server["secret"]})
+    application.test_store = radicale_server["store"]
+    application.radicale = radicale_server
+    return application
+
+
+def signed_in(app, user="alice"):
+    c = app.test_client()
+    with c.session_transaction() as s:
+        s["user"] = user
+        s["csrf"] = "tok"
+    return c
+
+
+def dav_for(app, user="alice"):
+    r = app.radicale
+    return DavClient(r["url"], user, service.service_password(r["secret"], user))
+
+
+def make_calendar(c, name="Home", kind="calendar", color="#ff0000"):
+    r = c.post("/settings/collections", data={"csrf": "tok", "kind": kind, "name": name, "color": color})
+    assert r.status_code == 302
+
+
+# -- sign-in -----------------------------------------------------------------
+
+def test_anonymous_redirected_to_login(app):
+    c = app.test_client()
+    assert b"Sign in" in c.get("/").data
+    assert c.get("/calendar").status_code == 302
+    assert c.post("/settings/collections", data={"csrf": "tok"}).status_code == 400
+
+
+def test_callback_sets_session_and_lands_on_calendar(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "Alice"}})
+    c = app.test_client()
+    r = c.get("/callback")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    with c.session_transaction() as s:
+        assert s["user"] == "alice" and len(s["csrf"]) > 20
+    assert c.get("/calendar").status_code == 200
+
+
+def test_callback_denies_unmapped_user(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "../evil"}})
+    assert app.test_client().get("/callback").status_code == 403
+
+
+def test_csrf_required_on_every_post(app):
+    c = signed_in(app)
+    assert c.post("/settings/collections", data={"kind": "calendar", "name": "x"}).status_code == 400
+    assert c.post("/settings/app-passwords", data={"label": "x", "csrf": "bad"}).status_code == 400
+    assert c.post("/logout").status_code == 400
+
+
+# -- collections ------------------------------------------------------------
+
+def test_create_edit_delete_collections(app):
+    c = signed_in(app)
+    make_calendar(c, "Family", "calendar", "#00aa00")
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    colls = {x.name: x for x in dav_for(app).list_collections()}
+    assert set(colls) == {"Family", "Chores", "People"}
+    assert colls["Family"].events and not colls["Family"].tasks and colls["Family"].color == "#00aa00"
+    assert colls["Chores"].tasks and not colls["Chores"].events
+    assert colls["People"].contacts
+
+    fam = colls["Family"]
+    assert c.post(f"/settings/collections/{fam.id}",
+                  data={"csrf": "tok", "name": "Our family", "color": "#123456"}).status_code == 302
+    fam = dav_for(app).get_collection(fam.id)
+    assert fam.name == "Our family" and fam.color == "#123456"
+
+    # wrong confirmation name: nothing deleted
+    c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "nope"})
+    assert dav_for(app).get_collection(fam.id) is not None
+    c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "Our family"})
+    assert dav_for(app).get_collection(fam.id) is None
+
+
+def test_cannot_touch_other_users_collections(app):
+    bob = signed_in(app, "bob")
+    make_calendar(bob, "Bob's")
+    bob_cal = dav_for(app, "bob").list_collections()[0]
+    alice = signed_in(app, "alice")
+    assert alice.get(f"/settings/collections/{bob_cal.id}").status_code == 404
+    alice.post(f"/settings/collections/{bob_cal.id}/delete",
+               data={"csrf": "tok", "confirm_name": "Bob's"})
+    assert dav_for(app, "bob").get_collection(bob_cal.id) is not None
+
+
+def test_collection_name_is_escaped(app):
+    c = signed_in(app)
+    make_calendar(c, "<script>alert(1)</script>")
+    body = c.get("/settings").data
+    assert b"<script>alert" not in body and b"&lt;script&gt;" in body
+
+
+# -- calendar views -------------------------------------------------------------
+
+EVENT = """BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20260101T000000Z\r
+SUMMARY:Dentist <b>\r\nLOCATION:Main St\r\nDESCRIPTION:Bring card\r
+DTSTART;TZID=America/New_York:20261127T150000\r\nDTEND;TZID=America/New_York:20261127T160000\r
+END:VEVENT\r\nEND:VCALENDAR\r\n"""
+
+TODO = """BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r
+SUMMARY:Buy milk\r\nDUE;VALUE=DATE:20991231\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"""
+
+
+def test_month_agenda_and_event_views(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "e1.ics", EVENT)
+
+    month = c.get("/calendar?month=2026-11").data
+    assert b"Dentist &lt;b&gt;" in month and b"3pm" in month
+    assert b"November 2026" in month
+
+    agenda = c.get("/agenda?start=2026-11-20").data
+    assert b"Dentist" in agenda and b"Main St" in agenda
+
+    href = re.search(rb'href="(/event\?[^"]+)"', month).group(1).decode().replace("&amp;", "&")
+    detail = c.get(href)
+    assert detail.status_code == 200
+    assert b"Bring card" in detail.data and b"3pm" in detail.data and b"4pm" in detail.data
+
+    css = c.get("/collections.css")
+    assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
+
+
+def test_event_view_rejects_bad_item_names(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    cal = dav_for(app).list_collections()[0]
+    assert c.get(f"/event?c={cal.id}&i=../x").status_code == 404
+    assert c.get("/event?c=nope&i=a.ics").status_code == 404
+
+
+def test_tasks_view(app):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO)
+    body = c.get("/tasks").data
+    assert b"Buy milk" in body and b"1 open" in body
+
+
+def test_preferences_change_display(app):
+    c = signed_in(app)
+    r = c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Europe/Berlin",
+                                              "week_start": "0", "clock": "24"})
+    assert r.status_code == 302
+    s = app.test_store.get_settings("alice")
+    assert s.timezone == "Europe/Berlin" and s.week_start == 0 and s.clock24
+    body = c.get("/calendar?month=2026-11").data
+    assert re.search(rb"<th[^>]*>Mon</th>", body)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Mars/Base",
+                                                 "week_start": "0"}).status_code == 400
+
+
+def test_radicale_down_shows_friendly_error(app):
+    app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:1"
+    r = signed_in(app).get("/calendar")
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+# -- app passwords ------------------------------------------------------------------
+
+def test_create_password_shown_once_and_works_in_radicale(app):
+    import requests
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": "Pixel", "csrf": "tok"})
+    pw = re.search(rb'class="secret">([a-z0-9-]+)<', r.data).group(1).decode()
+    assert pw.encode() not in c.get("/settings").data
+    status = requests.request("PROPFIND", app.radicale["url"] + "/alice/", auth=("alice", pw),
+                              headers={"Depth": "0"}, timeout=10).status_code
+    assert status == 207
+
+
+def test_cannot_revoke_other_users_password(app):
+    entry, pw = app.test_store.create("bob", "Phone")
+    signed_in(app, "alice").post(f"/settings/app-passwords/{entry.id}/revoke", data={"csrf": "tok"})
+    assert app.test_store.verify("bob", pw)
+
+
+def test_well_known_redirects_to_dav_host(app):
+    c = app.test_client()
+    for path in ("/.well-known/caldav", "/.well-known/carddav"):
+        for method in ("GET", "PROPFIND"):
+            r = c.open(path, method=method)
+            assert r.status_code == 301
+            assert r.headers["Location"] == "https://dav.example.com/"
+    app.config["RADICALE_URL"] = ""
+    assert c.get("/.well-known/caldav").status_code == 404
+
+
+def test_site_name_in_header(app):
+    assert b"Test Calendar" in app.test_client().get("/").data
+
+
+def test_security_headers(app):
+    r = app.test_client().get("/")
+    assert "default-src 'none'" in r.headers["Content-Security-Policy"]
+    assert r.headers["Cache-Control"] == "no-store"
+
+
+# -- helpers ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("claims,cfg,expected", [
+    ({"preferred_username": "Bob"}, {}, "bob"),
+    ({"preferred_username": "Bob"}, {"LOWERCASE_USERNAMES": False}, "Bob"),
+    ({"email": "a@b.c", "email_verified": True}, {"USERNAME_CLAIM": "email"}, "a@b.c"),
+    ({"email": "a@b.c", "email_verified": False}, {"USERNAME_CLAIM": "email"}, None),
+    ({"email": "a@b.c"}, {"USERNAME_CLAIM": "email"}, None),
+    ({"preferred_username": "bob", "groups": ["cal"]}, {"ALLOWED_GROUPS": {"cal"}}, "bob"),
+    ({"preferred_username": "bob", "groups": ["x"]}, {"ALLOWED_GROUPS": {"cal"}}, None),
+    ({"preferred_username": "bob"}, {"ALLOWED_GROUPS": {"cal"}}, None),
+    ({"preferred_username": 5}, {}, None),
+])
+def test_username_from_claims(claims, cfg, expected):
+    assert username_from_claims(claims, {**BASE_CFG, **cfg}) == expected
+
+
+def test_clean_color_and_clock():
+    assert clean_color("#AABBCCFF") == "#aabbcc"
+    assert clean_color("red;}body{display:none") == "#2f5bd3"
+    from datetime import datetime
+    assert fmt_clock(datetime(2026, 1, 1, 15, 30), False) == "3:30pm"
+    assert fmt_clock(datetime(2026, 1, 1, 0, 0), False) == "12am"
+    assert fmt_clock(datetime(2026, 1, 1, 15, 30), True) == "15:30"
