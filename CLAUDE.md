@@ -103,6 +103,10 @@ A pull request with one commit uses that commit's subject as its title. With sev
 commits, the title describes the main change in the same format. Merge commit subjects
 written by git or GitHub are left as they are.
 
+Dependabot's subjects are accepted as it generates them, including their length and the
+`deps-dev` scope. `.github/dependabot.yml` sets their prefixes: `build` for Python packages
+and base images, `ci` for actions.
+
 ## Adversarial review of every commit
 
 Review every commit before the next change starts. The wording fixes at the end of that
