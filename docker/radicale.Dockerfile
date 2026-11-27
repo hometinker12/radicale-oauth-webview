@@ -1,0 +1,27 @@
+# Official Radicale image plus the app-password auth plugin.
+#   docker build -f docker/radicale.Dockerfile -t radicale-oauth-webview-radicale .
+# Pin RADICALE_TAG to a release (e.g. 3.6.0) for reproducible builds.
+ARG RADICALE_TAG=stable
+FROM ghcr.io/kozea/radicale:${RADICALE_TAG}
+
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
+      org.opencontainers.image.description="Radicale with the per-device app password auth plugin" \
+      org.opencontainers.image.source="https://github.com/hometinker12/radicale-oauth-webview" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
+
+USER root
+COPY pyproject.toml README.md /src/
+COPY src /src/src
+RUN /app/bin/python -m pip install --no-cache-dir /src \
+    && rm -rf /src
+USER radicale
+
+ENV RADICALE_APPPASS_DB=/var/lib/radicale/apppass/apppass.db
+# /.well-known/caldav answers 301 without authentication.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+    CMD [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5232/.well-known/caldav)" = "301" ] || exit 1

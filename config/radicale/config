@@ -1,0 +1,33 @@
+[server]
+hosts = 0.0.0.0:5232
+max_connections = 20
+max_content_length = 10000000
+timeout = 15
+# Single-hostname alternative: serve Radicale under https://<host>/dav/ by
+# uncommenting this and routing /dav to this container (see README).
+# script_name = /dav
+
+[auth]
+type = radicale_oauth_webview.auth
+# Portal stores lowercase usernames; this makes "Alice" and "alice" the same login.
+lc_username = True
+delay = 2
+
+[rights]
+type = owner_only
+
+[storage]
+filesystem_folder = /var/lib/radicale/collections
+
+[web]
+# The web app replaces Radicale's built-in UI.
+type = none
+
+[logging]
+level = info
+
+[headers]
+Content-Security-Policy = default-src 'self'; object-src 'none'
+X-Content-Type-Options = nosniff
+X-Frame-Options = DENY
+Referrer-Policy = no-referrer

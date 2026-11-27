@@ -1,0 +1,58 @@
+# Builds locally by default. To use published images instead, set IMAGE_PREFIX
+# (e.g. ghcr.io/<owner>/radicale-oauth-webview) and IMAGE_TAG in .env, then
+# `docker compose pull && docker compose up -d`.
+name: radicale-oauth-webview
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+
+services:
+  # CalDAV/CardDAV server for DAVx5 and other apps (app passwords only).
+  radicale:
+    <<: *hardening
+    image: ${IMAGE_PREFIX:-radicale-oauth-webview}-radicale:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: docker/radicale.Dockerfile
+    env_file: [shared.env]
+    volumes:
+      - ./config/radicale:/etc/radicale:ro
+      - ./data/collections:/var/lib/radicale/collections
+      - ./data/apppass:/var/lib/radicale/apppass
+    networks:
+      backend:
+      proxy:
+        aliases: [rowv-radicale]
+    # No "ports:" on purpose: only the reverse proxy should reach it.
+
+  # Web calendar: OIDC sign-in, calendar/task views, settings.
+  web:
+    <<: *hardening
+    image: ${IMAGE_PREFIX:-radicale-oauth-webview}-web:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    env_file: [shared.env, web.env]
+    environment:
+      RADICALE_INTERNAL_URL: http://radicale:5232
+    volumes:
+      - ./data/apppass:/data
+    depends_on: [radicale]
+    networks:
+      backend:
+      proxy:
+        aliases: [rowv-web]
+
+networks:
+  backend:
+    internal: true
+  proxy:
+    # The network your reverse proxy (e.g. Traefik) is attached to.
+    name: ${PROXY_NETWORK:-proxy}
+    external: true

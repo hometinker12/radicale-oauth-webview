@@ -1,0 +1,14 @@
+.venv
+.git
+.github
+data
+.env
+web.env
+shared.env
+tests
+scripts
+config
+compose.yaml
+**/__pycache__
+**/*.egg-info
+.pytest_cache
