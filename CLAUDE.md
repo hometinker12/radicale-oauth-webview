@@ -47,6 +47,62 @@ files untouched.
 A review comment, a bugfix, and a test addition are separate commits when they are
 separate changes. The test that shows a bugfix belongs in that bugfix commit.
 
+## Commit messages
+
+Commit subjects use the
+[Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) format,
+`type: summary` or `type(scope): summary`, with these additional rules for this
+repository: the type is lowercase and comes from the table below, and the summary is
+imperative, starts with a lowercase word and has no trailing period. A name, identifier or
+acronym keeps its own capitalization wherever it appears (`OIDC`, `README.md`, `Radicale`).
+
+```
+fix: reject app passwords for revoked devices
+```
+
+Use exactly one type. The type names the purpose of the change, not the files it touches.
+Everything that purpose requires goes in the same commit under that type: its tests, its
+`CHANGELOG.md` bullet, its documentation and config (see *Changelog, docs and config*),
+and small supporting edits such as a test dependency or an ignore-file line. When a commit
+has two separate purposes it is two changes; split it.
+
+"Ships" below means anything an operator runs or copies: the package, the images, and the
+reference deployment (`compose.yaml`, `config/radicale/config`, `scripts/init.sh`,
+`*.env.example`).
+
+| Type | Purpose |
+| --- | --- |
+| `revert` | Undo an earlier commit. The summary is that commit's summary without its type, shortened when needed to fit; the body gives its hash and the reason. |
+| `fix` | Correct wrong behavior of something that ships. Includes security fixes, and hardening that adds no option. |
+| `feat` | Add, change or remove user-visible behavior or an option of something that ships. Includes visual changes. |
+| `perf` | Make something that ships faster or smaller without changing what it does. |
+| `refactor` | Restructure shipped code without changing behavior. |
+| `test` | Add or change tests, with no change to the behavior of what ships. |
+| `docs` | Add or correct documentation, comments, docstrings or screenshots, with no change to the behavior of what ships. A comment-only edit is `docs` in any file. |
+| `build` | Maintain packaging, the Dockerfiles or the reference deployment without changing behavior, and update Python packages or base images. |
+| `ci` | Change the workflows or Dependabot config under `.github/`, including fixing a broken workflow and updating action versions. |
+| `chore` | Upkeep with none of the purposes above, such as licensing, release preparation, `.gitignore` or `.gitattributes`. |
+
+When more than one type fits a single purpose, take the one listed first in the table. Do
+not invent other types.
+
+A scope is optional. When used, it is one lowercase word for the area changed, such as
+`fix(store): ...`.
+
+A breaking change is one that makes an operator do something to keep a working deployment,
+for example a renamed or removed environment variable, or a required edit to
+`compose.yaml` or `config/radicale/config`. Put `!` immediately before the colon, as in
+`feat!: ...` or `feat(store)!: ...`, and say in the body and in the `CHANGELOG.md` bullet
+what the operator has to do. A change that no operator has to react to is not breaking.
+
+Keep the whole subject line at 72 characters or fewer. Explain why in the body when the
+subject does not make it obvious. A change that weakens a security invariant always gives
+its reason in the body; see *Security invariants*.
+
+A pull request with one commit uses that commit's subject as its title. With several
+commits, the title describes the main change in the same format. Merge commit subjects
+written by git or GitHub are left as they are.
+
 ## Adversarial review of every commit
 
 Review every commit before the next change starts. The wording fixes at the end of that
