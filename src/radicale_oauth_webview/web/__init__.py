@@ -328,9 +328,11 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return Response("\n".join(lines) + "\n", mimetype="text/css")
 
     def _load_events(client: DavClient, colls, start: datetime, end: datetime):
+        fetched = [(c, client.events(c, start, end)) for c in colls]
         events = []
-        for c in colls:
-            events += calview.expand_events(client.events(c, start, end), c, start, end, tz())
+        deadline = calview.page_deadline()  # after fetching: Radicale's time doesn't count
+        for c, items in fetched:
+            events += calview.expand_events(items, c, start, end, tz(), deadline)
         return events
 
     @app.get("/calendar")

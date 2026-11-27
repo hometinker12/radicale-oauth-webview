@@ -1,5 +1,12 @@
+import re
+import threading
+import time
 from datetime import date, datetime, timedelta
+from importlib.metadata import version
 from zoneinfo import ZoneInfo
+
+import pytest
+from dateutil.rrule import rrulestr
 
 from radicale_oauth_webview.web import calview
 from radicale_oauth_webview.web.dav import Collection
@@ -69,6 +76,332 @@ def test_weekly_recurrence_with_exdate_and_override():
 def test_malformed_item_is_skipped():
     good = ("g.ics", ics(vevent("g", "Ok", "DTSTART:20261110T120000Z")))
     assert [e.summary for e in expand([("bad.ics", "not ical"), good])] == ["Ok"]
+
+
+RIE_VERSION = tuple(map(int, re.findall(r"\d+", version("recurring-ical-events"))[:3]))
+GOOD = ("g.ics", ics(vevent("g", "Ok", "DTSTART:20261110T120000Z")))
+ALL_YEARDAYS = ",".join(str(d) for d in range(1, 367))
+MINUTES = f"BYHOUR={','.join(map(str, range(24)))};BYMINUTE={','.join(map(str, range(60)))}"
+ALL_TIMES = (f"BYHOUR={','.join(map(str, range(24)))};BYMINUTE={','.join(map(str, range(60)))};"
+             f"BYSECOND={','.join(map(str, range(60)))}")
+# dateutil looks for a February 31st day by day until the year 9999 (several
+# seconds) without ever producing a date.
+SPIN = ("spin.ics", ics(vevent("s", "Spin", "DTSTART:20261101T000000Z",
+                               extra="RRULE:FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=31")))
+
+
+RANGE = (datetime(2026, 11, 1, tzinfo=NY), datetime(2026, 12, 31, tzinfo=NY))
+
+
+def test_rule_that_never_matches_stops_at_deadline(caplog, monkeypatch):
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 0.2)
+    started = time.monotonic()
+    assert [e.summary for e in expand([SPIN, GOOD])] == ["Ok"]
+    assert time.monotonic() - started < 3
+    assert "skipping item spin.ics: recurrence took too long to expand" in caplog.text
+
+
+def test_weekly_monthly_and_yearly_rules_that_never_match_stop_at_deadline(caplog, monkeypatch):
+    # Each frequency asks dateutil for its own kind of period.
+    items = [(f"{freq}.ics", ics(vevent(freq, freq, "DTSTART:20261101T000000Z",
+                                        extra=f"RRULE:FREQ={freq};BYMONTH=2;BYMONTHDAY=31")))
+             for freq in ("WEEKLY", "MONTHLY", "YEARLY")]
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 0.01)
+    assert expand(items) == []
+    for freq in ("WEEKLY", "MONTHLY", "YEARLY"):
+        assert f"skipping item {freq}.ics: recurrence took too long to expand" in caplog.text
+
+
+def test_slow_search_within_passes_stops_at_deadline(caplog, monkeypatch):
+    # One pass per day, each searching about 86,400 seconds for the next
+    # midnight: about 20 seconds of work from 2020 to the range.
+    slow = ("slow.ics", ics(vevent("w", "Slow", "DTSTART:20200101T000000Z",
+                                   extra="RRULE:FREQ=SECONDLY;BYHOUR=0;BYMINUTE=0;BYSECOND=0")))
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 0.2)
+    started = time.monotonic()
+    assert [e.summary for e in expand([slow, GOOD])] == ["Ok"]
+    assert time.monotonic() - started < 3
+    assert "skipping item slow.ics: recurrence took too long to expand" in caplog.text
+
+
+def test_huge_period_is_refused_before_it_is_built(caplog):
+    # One yearly pass would build 365 days x 1,440 times before it could check
+    # the deadline again.
+    bomb = ("bomb.ics", ics(vevent("b", "Bomb", "DTSTART:20261231T235900Z",
+                                   extra=f"RRULE:FREQ=YEARLY;BYYEARDAY={ALL_YEARDAYS};{MINUTES}")))
+    after = ("a.ics", ics(vevent("a", "After", "DTSTART:20270102T120000Z", extra="RRULE:FREQ=DAILY")))
+    events = expand([bomb, after], first=date(2027, 1, 1), last=date(2027, 1, 3))
+    assert [e.summary for e in events] == ["After"]
+    assert "skipping item bomb.ics: recurrence builds too many dates per period" in caplog.text
+
+
+def test_rules_with_too_many_times_are_refused_before_they_are_built(caplog):
+    # dateutil builds every BYHOUR x BYMINUTE x BYSECOND time when it builds
+    # the rule: 86,400 for one line, and it adds up over distinct lines.
+    full = ("full.ics", ics(vevent("f", "Full", "DTSTART:20261101T000000Z",
+                                   extra=f"RRULE:FREQ=YEARLY;{ALL_TIMES}")))
+    lines = "\n".join(f"RRULE:FREQ=YEARLY;COUNT={n};{MINUTES}" for n in range(1, 15))  # 14 x 1,440
+    many = ("many.ics", ics(vevent("m", "Many", "DTSTART:20261101T000000Z", extra=lines)))
+    assert [e.summary for e in expand([full, many, GOOD])] == ["Ok"]
+    assert "skipping item full.ics: recurrence rules have too many times of day" in caplog.text
+    assert "skipping item many.ics: recurrence rules have too many times of day" in caplog.text
+
+
+def test_rules_built_under_a_deadline_are_not_cached():
+    # A cached rule replays its dates without new passes, where the deadline
+    # is checked; recurring_ical_events 3.8.2 walks the master rule again for
+    # some overrides.
+    with calview._item_deadline(None):
+        assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache is None
+    assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache == []
+
+
+def vtimezone(tzid, *rules):
+    blocks = [f"BEGIN:{kind}\nDTSTART:19700101T000000\nTZOFFSETFROM:{frm}\nTZOFFSETTO:{to}\n"
+              f"RRULE:{rule}\nEND:{kind}" for kind, frm, to, rule in rules]
+    return "\n".join([f"BEGIN:VTIMEZONE\nTZID:{tzid}", *blocks, "END:VTIMEZONE"])
+
+
+def test_rules_cached_elsewhere_are_never_interrupted(monkeypatch):
+    # dateutil holds a cached rule's lock while extending its cache and doesn't
+    # release it when that raises, so the next use would hang.
+    rule = rrulestr("FREQ=DAILY", dtstart=datetime(2000, 1, 1), cache=True)
+    monkeypatch.setattr(calview, "ITEM_SECONDS", -1)
+    with calview._item_deadline(None):
+        assert rule.before(datetime(2026, 1, 1)) == datetime(2025, 12, 31)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(rule.before(datetime(2026, 6, 1))), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert done == [datetime(2026, 5, 31)]
+
+
+def test_cached_rule_sets_are_never_interrupted(monkeypatch):
+    # The same for a cached rule set, which is what icalendar builds for each
+    # VTIMEZONE (its member rules are not cached themselves).
+    rules = rrulestr("FREQ=DAILY", dtstart=datetime(2000, 1, 1), forceset=True, cache=True)
+    monkeypatch.setattr(calview, "ITEM_SECONDS", -1)
+    with calview._item_deadline(None):
+        assert rules.before(datetime(2026, 1, 1)) == datetime(2025, 12, 31)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(rules.before(datetime(2026, 6, 1))), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert done == [datetime(2026, 5, 31)]
+
+
+def test_time_zone_rules_are_never_interrupted(monkeypatch):
+    # icalendar keeps the time zone it builds from a VTIMEZONE for the whole
+    # process. Using it for the first time after the deadline has passed must
+    # not leave its lock held.
+    tz = vtimezone("Test Custom Zone Lock",
+                   ("STANDARD", "+0200", "+0100", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU"),
+                   ("DAYLIGHT", "+0100", "+0200", "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU"))
+    cal = calview._parse(ics(tz, vevent("l", "Zoned", "DTSTART;TZID=Test Custom Zone Lock:20261110T120000")))
+    zone = cal.walk("VEVENT")[0]["DTSTART"].dt.tzinfo
+    monkeypatch.setattr(calview, "ITEM_SECONDS", -1)
+    with calview._item_deadline(None):
+        assert datetime(2030, 6, 1, tzinfo=zone).utcoffset() == timedelta(hours=2)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(datetime(2031, 1, 1, tzinfo=zone).utcoffset()),
+                              daemon=True)
+    worker.start()
+    worker.join(10)
+    assert done == [timedelta(hours=1)]
+
+
+def test_page_deadline_cuts_into_an_item(caplog, monkeypatch):
+    # Only the page deadline can stop SPIN here; without it SPIN runs for
+    # several seconds and then ends without a warning.
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 60)
+    started = time.monotonic()
+    events = calview.expand_events([SPIN, GOOD], COLL, *RANGE, NY, time.monotonic() + 0.2)
+    assert time.monotonic() - started < 5
+    assert events == []
+    assert "skipping item spin.ics: recurrence took too long to expand" in caplog.text
+
+
+def test_building_occurrences_checks_the_deadline(caplog, monkeypatch):
+    # An override without its master makes no rule or RDATE walk; only the
+    # occurrence loop sees the deadline.
+    orphan = ("orphan.ics", ics(vevent("o", "Orphan", "DTSTART:20261110T120000Z",
+                                       extra="RECURRENCE-ID:20261110T120000Z")))
+    assert len(expand([orphan])) == 1
+    monkeypatch.setattr(calview, "ITEM_SECONDS", -1)
+    assert expand([orphan]) == []
+    assert "skipping item orphan.ics: recurrence took too long to expand" in caplog.text
+
+
+def test_custom_time_zone_is_used():
+    tz = vtimezone("Test Custom Zone A",
+                   ("STANDARD", "+0200", "+0100", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU"),
+                   ("DAYLIGHT", "+0100", "+0200", "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU"))
+    item = ("tz.ics", ics(tz, vevent("t", "Zoned", "DTSTART;TZID=Test Custom Zone A:20261110T120000")))
+    [e] = expand([item])
+    assert e.start == datetime(2026, 11, 10, 6, 0, tzinfo=NY)  # 11:00 UTC
+
+
+def test_folded_rule_lines_count_towards_rule_times(caplog):
+    # Counted on the parsed rules, so they are read the way icalendar reads them.
+    folded_line = f"RRULE:FREQ=YEARLY;{ALL_TIMES}"
+    folded_line = "\n ".join(folded_line[i:i + 70] for i in range(0, len(folded_line), 70))
+    folded = ("folded.ics", ics(vevent("f", "Folded", "DTSTART:20261101T000000Z", extra=folded_line)))
+    assert [e.summary for e in expand([folded, GOOD])] == ["Ok"]
+    assert "skipping item folded.ics: recurrence rules have too many times of day" in caplog.text
+
+
+@pytest.mark.skipif(RIE_VERSION < (3, 4), reason="older recurring_ical_events ignores THISANDFUTURE")
+def test_dates_handed_to_recurring_ical_events_check_the_deadline(caplog, monkeypatch):
+    # dateutil's between() returns a finished list, quickly here; then
+    # recurring_ical_events works on each date once per THISANDFUTURE
+    # override. One moved 150 days back widens the span it asks for, and the
+    # series starts before the shown range, so most of these dates build no
+    # occurrence that would check the deadline: without the check, several
+    # seconds pass before the 2,000-occurrence limit stops the item. The first
+    # 969 dates and those from about 21,600 on build occurrences; the spy lets
+    # the deadline pass in the stretch between, so only the check on
+    # handed-out dates can stop the item there.
+    def at(d):
+        return d.strftime("%Y%m%dT%H%M%SZ")
+    first, step = datetime(2026, 10, 25), timedelta(minutes=10)
+    core = vevent("u", "Core", f"DTSTART:{at(first)}", extra="RRULE:FREQ=MINUTELY;INTERVAL=10")
+    mods = [vevent("u", "M", f"DTSTART:{at(first + k * step)}",
+                   extra=f"RECURRENCE-ID;RANGE=THISANDFUTURE:{at(first + k * step)}")
+            for k in range(1, 2001)]
+    moved = first + 2001 * step
+    mods.append(vevent("u", "Moved", f"DTSTART:{at(moved - timedelta(days=150))}",
+                       extra=f"RECURRENCE-ID;RANGE=THISANDFUTURE:{at(moved)}"))
+    item = ("moved.ics", ics(core, *mods))
+    fired = []
+    checked = calview._checked
+
+    def spy(dates):
+        try:
+            for n, value in enumerate(checked(dates)):
+                if n == 5000:  # among the dates that build no occurrence
+                    calview._limit.deadline = time.monotonic() - 1
+                yield value
+        except calview.ExpansionLimit:
+            fired.append(True)
+            raise
+
+    monkeypatch.setattr(calview, "_checked", spy)
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 60)
+    assert expand([item]) == []
+    assert fired == [True]  # stopped while handing out dates, not later
+    assert "skipping item moved.ics: recurrence took too long to expand" in caplog.text
+
+
+@pytest.mark.skipif(RIE_VERSION < (3, 8, 2),
+                    reason="older recurring_ical_events doesn't walk the RDATEs again")
+def test_rdate_walks_check_the_deadline(caplog, monkeypatch):
+    # The master has only RDATEs; recurring_ical_events walks them again for
+    # each override that has its own RRULE and a lower SEQUENCE. Nothing here
+    # is in the shown range, so no occurrence is built to check the deadline.
+    rdates = ",".join(f"2000{m:02d}{d:02d}T{h:02d}0000" for m in range(1, 13)
+                      for d in range(1, 29) for h in range(0, 24, 4))
+    master = vevent("r", "Rdates", "DTSTART:20000101T000000", extra=f"SEQUENCE:5\nRDATE:{rdates}")
+    overrides = [vevent("r", "Moved", f"DTSTART:2025{m:02d}{d:02d}T120000",
+                        extra=f"RECURRENCE-ID:2025{m:02d}{d:02d}T000000\nSEQUENCE:1\nRRULE:FREQ=DAILY;COUNT=1")
+                 for m in range(1, 13) for d in range(1, 29)]
+    item = ("rdates.ics", ics(master, *overrides))
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 0.05)
+    assert expand([item]) == []
+    assert "skipping item rdates.ics: recurrence took too long" in caplog.text
+
+
+def test_many_set_positions_are_refused(caplog):
+    # Each BYSETPOS value rescans all days of every year until 9999.
+    setpos = ("setpos.ics", ics(vevent("p", "Setpos", "DTSTART:20261101T000000Z",
+                                       extra="RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=31;"
+                                             f"BYSETPOS={ALL_YEARDAYS}")))
+    assert [e.summary for e in expand([setpos, GOOD])] == ["Ok"]
+    assert "skipping item setpos.ics: recurrence builds too many dates per period" in caplog.text
+
+
+def test_too_many_occurrences_skips_item(caplog):
+    many = ("many.ics", ics(vevent("m", "Many", "DTSTART:20261110T000000Z",
+                                   extra=f"RRULE:FREQ=MINUTELY;COUNT={calview.MAX_OCCURRENCES + 1}")))
+    exact = ("exact.ics", ics(vevent("x", "Exact", "DTSTART:20261120T000000Z",
+                                     extra=f"RRULE:FREQ=MINUTELY;COUNT={calview.MAX_OCCURRENCES}")))
+    events = expand([many, exact])
+    assert {e.summary for e in events} == {"Exact"}
+    assert len(events) == calview.MAX_OCCURRENCES
+    assert f"skipping item many.ics: more than {calview.MAX_OCCURRENCES} occurrences" in caplog.text
+
+
+def test_passed_page_deadline_skips_every_item(caplog, monkeypatch):
+    weekly = ("w.ics", ics(vevent("w", "Weekly", "DTSTART:20261102T120000Z", extra="RRULE:FREQ=WEEKLY")))
+    start = datetime.combine(date(2026, 11, 1), datetime.min.time(), NY)
+    end = datetime.combine(date(2026, 12, 1), datetime.min.time(), NY)
+    # A second in the past: Windows clocks before Python 3.13 tick every 15 ms.
+    passed = time.monotonic() - 1
+    bad = ("bad.ics", "not ical")
+    assert calview.expand_events([weekly, GOOD, bad], COLL, start, end, NY, passed) == []
+    # Skipped before they are even parsed, with one warning.
+    assert "page took too long to expand, skipping 3 items from w.ics" in caplog.text
+    assert "unparsable" not in caplog.text
+    # The count is of the items left when the deadline passes.
+    caplog.clear()
+    with_deadline = calview._item_deadline
+    calls = []
+
+    def first_item_uses_up_the_page(page):
+        calls.append(page)
+        return with_deadline(page)
+
+    monkeypatch.setattr(calview, "_item_deadline", first_item_uses_up_the_page)
+    soon = time.monotonic() + 1
+    calview.expand_events([SPIN, weekly, GOOD, bad], COLL, start, end, NY, soon)
+    assert len(calls) == 1
+    assert "page took too long to expand, skipping 3 items from w.ics" in caplog.text
+    assert len(calview.expand_events([weekly, GOOD], COLL, start, end, NY,
+                                     calview.page_deadline())) == 6
+
+
+def test_deadline_is_cleared_after_a_skipped_item(monkeypatch):
+    monkeypatch.setattr(calview, "ITEM_SECONDS", -1)
+    expand([SPIN])
+    # Rule iteration outside expand_events has no deadline...
+    assert len(list(rrulestr("FREQ=DAILY;COUNT=10", dtstart=datetime(2026, 1, 1)))) == 10
+    # ...and no per-period limit. The first weekly pass (Thursday to Sunday)
+    # builds 4 x 2,880 dates; the second, 7 x 2,880.
+    big = rrulestr(f"FREQ=WEEKLY;{MINUTES};BYSECOND=0,1;COUNT=12000", dtstart=datetime(2026, 1, 1))
+    assert len(list(big)) == 12000
+    # Rules built outside expand_events still get between()'s plain list.
+    assert isinstance(big.between(datetime(2026, 1, 1), datetime(2026, 1, 2)), list)
+
+
+def test_day_entries_per_page_are_capped(caplog, monkeypatch):
+    # Three 3-day events are 9 entries; with room for 5, the earliest stay.
+    items = [(f"{n}.ics", ics(vevent(str(n), f"Trip{n}", f"DTSTART;VALUE=DATE:202611{n}",
+                                     f"DTEND;VALUE=DATE:202611{n + 3}")))
+             for n in (20, 10, 15)]
+    monkeypatch.setattr(calview, "MAX_DAY_ENTRIES", 5)
+    events = expand(items)
+    rows = calview.agenda(events, date(2026, 11, 1), date(2026, 11, 30))
+    assert [(d.day, [e.summary for e in es]) for d, es in rows] == [
+        (10, ["Trip10"]), (11, ["Trip10"]), (12, ["Trip10"]), (15, ["Trip15"]), (16, ["Trip15"])]
+    weeks = calview.build_month(2026, 11, 6, events, date(2026, 11, 27))
+    assert sum(len(d.events) for w in weeks for d in w) == 5
+    assert "page has more than 5 event days" in caplog.text
+
+
+def test_old_and_hourly_rules_still_expand():
+    daily = ("d.ics", ics(vevent("d", "Daily", "DTSTART;TZID=America/New_York:19000101T090000",
+                                 extra="RRULE:FREQ=DAILY")))
+    assert len(expand([daily])) == 60  # Nov 1 – Dec 30; the range ends at Dec 31 00:00
+    hourly = ("h.ics", ics(vevent("h", "Hourly", "DTSTART:20261101T000000Z", extra="RRULE:FREQ=HOURLY")))
+    # 60 days in New York, one of them 25 hours long (DST ends Nov 1)
+    assert len(expand([hourly], first=date(2026, 11, 1), last=date(2026, 12, 31))) == 60 * 24 + 1
+
+
+def test_list_text_is_shortened_and_shared():
+    long_title = "x" * (calview.MAX_LIST_TEXT + 50)
+    item = ("l.ics", ics(vevent("l", long_title, "DTSTART:20261102T120000Z", extra="RRULE:FREQ=DAILY;COUNT=3")))
+    events = expand([item])
+    assert [len(e.summary) for e in events] == [calview.MAX_LIST_TEXT] * 3
+    assert events[0].summary is events[1].summary is events[2].summary
 
 
 def test_month_grid_shape_and_week_start():

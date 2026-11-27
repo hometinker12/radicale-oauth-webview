@@ -16,3 +16,21 @@ All notable changes to this project are documented here. The format follows
 - Docker images for Radicale (with the plugin) and the web app, plus a hardened
   Compose file.
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
+
+### Fixed
+- A calendar item whose recurrence rule expands without end (for example
+  `FREQ=SECONDLY`, or a rule that never matches) no longer ties up the web app's month
+  and agenda pages. Expanding an item's recurrences is stopped after 2 seconds, and a
+  page's items after 5 seconds together, checked often enough to hold to within a
+  fraction of a second; rules that would do a lot of work between two checks are
+  refused before they start, which counts conservatively: a rule with many times of
+  day on few days, such as every 15 minutes on one day a year, can be refused too. An
+  item over these limits, or with more than 2,000 occurrences in the shown range (an
+  event every 15 minutes around the clock, for example), is skipped with a warning;
+  once the page's time is used up, its remaining items are skipped without being read.
+  A page lists at most 10,000 event days, and event titles and locations on these
+  pages are cut to 300 characters. Not covered: time zones that an item defines itself
+  (VTIMEZONE), whose rules are not limited; reading a very large item and building its
+  rules, about a second per megabyte each; and Radicale, which can itself be slow to
+  store or search such an item. A long-running event in such a time zone can reach the
+  limits and be skipped.

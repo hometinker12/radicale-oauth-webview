@@ -1,11 +1,12 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import re
+import time
 from datetime import date
 
 import pytest
 
-from radicale_oauth_webview.web import create_app, fmt_clock, username_from_claims
+from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
 from radicale_oauth_webview.web.dav import DavClient, clean_color
 from radicale_oauth_webview import service
 
@@ -165,6 +166,60 @@ def test_month_agenda_and_event_views(app):
 
     css = c.get("/collections.css")
     assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
+
+
+def test_runaway_recurrence_does_not_block_pages(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "e1.ics", EVENT)
+    client.put_item(cal, "burst.ics", EVENT.replace("UID:e1", "UID:burst").replace(
+        "SUMMARY:Dentist <b>", "SUMMARY:Burst").replace("END:VEVENT", "RRULE:FREQ=SECONDLY\r\nEND:VEVENT"))
+    for path in ("/calendar?month=2026-11", "/agenda?start=2026-11-20"):
+        started = time.monotonic()
+        r = c.get(path)
+        assert time.monotonic() - started < 10
+        assert r.status_code == 200
+        assert b"Dentist" in r.data and b"Burst" not in r.data
+
+
+def test_page_deadline_is_shared_by_all_calendars(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "A")
+    make_calendar(c, "B")
+    client = dav_for(app)
+    for cal in client.list_collections():
+        client.put_item(cal, "e1.ics", EVENT.replace("SUMMARY:Dentist <b>", f"SUMMARY:Event{cal.name}"))
+    calls = []
+
+    def passed_deadline():
+        calls.append(1)
+        return time.monotonic() - 1  # Windows clocks before Python 3.13 tick every 15 ms
+
+    with monkeypatch.context() as m:
+        m.setattr(calview, "page_deadline", passed_deadline)
+        body = c.get("/agenda?start=2026-11-20").data
+    assert len(calls) == 1  # one deadline for the whole page...
+    assert b"EventA" not in body and b"EventB" not in body  # ...used for every calendar
+    body = c.get("/agenda?start=2026-11-20").data
+    assert b"EventA" in body and b"EventB" in body
+
+
+def test_page_deadline_starts_after_fetching(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    slow_events = DavClient.events
+
+    def slow_fetch(self, *args):
+        time.sleep(1.5)  # Radicale's time doesn't count against the page
+        return slow_events(self, *args)
+
+    monkeypatch.setattr(DavClient, "events", slow_fetch)
+    monkeypatch.setattr(calview, "PAGE_SECONDS", 1)
+    assert b"Dentist" in c.get("/agenda?start=2026-11-20").data
 
 
 def test_event_view_rejects_bad_item_names(app):
