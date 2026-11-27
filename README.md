@@ -209,3 +209,19 @@ escaping, credential forgery and revocation.
 - Create/edit events and complete tasks from the web view
 - Week and day views
 - Sharing calendars between users
+
+## License
+
+Copyright © 2026 hometinker12
+
+This program is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the GNU General Public License in [LICENSE.md](LICENSE.md) for more details.
+
+[Radicale](https://github.com/Kozea/Radicale), which the auth plugin imports and the Radicale
+container image is built on, is licensed under the same terms: its source files say GPL
+version 3 or later.

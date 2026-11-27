@@ -15,3 +15,4 @@ All notable changes to this project are documented here. The format follows
 - Admin CLI (`radicale-apppass`) to create, list and revoke app passwords.
 - Docker images for Radicale (with the plugin) and the web app, plus a hardened
   Compose file.
+- License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).

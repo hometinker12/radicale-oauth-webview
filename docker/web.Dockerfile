@@ -4,7 +4,7 @@ ARG PYTHON_VERSION=3.13
 
 FROM python:${PYTHON_VERSION}-alpine AS build
 RUN python -m venv /venv
-COPY pyproject.toml README.md /src/
+COPY pyproject.toml README.md LICENSE.md /src/
 COPY src /src/src
 RUN /venv/bin/pip install --no-cache-dir "/src[web]"
 
@@ -15,6 +15,7 @@ ARG CREATED=unknown
 LABEL org.opencontainers.image.title="radicale-oauth-webview (web)" \
       org.opencontainers.image.description="OIDC-protected web calendar and app password manager for Radicale" \
       org.opencontainers.image.source="https://github.com/hometinker12/radicale-oauth-webview" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"

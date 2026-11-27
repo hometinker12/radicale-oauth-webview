@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "radicale-oauth-webview"
 dynamic = ["version"]
 description = "Radicale auth plugin with per-device app passwords, plus an OIDC-protected web calendar"
 readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE.md"]
 requires-python = ">=3.10"
 keywords = ["radicale", "caldav", "carddav", "oidc", "oauth2", "app-passwords", "calendar"]
 classifiers = [

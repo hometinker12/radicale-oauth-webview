@@ -10,12 +10,13 @@ ARG CREATED=unknown
 LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
       org.opencontainers.image.description="Radicale with the per-device app password auth plugin" \
       org.opencontainers.image.source="https://github.com/hometinker12/radicale-oauth-webview" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"
 
 USER root
-COPY pyproject.toml README.md /src/
+COPY pyproject.toml README.md LICENSE.md /src/
 COPY src /src/src
 RUN /app/bin/python -m pip install --no-cache-dir /src \
     && rm -rf /src
