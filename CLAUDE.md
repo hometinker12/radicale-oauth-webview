@@ -1,0 +1,184 @@
+# Agent instructions
+
+These rules apply to every change in this repository.
+
+This project is a Radicale auth plugin plus a Flask web app, shipped as two container
+images. The layout is below. Operator-facing options live in `README.md` (the
+configuration tables), `web.env.example`, `shared.env.example`, `.env.example` and
+`config/radicale/config`. Keep those in sync and don't duplicate them elsewhere.
+
+Do not tag a release, push a tag, push to a remote, or publish to PyPI or a container
+registry. Maintainers do that.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `src/radicale_oauth_webview/auth.py` | Radicale auth backend (`[auth] type = radicale_oauth_webview.auth`). |
+| `src/radicale_oauth_webview/service.py` | HMAC per-user credential the web app uses to call Radicale. |
+| `src/radicale_oauth_webview/store.py` | SQLite store: app passwords and user display settings. Shared by both containers. |
+| `src/radicale_oauth_webview/cli.py` | `radicale-apppass` admin CLI. |
+| `src/radicale_oauth_webview/web/__init__.py` | Flask app factory: OIDC sign-in, routes, CSRF, security headers. |
+| `src/radicale_oauth_webview/web/dav.py` | Minimal CalDAV/CardDAV client for Radicale. |
+| `src/radicale_oauth_webview/web/calview.py` | Pure functions: recurrence expansion, month grid, agenda, tasks. |
+| `src/radicale_oauth_webview/web/templates/`, `static/` | Jinja templates and the single stylesheet. |
+| `docker/radicale.Dockerfile`, `docker/web.Dockerfile` | The two images. |
+| `compose.yaml`, `config/radicale/config`, `scripts/init.sh` | Reference deployment. |
+| `tests/` | pytest suite; `conftest.py` runs a real Radicale over HTTP. |
+
+The plugin modules (`auth`, `service`, `store`, `cli`) must import only the standard
+library and Radicale. The Radicale image installs the package without the `web` extra,
+so importing Flask, Authlib, icalendar or requests from them breaks that image.
+
+## This repository is public
+
+Never commit deployment-specific information: real hostnames or domains, IP addresses,
+usernames, email addresses, identity provider URLs, client IDs, secrets, or paths from
+someone's server. Use `example.com`, `alice`/`bob`, and the RFC 5737 documentation
+ranges (`192.0.2.0/24`) in code, tests and docs. `web.env`, `shared.env`, `.env` and
+`data/` are gitignored; keep them that way, and never add real values to the `*.example`
+files.
+
+## One change per commit
+
+Put each logical change in its own commit. Do not bundle unrelated edits. Leave unrelated
+files untouched.
+
+A review comment, a bugfix, and a test addition are separate commits when they are
+separate changes. The test that shows a bugfix belongs in that bugfix commit.
+
+## Adversarial review of every commit
+
+Review every commit before the next change starts. The wording fixes at the end of that
+review stay in the same commit and are not reviewed again.
+
+1. Send the commit to independent adversarial review agents. Two is the minimum; use
+   three when the commit touches authentication, `service.py`, `store.py`, CSRF, session
+   handling, or anything listed under *Security invariants*. Reviewers try to break the
+   change: wrong behavior, an auth or isolation bypass, lost coverage, a test that does
+   not exercise the code it names, a fix that hides an error.
+2. Apply every finding that is more than a nit to that same commit. Amend the commit
+   when it has not been pushed.
+3. Review the updated commit again. Report what it still gets wrong, including leftover
+   nits. Do not repeat a finding the update already fixed.
+4. Repeat until every remaining finding is a nit.
+5. Apply those nits to that same commit, then move on to the next change.
+
+A nit is wording, naming, or formatting that does not change behavior and would not fail
+CI. Anything that can mislead a later reader about what the code or a test guarantees is
+not a nit.
+
+Reviewers report findings. They do not edit the tree. The implementing agent applies the fixes.
+
+## Security invariants
+
+These hold today and are covered by tests. A change that weakens one needs an explicit
+reason in the commit message and a reviewer who agrees.
+
+- **CSRF**: every `POST` is checked in the `before_request` hook against the session
+  token. Do not add state-changing `GET` routes.
+- **No JavaScript, strict CSP**: the CSP is `default-src 'none'` with `style-src 'self'`.
+  No inline `<script>`, `style=` attributes or event handlers. Per-calendar colors go
+  through `/collections.css`, and every color passes `dav.clean_color()` first.
+- **Escaping**: templates rely on Jinja autoescaping. Do not use `|safe` or `Markup` on
+  data that came from Radicale, the identity provider, or a form.
+- **Isolation**: routes resolve collections only through `DavClient.get_collection()`
+  for the signed-in user, and item names are validated before use. Never build a DAV
+  path from raw request input. Radicale's `owner_only` rights are a second layer, not
+  the only one.
+- **Service credential**: computed per request from `RADICALE_APPPASS_SERVICE_SECRET`
+  and the session user. It is never stored, logged, rendered or sent to a browser.
+- **App passwords**: generated server-side, shown once, stored only as SHA-256 digests,
+  bound to one username. Their alphabet never contains `:` so they cannot collide
+  with the `svc1:` prefix.
+- **Usernames**: every username from OIDC claims, the CLI or the plugin passes
+  `store.valid_username()`, because Radicale uses it as a path component.
+- **Logging**: never log passwords, the service credential, session contents, OIDC tokens
+  or secrets.
+
+## Radicale plugin constraints
+
+- Radicale rejects unknown options in its config file, so plugin settings come from
+  environment variables (`RADICALE_APPPASS_*`), not `[auth]` options.
+- `BaseAuth.login()` applies `lc_username`, `strip_domain` and the failed-login delay
+  before calling `_login()`. Do not reimplement those in the plugin.
+- Radicale's `script_name` only applies to proxied requests. The web app calls Radicale
+  directly on the internal network with plain paths. Keep both cases working.
+
+## Python in this repository
+
+Match the file you are editing. Leave neighboring lines as they are.
+
+### Versions
+
+`requires-python` is `>=3.10`. CI runs the lowest and the newest supported versions.
+Do not use syntax or standard-library behavior that 3.10 lacks. Modules that use `X | Y`
+annotations start with `from __future__ import annotations`. The web image uses the
+Python version in `docker/web.Dockerfile`; the Radicale image uses whatever Python the
+upstream Radicale image ships.
+
+### Checks
+
+```
+pip install -e ".[test]"
+pytest -q
+```
+
+The suite has to pass on Linux and Windows. Docker changes are verified by building both
+images and running `docker compose up` until both containers report `healthy`
+(see *Docker* below).
+
+### Tests
+
+Put a test next to the case it extends: `test_store.py`, `test_radicale_plugin.py`,
+`test_calview.py`, or `test_web.py`. Use the `radicale_server` fixture for anything that
+talks to Radicale; it runs a real Radicale with the plugin over HTTP. Mock OIDC by
+monkeypatching `app.extensions["oidc_client"]`, and sign in with `session_transaction()`.
+Assert the outcome a caller sees: a status code, rendered text, stored data, or what
+Radicale returns.
+
+An assertion that stays green when the branch it names is removed does not cover that
+branch. A bugfix commit includes the test that failed before the fix.
+
+When adding tests finds an existing bug, report it. Do not encode the defective result as
+the expected outcome. An either-status assertion, a comment that calls a reachable failure
+unreachable, or an assertion of the wrong contract is that encoding. Cross-user isolation
+and CSRF tests must assert that the other user's data is unchanged, not only the status code.
+
+### Errors and logging
+
+The web app logs through `app.logger`; the plugin logs through `radicale.log.logger`.
+Keep error messages specific. `DavError` becomes the friendly 502 page; do not catch it
+to hide a failure, and do not turn an unrelated exception into success. Malformed calendar
+data from a client is skipped with a warning so one bad item doesn't break a page.
+
+### Changelog, docs and config
+
+A user-visible change gets a bullet under `## [Unreleased]` in `CHANGELOG.md`. The version
+lives only in `src/radicale_oauth_webview/__init__.py` (`__version__`); `pyproject.toml`
+reads it dynamically.
+
+A new or changed environment variable is updated in all of: the docstring at the top of
+`web/__init__.py`, the matching `*.env.example` file, and the configuration table in
+`README.md`. A change to `config/radicale/config` that affects operators is described in
+`README.md`.
+
+## Docker
+
+- Both images run as uid 1000 so they can share the SQLite file. Keep that.
+- Containers run with a read-only root filesystem, `cap_drop: [ALL]` and
+  `no-new-privileges`. Anything that needs to write uses a volume or `/tmp`
+  (the web image sets `HOME=/tmp` for gunicorn).
+- Keep the OCI labels and the `VERSION`, `REVISION` and `CREATED` build args; the
+  publish pipeline will fill them in.
+- Do not publish ports in `compose.yaml`; the reverse proxy reaches the containers
+  over the external proxy network.
+- When testing locally, remove the containers, images, `data/`, the env files and any
+  Docker network you created afterwards. On Windows Git Bash, prefix `docker` commands
+  that pass container paths with `MSYS_NO_PATHCONV=1`.
+
+## Pull requests
+
+Review the diff and run the full suite before pushing. Do not push a change when it fails.
+When an assistant wrote part of the change, a person reviews it and the pull request says
+so. The style of new code matches the file around it. Maintainers merge after CI passes.
