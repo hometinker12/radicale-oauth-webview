@@ -32,6 +32,28 @@ in charge of who gets in, and gives each device its own random, revocable passwo
 
 Event and task editing happens in your calendar apps; the web view is read-only for now.
 
+## Screenshots
+
+Month view, with one color per calendar:
+
+![Month view](docs/screenshots/month.png)
+
+Agenda view:
+
+![Agenda view](docs/screenshots/agenda.png)
+
+Task lists with due dates and overdue flags (read-only; tasks are completed in your apps):
+
+![Task lists](docs/screenshots/tasks.png)
+
+Settings: collections, app passwords per device, and display preferences:
+
+![Settings](docs/screenshots/settings.png)
+
+Month view on a phone:
+
+<img src="docs/screenshots/month-mobile.png" alt="Month view on a phone" width="320">
+
 ## Security model
 
 - **App passwords**: 24 random characters (~119 bits), shown once, stored as SHA-256
