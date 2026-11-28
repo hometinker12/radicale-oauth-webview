@@ -300,6 +300,53 @@ after restoring).
 ## Backups
 
 Back up `data/` (calendars, contacts and the app password database) and the env files.
+The two parts of `data/` need different care.
+
+**App password database (`data/apppass/apppass.db`).** It is a SQLite database in WAL mode,
+so recent writes can sit in `apppass.db-wal` next to it. Copying `apppass.db` alone while
+the containers run can miss them or give you an inconsistent file. Use one of:
+
+- SQLite's own backup, which gives a consistent copy while the containers run. Run it on
+  the host, as root or uid 1000 (the owner of the files), with the `sqlite3` command-line
+  tool installed there:
+
+  ```sh
+  sqlite3 data/apppass/apppass.db ".backup '/backups/apppass.db'"
+  ```
+
+  The user running it needs write access to the destination and to `data/apppass/`,
+  because SQLite writes its `-shm` file there.
+- The same backup without the `sqlite3` tool, using the Python in the Radicale image. The
+  root filesystem is read-only, so write the copy to the mounted volume, copy it out, and
+  delete it:
+
+  ```sh
+  docker compose exec radicale python3 -c "import sqlite3; s = sqlite3.connect('/var/lib/radicale/apppass/apppass.db'); d = sqlite3.connect('/var/lib/radicale/apppass/backup.db'); s.backup(d); d.close()"
+  mv data/apppass/backup.db /backups/apppass.db
+  ```
+
+  (`data/apppass` is mounted at `/var/lib/radicale/apppass`, the default
+  `RADICALE_APPPASS_DB` location.)
+- Stop both containers (`docker compose stop`), then copy `apppass.db` together with any
+  `apppass.db-wal` and `apppass.db-shm` files beside it.
+
+**Calendars and contacts (`data/collections`).** These are plain files that Radicale writes
+as clients sync. A file copy doesn't coordinate with Radicale's writes, so a copy made while it runs is a
+point-in-time snapshot that can catch a change half-written. For a copy you can rely on, run
+`docker compose stop radicale` first and start it again afterwards, or take a filesystem or
+volume snapshot if your storage offers one.
+
+**Restoring.** To put the database back, stop both containers, put the restored
+`apppass.db` in place, and delete any `apppass.db-wal` and `apppass.db-shm` left beside it:
+a leftover `-wal` from the newer database can corrupt the older file or replay later
+writes. For a backup made by copying while stopped, restore the `.db`, `-wal` and `-shm`
+files together instead. A backup holds the app passwords as they were when it was taken. If one was
+revoked after that, restoring makes it work again, so after a restore revoke it again with
+`radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. See
+[Admin CLI](#admin-cli) for the commands and for what pruning does to a restore. If you
+restore because a secret was exposed, rotate it as described under
+[Security model](#security-model). Keep backups as protected as `data/`: they contain
+the password digests and the web session key.
 
 ## Container images
 
