@@ -245,9 +245,13 @@ def test_cli_list_escapes_what_a_terminal_would_act_on(tmp_path, capsys):
     rows = [("a1", "alice\n", "Phone\x1b]0;owned\x07"), ("b2", "bob", "Ph\u202eone \\x1b"),
             ("c3", "carol", "T\u00e9l\u00e9phone \U0001f4f1"),
             ("d4", "dave", "C1\x9b DEL\x7f ZW\u200b LS\u2028")]
-    with sqlite3.connect(db) as c:
-        c.executemany("INSERT INTO app_passwords (id, username, label, hash, created_at)"
-                      " VALUES (?, ?, ?, ?, 0)", [(i, u, lbl, i) for i, u, lbl in rows])
+    c = sqlite3.connect(db)
+    try:
+        with c:  # commits; the connection itself has to be closed separately
+            c.executemany("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                          " VALUES (?, ?, ?, ?, 0)", [(i, u, lbl, i) for i, u, lbl in rows])
+    finally:
+        c.close()
     assert cli_main(["--db", db, "list"]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
