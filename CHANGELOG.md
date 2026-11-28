@@ -94,6 +94,9 @@ All notable changes to this project are documented here. The format follows
   `radicale-apppass revoke <id>`.
 - A form sent with a CSRF token containing non-ASCII characters now gets the usual
   "session expired" page (400) instead of an internal server error.
+- A sign-in that can't complete (declined at the identity provider, or a callback link
+  that is old, reused or opened in another browser) now shows an error page (400) asking
+  to sign in again, instead of an internal server error.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

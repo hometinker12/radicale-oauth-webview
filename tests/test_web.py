@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 import yaml
+from authlib.integrations.base_client.errors import OAuthError
 from flask import Request
 from werkzeug.test import EnvironBuilder, run_wsgi_app
 
@@ -91,6 +92,42 @@ def test_callback_sets_session_and_lands_on_calendar(app, monkeypatch):
         assert s["user"] == "alice" and len(s["csrf"]) > 20
         assert abs(s["since"] - time.time()) < 60
     assert c.get("/calendar").status_code == 200
+
+
+@pytest.mark.parametrize("query", [
+    "error=access_denied&error_description=The+user+declined&state=x",  # declined at the IdP
+    "code=abc&state=nothing-pending",  # no sign-in under way in this browser
+])
+def test_callback_that_cannot_complete_shows_an_error_page(app, query):
+    c = app.test_client()
+    r = c.get(f"/callback?{query}")
+    assert r.status_code == 400 and b"Sign-in didn&#39;t complete" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+    assert c.get("/calendar").status_code == 302
+
+
+def test_callback_error_from_identity_provider_is_logged_on_one_short_line(app, caplog):
+    # The error code comes from the request, so it must not be able to forge log lines.
+    r = app.test_client().get("/callback?error=bad%0AFAKE+LOG+LINE" + "x" * 200)
+    assert r.status_code == 400
+    [record] = [rec for rec in caplog.records if "sign-in error" in rec.getMessage()]
+    line = record.getMessage()
+    assert "\n" not in line and "FAKE LOG LINE" in line and "x" * 60 not in line
+
+
+@pytest.mark.parametrize("error", [OAuthError(error="invalid_client"),  # e.g. a wrong secret
+                                   requests.ConnectionError("identity provider down")])
+def test_callback_lets_token_request_failures_through(app, monkeypatch, error):
+    # A server-side failure must reach the operator, not look like the user's mistake.
+    def fail():
+        raise error
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token", fail)
+    c = app.test_client()
+    with pytest.raises(type(error)):
+        c.get("/callback?code=abc&state=x")
+    with c.session_transaction() as s:
+        assert "user" not in s
 
 
 def test_session_ends_twelve_hours_after_sign_in_however_active(app, monkeypatch):

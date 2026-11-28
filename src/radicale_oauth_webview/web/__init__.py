@@ -32,6 +32,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
+from authlib.integrations.base_client.errors import MismatchingStateError
 from authlib.integrations.flask_client import OAuth
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session, url_for)
@@ -352,7 +353,20 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
 
     @app.get("/callback")
     def callback():
-        token = oidc().authorize_access_token()  # validates state, nonce, PKCE, id_token
+        # Two ways a sign-in ends in the browser, not on the server: the identity
+        # provider sent the user back with an error (they declined, say), or
+        # there is no matching sign-in state (an old or reused link, another
+        # browser). Errors from the token request itself, such as a wrong client
+        # secret, are left to propagate so the operator sees them.
+        if request.args.get("error"):
+            app.logger.warning("identity provider returned sign-in error %r",
+                               request.args["error"][:64])
+            abort(400, "Sign-in didn't complete. Go back and sign in again.")
+        try:
+            token = oidc().authorize_access_token()  # validates state, nonce, PKCE, id_token
+        except MismatchingStateError:
+            app.logger.warning("sign-in callback without a matching sign-in state")
+            abort(400, "Sign-in didn't complete. Go back and sign in again.")
         claims = dict(token.get("userinfo") or {})
         needs_more = (app.config["USERNAME_CLAIM"] not in claims or
                       (app.config["ALLOWED_GROUPS"] and app.config["GROUPS_CLAIM"] not in claims))
