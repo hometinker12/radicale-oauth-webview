@@ -209,6 +209,35 @@ def test_cli_roundtrip(tmp_path, capsys):
     assert cli_main(["--db", db, "revoke", entry_id]) == 1
 
 
+def test_cli_create_refuses_uppercase_username_and_suggests_lowercase(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "Alice", "Laptop"]) == 2
+    captured = capsys.readouterr()
+    assert "use alice" in captured.err
+    assert "password:" not in captured.out
+    assert Store(db).list(include_revoked=True) == []
+
+
+def test_cli_create_reports_an_invalid_name_without_suggesting_a_lowercase_one(
+        tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    # The Kelvin sign lowercases to ASCII "k", which would suggest another user's name.
+    assert cli_main(["--db", db, "create", "Kate", "Laptop"]) == 2
+    captured = capsys.readouterr()
+    assert "invalid username" in captured.err
+    assert "use " not in captured.err
+    assert "password:" not in captured.out
+    assert Store(db).list(include_revoked=True) == []
+
+
+def test_cli_create_keep_case_stores_the_name_as_given(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "--keep-case", "Alice", "Laptop"]) == 0
+    pw = re.search(r"password: (\S+)", capsys.readouterr().out).group(1)
+    assert Store(db).verify("Alice", pw)
+    assert not Store(db).verify("alice", pw)
+
+
 def test_cli_list_escapes_what_a_terminal_would_act_on(tmp_path, capsys):
     db = str(tmp_path / "cli.db")
     Store(db)

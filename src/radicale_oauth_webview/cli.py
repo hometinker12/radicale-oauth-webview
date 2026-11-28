@@ -40,6 +40,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("create", help="create an app password")
     p.add_argument("username")
     p.add_argument("label")
+    p.add_argument("--keep-case", action="store_true",
+                   help="allow uppercase letters in the username; only for"
+                        " deployments where Radicale doesn't lowercase logins")
 
     p = sub.add_parser("list", help="list app passwords")
     p.add_argument("username", nargs="?")
@@ -56,6 +59,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     store = Store(args.db)
 
     if args.cmd == "create":
+        # With lc_username = True (the reference config) Radicale lowercases the
+        # login before the plugin sees it, so a password stored for "Alice" would
+        # never match. Refuse rather than hand out a password that cannot work.
+        # Validate first: lower() of an invalid name (a Kelvin sign) is not a hint.
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        if args.username != args.username.lower() and not args.keep_case:
+            print(f"error: {_shown(args.username)} has uppercase letters. Radicale"
+                  " lowercases logins when lc_username = True (the reference"
+                  f" config), so use {_shown(args.username.lower())}. Pass --keep-case"
+                  " only if Radicale doesn't lowercase logins in your"
+                  " deployment.", file=sys.stderr)
+            return 2
         try:
             entry, password = store.create(args.username, args.label)
         except ValueError as e:

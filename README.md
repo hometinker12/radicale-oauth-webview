@@ -265,6 +265,12 @@ docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
 
 Use it to bootstrap, or as a break-glass when the identity provider is unavailable.
 
+Give `create` the username in lowercase. With `lc_username = True` (the reference config)
+Radicale lowercases every login, so a password stored for `Alice` could never match, and
+`create` refuses a name with uppercase letters. If Radicale doesn't lowercase
+logins in your deployment (`lc_username = False`), pass `--keep-case` to store the name
+as given.
+
 ## Removing a user
 
 1. Remove or disable the user at the identity provider, or take them out of the groups in

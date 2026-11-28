@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
 - Docker images for Radicale (with the plugin) and the web app, plus a hardened
   Compose file.
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
+- `radicale-apppass create` now refuses a username with uppercase letters. Radicale
+  lowercases logins with `lc_username = True`, so the password it printed could never
+  work. Use the lowercase name, or pass `--keep-case` if Radicale doesn't lowercase
+  logins in your deployment.
 
 ### Fixed
 - The web image's access log no longer records a user name from an `Authorization:

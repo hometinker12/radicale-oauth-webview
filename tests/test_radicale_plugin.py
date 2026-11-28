@@ -1,5 +1,7 @@
 """The plugin inside a real Radicale over HTTP, and its _login check called directly."""
 
+import re
+
 import requests
 
 from radicale_oauth_webview import service
@@ -14,6 +16,21 @@ def test_app_password_grants_access(radicale_server):
     _, pw = radicale_server["store"].create("alice", "Phone")
     assert propfind(radicale_server, "/alice/", "alice", pw) == 207
     assert propfind(radicale_server, "/alice/", "Alice", pw) == 207  # lc_username
+
+
+def test_cli_never_hands_out_a_password_for_a_name_radicale_lowercases(
+        radicale_server, capsys):
+    from radicale_oauth_webview.cli import main as cli_main
+
+    db = radicale_server["db"]
+    # The operator types the name as the user does; nothing may be created for it.
+    assert cli_main(["--db", db, "create", "Alice", "Phone"]) == 2
+    assert "password:" not in capsys.readouterr().out
+    assert radicale_server["store"].list(include_revoked=True) == []
+    # The suggested lowercase name gives a password that logs in as the user types it.
+    assert cli_main(["--db", db, "create", "alice", "Phone"]) == 0
+    pw = re.search(r"password: (\S+)", capsys.readouterr().out).group(1)
+    assert propfind(radicale_server, "/alice/", "Alice", pw) == 207
 
 
 def test_wrong_or_revoked_password_denied(radicale_server):
