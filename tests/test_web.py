@@ -26,7 +26,7 @@ from radicale_oauth_webview.cli import main as cli_main
 from radicale_oauth_webview.store import Store
 
 BASE_CFG = {
-    "SECRET_KEY": "test",
+    "SECRET_KEY": "k" * 40,
     "SERVICE_SECRET": "s" * 40,
     "OIDC_ISSUER": "https://idp.invalid/",
     "OIDC_CLIENT_ID": "calendar",
@@ -52,6 +52,27 @@ def app(radicale_server):
     application.test_store = radicale_server["store"]
     application.radicale = radicale_server
     return application
+
+
+def test_short_secret_key_is_refused(tmp_path):
+    cfg = {**BASE_CFG, "DB_PATH": str(tmp_path / "a.db"),
+           "RADICALE_INTERNAL_URL": "http://192.0.2.1:5232"}
+    with pytest.raises(RuntimeError, match="WEB_SECRET_KEY must be at least 32 characters"):
+        create_app({**cfg, "SECRET_KEY": "k" * 31})
+    assert create_app({**cfg, "SECRET_KEY": "k" * 32}).secret_key == "k" * 32
+
+
+def test_short_secret_key_from_environment_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("RADICALE_APPPASS_SERVICE_SECRET", "s" * 40)
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.invalid/")
+    monkeypatch.setenv("OIDC_CLIENT_ID", "calendar")
+    monkeypatch.setenv("RADICALE_APPPASS_DB", str(tmp_path / "a.db"))
+    # Surrounding whitespace, such as a stray space or CR in web.env, doesn't count.
+    monkeypatch.setenv("WEB_SECRET_KEY", "k" * 31 + " \r")
+    with pytest.raises(RuntimeError, match="WEB_SECRET_KEY must be at least 32 characters"):
+        create_app()
+    monkeypatch.setenv("WEB_SECRET_KEY", " " + "k" * 40 + "\n")
+    assert create_app().secret_key == "k" * 40
 
 
 def signed_in(app, user="alice"):

@@ -2,7 +2,7 @@
 
 Configuration (environment variables):
 
-  WEB_SECRET_KEY                   required, signs session cookies
+  WEB_SECRET_KEY                   required, 32+ characters, signs session cookies
   RADICALE_APPPASS_SERVICE_SECRET  required, shared with the Radicale plugin
   OIDC_ISSUER                      required, e.g. https://auth.example.com/application/o/calendar/
   OIDC_CLIENT_ID                   required
@@ -46,6 +46,7 @@ from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, val
 MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
+MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
@@ -163,6 +164,8 @@ def fmt_range(start: Any, end: Any, all_day: bool, clock24: bool) -> str:
 def create_app(test_config: Optional[dict] = None) -> Flask:
     app = Flask(__name__)
     app.config.update(config_from_env() if test_config is None else test_config)
+    if len(app.config["SECRET_KEY"]) < MIN_SECRET_KEY_LEN:
+        raise RuntimeError(f"WEB_SECRET_KEY must be at least {MIN_SECRET_KEY_LEN} characters")
     if len(app.config["SERVICE_SECRET"]) < service.MIN_SECRET_LEN:
         raise RuntimeError("RADICALE_APPPASS_SERVICE_SECRET is too short")
     app.config.update(

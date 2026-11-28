@@ -113,3 +113,10 @@ All notable changes to this project are documented here. The format follows
   endpoint for it, it now checks that the answer is about the same subject (`sub`) as
   the ID token, as OpenID Connect requires, and refuses the sign-in otherwise. Before,
   the UserInfo claims were merged in without checking the subject.
+- **Breaking:** the web app refuses to start when `WEB_SECRET_KEY` is shorter than 32
+  characters. The key signs the session cookies, so a short one could be guessed
+  offline from a single cookie and then used to sign in as anyone. Keys made by
+  `scripts/init.sh` are 48 characters. If yours is shorter, replace it in `web.env`
+  with a new random one, for example from
+  `head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | cut -c1-48` as `init.sh` does;
+  everyone is signed out once.
