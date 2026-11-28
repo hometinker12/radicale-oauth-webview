@@ -261,6 +261,7 @@ docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
 docker compose exec radicale /app/bin/radicale-apppass list
 docker compose exec radicale /app/bin/radicale-apppass revoke <id>
 docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
+docker compose exec radicale /app/bin/radicale-apppass prune --older-than 365
 ```
 
 Use it to bootstrap, or as a break-glass when the identity provider is unavailable.
@@ -270,6 +271,15 @@ Radicale lowercases every login, so a password stored for `Alice` could never ma
 `create` refuses a name with uppercase letters. If Radicale doesn't lowercase
 logins in your deployment (`lc_username = False`), pass `--keep-case` to store the name
 as given.
+
+Revoked app passwords stay in the database, and `list --all` shows them, so you can see
+what was revoked and when it was last used. `prune --older-than DAYS` (DAYS is at least 1)
+deletes the ones revoked more than DAYS days ago and prints how many it removed. It never
+touches active app passwords, and the limit on active app passwords per user is unaffected.
+Pruned rows are gone from `list --all`, so keep the age as long as you want that history.
+A backup restores the rows as they were when it was taken, so pruned rows come back, and
+restoring one from before a revocation makes that password work again (revoke it again
+after restoring).
 
 ## Removing a user
 
@@ -283,8 +293,9 @@ as given.
 3. Their calendars and address books stay in `data/collections/collection-root/alice/`.
    Delete that directory to remove them (the files belong to uid 1000, so this may need
    `sudo`). Their display settings, a web session key, and the revoked app password entries
-   (device names, dates and password digests) stay in `data/apppass/apppass.db`; no
-   command removes them. Don't give the name to someone else; see [Security model](#security-model).
+   (device names, dates and password digests) stay in `data/apppass/apppass.db`;
+   `prune --older-than DAYS` removes the revoked entries after a while, and no command
+   removes the settings and key. Don't give the name to someone else; see [Security model](#security-model).
 
 ## Backups
 

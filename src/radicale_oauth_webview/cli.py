@@ -1,4 +1,4 @@
-"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user}."""
+"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,prune}."""
 
 import argparse
 import sys
@@ -54,6 +54,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("revoke-user", help="revoke all of a user's app passwords"
                                            " and sign out their web sessions")
     p.add_argument("username")
+
+    p = sub.add_parser("prune", help="delete app passwords revoked a while ago")
+    p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
+                   help="delete rows revoked more than DAYS days ago (at least 1)")
 
     args = parser.parse_args(argv)
     store = Store(args.db)
@@ -111,6 +115,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         count = store.revoke_all(args.username)
         print(f"revoked {count} app password{'' if count == 1 else 's'};"
               " web sessions signed out")
+    elif args.cmd == "prune":
+        try:
+            count = store.prune_revoked(args.older_than)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"removed {count} revoked app password{'' if count == 1 else 's'}")
     return 0
 
 

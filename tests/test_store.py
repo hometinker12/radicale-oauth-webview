@@ -306,6 +306,92 @@ def test_cli_revoke_user(tmp_path, capsys):
     assert not store.verify("bob", bobs)
 
 
+def _set_revoked_at(db, entry_id, when):
+    import sqlite3
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE app_passwords SET revoked_at = ? WHERE id = ?",
+                     (when, entry_id))
+    conn.close()
+
+
+def test_cli_prune_removes_only_old_revoked_rows(tmp_path, capsys):
+    import time
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    old, _ = store.create("alice", "Old")
+    recent, _ = store.create("alice", "Recent")
+    active, active_pw = store.create("alice", "Active")
+    other, _ = store.create("bob", "Other old")
+    store.revoke(old.id)
+    store.revoke(recent.id)
+    store.revoke(other.id)
+    now = int(time.time())
+    _set_revoked_at(db, old.id, now - 31 * 86400)
+    _set_revoked_at(db, other.id, now - 400 * 86400)
+    _set_revoked_at(db, recent.id, now - 5 * 86400)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 2 revoked app passwords" in capsys.readouterr().out
+    assert {e.id for e in store.list(include_revoked=True)} == {recent.id, active.id}
+    assert store.verify("alice", active_pw)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert len(store.list(include_revoked=True)) == 2
+
+
+def test_cli_prune_cutoff_is_exact(tmp_path, monkeypatch, capsys):
+    now = 1_800_000_000
+    monkeypatch.setattr(store_mod.time, "time", lambda: now)
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    inside, _ = store.create("alice", "Inside")
+    on_cutoff, _ = store.create("alice", "On cutoff")
+    past, _ = store.create("alice", "Past")
+    for e in (inside, on_cutoff, past):
+        store.revoke(e.id)
+    _set_revoked_at(db, inside.id, now - 30 * 86400 + 1)
+    _set_revoked_at(db, on_cutoff.id, now - 30 * 86400)
+    _set_revoked_at(db, past.id, now - 30 * 86400 - 1)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 1 revoked app password\n" in capsys.readouterr().out
+    assert {e.id for e in store.list(include_revoked=True)} == {inside.id, on_cutoff.id}
+
+
+@pytest.mark.parametrize("days", ["0", "-1"])
+def test_cli_prune_refuses_days_below_one(tmp_path, capsys, days):
+    import time
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Old")
+    store.revoke(entry.id)
+    _set_revoked_at(db, entry.id, int(time.time()) - 400 * 86400)
+    assert cli_main(["--db", db, "prune", "--older-than", days]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
+@pytest.mark.parametrize("argv", [["prune"], ["prune", "--older-than", "soon"]])
+def test_cli_prune_refuses_a_missing_or_non_numeric_age(tmp_path, capsys, argv):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Old")
+    store.revoke(entry.id)
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--db", db] + argv)
+    assert exc.value.code == 2
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
+def test_cli_prune_accepts_an_absurdly_large_age(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Phone")
+    store.revoke(entry.id)
+    assert cli_main(["--db", db, "prune", "--older-than", "99999999999999999999"]) == 0
+    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
 @pytest.mark.parametrize("username,code", [("Alice", 1), ("alcie", 1), ("../x", 2)])
 def test_cli_revoke_user_refuses_unknown_or_invalid_names(tmp_path, capsys, username, code):
     db = str(tmp_path / "cli.db")

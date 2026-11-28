@@ -206,6 +206,20 @@ class Store:
                              " WHERE username = ? AND revoked_at IS NULL",
                              (int(time.time()), username)).rowcount
 
+    def prune_revoked(self, older_than_days: int) -> int:
+        """Delete app passwords revoked more than ``older_than_days`` days ago;
+        returns how many. Active rows are never touched, so the per-user limit
+        (which counts only active rows) is unaffected."""
+        if older_than_days < 1:
+            raise ValueError("days must be at least 1")
+        cutoff = int(time.time()) - older_than_days * 86400
+        if cutoff < 0:
+            return 0
+        with self._conn() as c:
+            return c.execute("DELETE FROM app_passwords"
+                             " WHERE revoked_at IS NOT NULL AND revoked_at < ?",
+                             (cutoff,)).rowcount
+
     def get_settings(self, username: str) -> UserSettings:
         with self._conn() as c:
             row = c.execute("SELECT * FROM user_settings WHERE username = ?",
