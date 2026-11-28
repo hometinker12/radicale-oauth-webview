@@ -29,9 +29,10 @@ request line, or the client's own malformed header line or value) and, at
 debug level, "Ignored premature client disconnection" (with the unparsed
 bytes, which can include headers). The first two are formatted with their
 arguments, lose any ``user:password@`` after ``://`` and everything from
-their first ``?`` on, and are escaped, so a backslash gunicorn's own ``%r`` added shows as ``\\x5c``; the third keeps
-only its text, as does either of the others if formatting it fails. A
-traceback that logging appends to a message is left as it is.
+their first ``?`` on, and are escaped, so a backslash gunicorn's own ``%r``
+added shows as ``\\x5c``; the third keeps only its text, as does either of
+the others if formatting it fails. A traceback that logging appends to a
+message is left as it is.
 """
 
 from __future__ import annotations
@@ -55,7 +56,10 @@ _FORMAT_KEY = re.compile(r"%\(([^)]*)\)")
 
 
 def _format_keys(fmt: str) -> set[str]:
-    """The atom names ``%(name)s`` in ``fmt`` (not an escaped ``%%(name)s``); ``{header}i`` names lowercased."""
+    """The atom names ``%(name)s`` in ``fmt`` (not an escaped ``%%(name)s``).
+
+    ``{header}i`` names are lowercased.
+    """
     return {key.lower() if key.startswith("{") else key
             for key in _FORMAT_KEY.findall(fmt.replace("%%", ""))}
 
