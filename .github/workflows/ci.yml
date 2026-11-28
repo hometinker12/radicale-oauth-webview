@@ -15,13 +15,30 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.13"]
+        include:
+          # Test the dependency versions the web image ships (the gunicorn
+          # access-log tests depend on them). Keep this equal to the Python
+          # version in docker/web.Dockerfile, and change it with that file.
+          # The 3.10 job keeps pyproject's ranges: it tests the lowest
+          # supported Python, which the lock (made with 3.13) does not cover.
+          - python-version: "3.13"
+            constraints: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - run: pip install -e ".[test]"
+      - name: Install
+        run: |
+          if [ "${{ matrix.constraints }}" = "true" ]; then
+            # pip turns on hash checking when a constraints file has hashes,
+            # which rejects the editable install, so keep only the pins.
+            grep -oE '^[A-Za-z0-9_.-]+==[^ ]+' docker/requirements-web.txt > constraints.txt
+            pip install -e ".[test]" -c constraints.txt
+          else
+            pip install -e ".[test]"
+          fi
       - run: pytest -q
 
   docker-build:
