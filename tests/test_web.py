@@ -589,7 +589,6 @@ gunicorn_only = pytest.mark.skipif(sys.platform == "win32",
                                    reason="gunicorn needs fcntl, which Windows lacks")
 
 
-@gunicorn_only
 @pytest.mark.parametrize("text, logged", [
     ("/x%0a192.0.2.9%20-%20-", "/x%0a192.0.2.9%20-%20-"),  # percent-encoding stays
     ("/x\n\r\t\x00\x1b[31m\x7f\x85\x9b", "/x\\x0a\\x0d\\x09\\x00\\x1b[31m\\x7f\\x85\\x9b"),
@@ -598,7 +597,7 @@ gunicorn_only = pytest.mark.skipif(sys.platform == "win32",
     ("Mozilla/5.0 (X11; Linux) ~", "Mozilla/5.0 (X11; Linux) ~"),
 ])
 def test_log_safe_escapes_what_a_terminal_or_log_reader_would_act_on(text, logged):
-    from radicale_oauth_webview.web.accesslog import log_safe
+    from radicale_oauth_webview.web.logsafe import log_safe
 
     assert log_safe(text) == logged
 
@@ -1285,3 +1284,18 @@ def test_clean_color_and_clock():
     assert fmt_clock(datetime(2026, 1, 1, 15, 30), False) == "3:30pm"
     assert fmt_clock(datetime(2026, 1, 1, 0, 0), False) == "12am"
     assert fmt_clock(datetime(2026, 1, 1, 15, 30), True) == "15:30"
+
+
+def test_exception_log_line_escapes_the_request_path(app, caplog):
+    @app.route("/boom/<rest>")
+    def boom(rest):
+        raise RuntimeError("kaboom")
+
+    app.config.update(TESTING=False, PROPAGATE_EXCEPTIONS=False)
+    with caplog.at_level(logging.ERROR, logger=app.logger.name):
+        r = app.test_client().get("/boom/a%0aFAKE%20LINE%c2%85x")
+    assert r.status_code == 500
+    records = [rec for rec in caplog.records if rec.getMessage().startswith("Exception on")]
+    assert len(records) == 1
+    assert records[0].getMessage() == "Exception on /boom/a\\x0aFAKE LINE\\x85x [GET]"
+    assert records[0].exc_info[0] is RuntimeError

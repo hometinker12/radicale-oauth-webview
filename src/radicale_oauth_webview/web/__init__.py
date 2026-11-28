@@ -42,6 +42,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from radicale_oauth_webview import service
 from radicale_oauth_webview.web import calview
 from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError
+from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
 MAX_COLLECTION_NAME = 80
@@ -163,8 +164,16 @@ def fmt_range(start: Any, end: Any, all_day: bool, clock24: bool) -> str:
             f"{fmt_date(end)} {fmt_clock(end, clock24)}")
 
 
+class _App(Flask):
+    def log_exception(self, exc_info) -> None:
+        # Flask's own line has the percent-decoded path, which can hold a
+        # newline or a control character.
+        self.logger.error("Exception on %s [%s]", log_safe(request.path),
+                          log_safe(request.method), exc_info=exc_info)
+
+
 def create_app(test_config: Optional[dict] = None) -> Flask:
-    app = Flask(__name__)
+    app = _App(__name__)
     app.config.update(config_from_env() if test_config is None else test_config)
     if len(app.config["SECRET_KEY"]) < MIN_SECRET_KEY_LEN:
         raise RuntimeError(f"WEB_SECRET_KEY must be at least {MIN_SECRET_KEY_LEN} characters")

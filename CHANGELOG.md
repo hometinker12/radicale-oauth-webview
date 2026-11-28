@@ -29,6 +29,9 @@ All notable changes to this project are documented here. The format follows
   Gunicorn passed every request header (the session Cookie, Authorization), the query
   string with the OIDC code and more as the record's arguments, and when a log handler
   failed, Python's `logging` printed them to stderr.
+- The web app's error log line for an unhandled exception no longer writes the request
+  path as it was decoded. A path such as `/x%0aFAKE` put a newline, or a control
+  character, into the log; the path is now escaped like the access log's fields.
 - The web image's access log no longer records a user name from an `Authorization:
   Basic` header. Gunicorn logged everything before the first colon of the decoded
   header, so a client that sent a secret there, with or without a colon, got it
