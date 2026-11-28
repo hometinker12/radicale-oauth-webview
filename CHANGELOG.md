@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 - The Radicale image no longer keeps a copy of the plugin sources in an image layer,
   which makes the image slightly smaller.
 
+### Fixed
+- Opening an event whose item doesn't exist in your own collection now shows the
+  "Not found" page instead of the "Calendar server unavailable" error.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

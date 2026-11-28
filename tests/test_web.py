@@ -1198,13 +1198,13 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
         # Raw URL: %2F reaches the app as "/", where the item name is refused.
         r = alice.get(f"/event?c={mine.id}&i={item}")
         assert r.status_code == 404, item
-    # These pass the app's item-name check, so they reach Radicale, which refuses the
-    # path or has no such item. The status is not asserted: a missing item currently
-    # shows the 502 page (a known bug, to be fixed separately). What matters here is
-    # that none of bob's data comes back and, below, that it is unchanged.
+    # These pass the app's item-name check, so they reach Radicale, which has no item
+    # at that path and answers 404, so the app shows its 404 page. None of bob's data
+    # comes back and, below, it is unchanged.
     for item in (f"..%5Cbob%5C{cal.id}%5Ce1.ics",  # backslashes
                  f"..%252Fbob%252F{cal.id}%252Fe1.ics"):
         r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert r.status_code == 404, item
         assert b"Bobs-private" not in r.data, item
     # Her own event is still served, so the 404s above are not just a broken route.
     assert alice.get("/event", query_string={"c": mine.id, "i": "own.ics"}).status_code == 200
@@ -1589,6 +1589,33 @@ def test_preferences_change_display(app):
 def test_radicale_down_shows_friendly_error(app):
     app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:1"
     r = signed_in(app).get("/calendar")
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+def test_event_for_a_missing_item_is_404_not_502(app):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+    r = c.get("/event", query_string={"c": mine.id, "i": "missing.ics"})
+    assert r.status_code == 404 and b"Not found" in r.data
+
+
+def test_event_other_radicale_failure_is_still_502(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+
+    class Resp:
+        status_code = 500
+        text = ""
+
+    real = requests.Session.request
+
+    def request(self, method, *a, **k):
+        return Resp() if method == "GET" else real(self, method, *a, **k)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = c.get("/event", query_string={"c": mine.id, "i": "x.ics"})
     assert r.status_code == 502 and b"Calendar server unavailable" in r.data
 
 

@@ -41,7 +41,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
 from radicale_oauth_webview.web import calview
-from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError
+from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError, DavNotFound
 from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
@@ -504,7 +504,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         coll = collection_or_404(client, request.args.get("c", ""))
         try:
             ics = client.get_item(coll, request.args.get("i", ""))
-        except ValueError:
+        except (ValueError, DavNotFound):
             abort(404)
         detail = calview.event_detail(ics, tz(), request.args.get("start"),
                                       request.args.get("rid"))
