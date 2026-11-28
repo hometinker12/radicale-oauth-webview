@@ -440,6 +440,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             first = date.fromisoformat(request.args.get("start", ""))
         except ValueError:
             first = today
+        if not 1900 <= first.year <= 2200:  # the years the month view allows
+            first = today
         last = first + timedelta(days=59)
         client = dav()
         cals = [c for c in client.list_collections() if c.events]

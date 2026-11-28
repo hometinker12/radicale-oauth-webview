@@ -7,9 +7,10 @@ import socket
 import sqlite3
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import pytest
 import requests
@@ -559,6 +560,23 @@ def test_month_agenda_and_event_views(app):
 
     css = c.get("/collections.css")
     assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
+
+
+@pytest.mark.parametrize("start", ["9999-12-01", "0001-01-01", "1899-12-31", "2201-01-01"])
+def test_agenda_start_outside_supported_years_shows_today(app, start):
+    c = signed_in(app)
+    r = c.get(f"/agenda?start={start}")
+    assert r.status_code == 200
+    today = datetime.now(ZoneInfo(BASE_CFG["DEFAULT_TIMEZONE"])).date()
+    days = (today, today - timedelta(days=1))  # in case midnight passed
+    starts = {(d - timedelta(days=60)).isoformat() for d in days}
+    assert any(f"start={s}".encode() in r.data for s in starts)
+
+
+@pytest.mark.parametrize("start, prev", [("1900-01-01", "1899-11-02"), ("2200-12-31", "2200-11-01")])
+def test_agenda_start_on_first_and_last_supported_day_is_kept(app, start, prev):
+    r = signed_in(app).get(f"/agenda?start={start}")
+    assert r.status_code == 200 and f"start={prev}".encode() in r.data
 
 
 def test_runaway_recurrence_does_not_block_pages(app):

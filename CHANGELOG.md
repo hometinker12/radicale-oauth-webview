@@ -97,6 +97,8 @@ All notable changes to this project are documented here. The format follows
 - A sign-in that can't complete (declined at the identity provider, or a callback link
   that is old, reused or opened in another browser) now shows an error page (400) asking
   to sign in again, instead of an internal server error.
+- The agenda now shows today when its start date is outside 1900-2200, the years the
+  month view allows, instead of failing with an error for a date near year 1 or 9999.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in
