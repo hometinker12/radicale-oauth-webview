@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -1215,11 +1216,167 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
     assert bob.get("/settings").status_code == 200
 
 
-def test_collection_name_is_escaped(app):
+# One value for every field that reaches a page from Radicale, the identity provider or a
+# form. The tests look for its escaped form, so a template that stops escaping fails them.
+EVIL = "<x-evil>\"'&</style>"
+EVIL_HTML = b"&lt;x-evil&gt;&#34;&#39;&amp;&lt;/style&gt;"
+
+
+def assert_escaped(body, times=1):
+    assert body.count(EVIL_HTML) >= times, body
+    assert b"<x-evil" not in body and b"</style>" not in body
+    assert b"\"'&" not in body
+
+
+def event_href(month_page):
+    href = re.search(rb'href="(/event\?[^"]+)"', month_page).group(1)
+    return href.decode().replace("&amp;", "&")
+
+
+def test_collection_name_is_escaped_on_every_page_that_shows_it(app):
     c = signed_in(app)
     make_calendar(c, "<script>alert(1)</script>")
     body = c.get("/settings").data
     assert b"<script>alert" not in body and b"&lt;script&gt;" in body
+
+    # The name goes through Radicale and comes back; every page that shows it escapes it.
+    for user, kind, pages in (
+            ("bob", "calendar", ("/calendar?month=2026-11", "/agenda?start=2026-11-20")),
+            ("carol", "tasks", ("/tasks",))):
+        c = signed_in(app, user)
+        r = c.post("/settings/collections", data={"csrf": "tok", "kind": kind, "name": EVIL,
+                                                  "color": "#ff0000"}, follow_redirects=True)
+        assert_escaped(r.data, 2)  # the "Created" flash and the list in Settings
+        coll = dav_for(app, user).list_collections()[0]
+        assert coll.name == EVIL
+        for page in ("/settings", f"/settings/collections/{coll.id}",
+                     f"/settings/collections/{coll.id}/delete", *pages):
+            r = c.get(page)
+            assert r.status_code == 200, page
+            assert_escaped(r.data)
+        r = c.post(f"/settings/collections/{coll.id}", data={"csrf": "tok", "name": EVIL + "2",
+                                                              "color": "#00ff00"},
+                   follow_redirects=True)
+        assert_escaped(r.data, 2)
+        r = c.post(f"/settings/collections/{coll.id}/delete",
+                   data={"csrf": "tok", "confirm_name": EVIL + "2"}, follow_redirects=True)
+        assert r.status_code == 200 and dav_for(app, user).list_collections() == []
+        assert_escaped(r.data)
+
+
+def test_collection_name_is_escaped_in_the_event_page(app):
+    c = signed_in(app)
+    make_calendar(c, EVIL)
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    assert_escaped(c.get(event_href(c.get("/calendar?month=2026-11").data)).data)
+
+
+def test_event_fields_from_radicale_are_escaped_on_every_page(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    ics = (EVENT.replace("SUMMARY:Dentist <b>", "SUMMARY:" + EVIL)
+           .replace("LOCATION:Main St", "LOCATION:" + EVIL)
+           .replace("DESCRIPTION:Bring card", "DESCRIPTION:" + EVIL)
+           .replace("END:VEVENT", "URL:http://example.com/" + EVIL + "\r\nEND:VEVENT"))
+    client.put_item(cal, "e1.ics", ics)
+
+    month = c.get("/calendar?month=2026-11").data
+    assert_escaped(month, 2)  # the chip's title attribute and its text
+    assert_escaped(c.get("/agenda?start=2026-11-20").data, 2)  # summary and location
+    detail = c.get(event_href(month)).data
+    assert_escaped(detail, 5)  # title, heading, location, link and description
+    assert b"http://example.com/" + EVIL_HTML in detail
+
+
+def test_event_url_with_a_script_scheme_is_text_not_a_link(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    ics = EVENT.replace("END:VEVENT", "URL:javascript:alert(1)\r\nEND:VEVENT")
+    client.put_item(client.list_collections()[0], "e1.ics", ics)
+    detail = c.get(event_href(c.get("/calendar?month=2026-11").data)).data
+    assert b"javascript:alert(1)" in detail
+    assert b"href=\"javascript" not in detail and b"href='javascript" not in detail
+
+
+def test_task_fields_from_radicale_are_escaped(app):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO.replace("Buy milk", EVIL).replace(
+        "END:VTODO", "DESCRIPTION:" + EVIL + "\r\nEND:VTODO"))
+    done = TODO.replace("UID:t1", "UID:t2").replace("Buy milk", EVIL)
+    client.put_item(lst, "t2.ics", done.replace("END:VTODO", "STATUS:COMPLETED\r\nEND:VTODO"))
+    assert_escaped(c.get("/tasks").data, 3)  # open summary and note, completed summary
+
+
+def test_app_password_label_is_escaped(app):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": EVIL, "csrf": "tok"})
+    assert r.status_code == 200
+    assert_escaped(r.data)
+    assert_escaped(c.get("/settings").data)
+
+
+def test_site_name_is_escaped(app):
+    app.config["SITE_NAME"] = EVIL
+    assert_escaped(app.test_client().get("/").data, 2)  # title and brand
+
+
+def put_raw_color(app, coll, color):
+    root = ET.Element("{DAV:}propertyupdate")
+    prop = ET.SubElement(ET.SubElement(root, "{DAV:}set"), "{DAV:}prop")
+    ET.SubElement(prop, "{http://apple.com/ns/ical/}calendar-color").text = color
+    dav_for(app)._request("PROPPATCH", coll.href, ET.tostring(root))
+
+
+HOSTILE_COLORS = [
+    "red;} body{display:none} x{",
+    "#fff</style>",
+    "url(javascript:alert(1))",
+    "expression(alert(1))",
+    "#ff0000;}body{display:none}",
+    "#ff0000 ; background:url(//192.0.2.1/x)",
+    "#ggg000",
+    "#ff0000\n}body{display:none}",
+]
+
+
+def test_collections_css_only_ever_holds_cleaned_colors(app):
+    c = signed_in(app)
+    colors = {"v0": ("#AABBCC", "#aabbcc"), "v1": ("#11223344", "#112233")}
+    colors.update({f"h{i}": (h, "#2f5bd3") for i, h in enumerate(HOSTILE_COLORS)})
+    for name in colors:
+        make_calendar(c, name)
+    expected = []
+    for coll in dav_for(app).list_collections():
+        raw, cleaned = colors[coll.name]
+        put_raw_color(app, coll, raw)  # Radicale keeps what it is sent
+        expected.append(f".{coll.css}{{--cal:{cleaned}}}")
+    assert len(expected) == len(colors)
+
+    r = c.get("/collections.css")
+    assert r.status_code == 200 and r.mimetype == "text/css"
+    assert sorted(r.get_data(as_text=True).splitlines()) == sorted(expected)
+    for frag in (*HOSTILE_COLORS, "display", "javascript", "expression", "url(", "</style",
+                 "192.0.2.1"):
+        assert frag.encode() not in r.data
+
+
+def test_collections_css_requires_sign_in_and_only_lists_own_collections(app):
+    make_calendar(signed_in(app, "bob"), "Bob's", color="#00ff00")
+    make_calendar(signed_in(app, "alice"), "Mine", color="#0000ff")
+    bob_cal = dav_for(app, "bob").list_collections()[0]
+    alice_cal = dav_for(app, "alice").list_collections()[0]
+    assert app.test_client().get("/collections.css").status_code == 302
+    r = signed_in(app, "alice").get("/collections.css")
+    assert r.status_code == 200
+    assert r.get_data(as_text=True) == f".{alice_cal.css}{{--cal:#0000ff}}\n"
+    assert bob_cal.css.encode() not in r.data
 
 
 # -- calendar views -------------------------------------------------------------
@@ -1471,7 +1628,9 @@ def test_site_name_in_header(app):
 
 def test_security_headers(app):
     r = app.test_client().get("/")
-    assert "default-src 'none'" in r.headers["Content-Security-Policy"]
+    assert r.headers["Content-Security-Policy"] == (
+        "default-src 'none'; style-src 'self'; img-src 'self'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     assert r.headers["Cache-Control"] == "no-store"
 
 
