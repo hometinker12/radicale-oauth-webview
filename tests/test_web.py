@@ -516,7 +516,6 @@ def test_web_image_access_log_line_has_no_code_and_no_forged_line(web_image_logg
     environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw + "?code=s3cr3t&state=x",
                "PATH_INFO": "/x\n" + forged, "QUERY_STRING": "code=s3cr3t&state=x",
                "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
-               "HTTP_AUTHORIZATION": "Basic " + base64.b64encode(user).decode(),
                "HTTP_REFERER": "https://example.com/\x85\x9b31m",
                # gunicorn 27 refuses C0 controls in headers; this checks the escaping anyway.
                "HTTP_USER_AGENT": 'x\x1b[2J\x7f"\n' + forged}
@@ -524,13 +523,29 @@ def test_web_image_access_log_line_has_no_code_and_no_forged_line(web_image_logg
                             SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
     logged = (tmp_path / "access.log").read_text(encoding="utf-8")
     assert "s3cr3t" not in logged
-    line, = logged.splitlines()  # splitlines() also breaks at U+0085 and U+2028
+    line, = logged.splitlines()  # splitlines() also breaks at U+0085
     assert logged == line + "\n" and all(" " <= ch <= "~" for ch in line)
-    assert line.startswith(
-        '192.0.2.1 - alice\\x0a192.0.2.9 - - [x] \\x22GET /admin HTTP/1.1\\x22 200\\u2028 [')
+    assert line.startswith('192.0.2.1 - - [')
     assert line.endswith(
         f'] "GET {raw} HTTP/1.1" 404 0 "https://example.com/\\x85\\x9b31m"'
         ' "x\\x1b[2J\\x7f\\x22\\x0a192.0.2.9 - - [x] \\x22GET /admin HTTP/1.1\\x22 200"')
+
+
+@gunicorn_only
+@pytest.mark.parametrize("credentials", [b"s3cr3tt0ken", b"alice:s3cr3t"])
+def test_web_image_access_log_has_no_basic_auth_user(web_image_logger, tmp_path,
+                                                     credentials):
+    # gunicorn logs everything before the first colon of a Basic header as the user.
+    encoded = base64.b64encode(credentials).decode()
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/", "PATH_INFO": "/",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_AUTHORIZATION": "Basic " + encoded}
+    web_image_logger.access(SimpleNamespace(status="200 OK", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    line = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert line.startswith("192.0.2.1 - - [")
+    for secret in (credentials.decode(), encoded, "s3cr3t", "alice"):
+        assert secret not in line
 
 
 @gunicorn_only

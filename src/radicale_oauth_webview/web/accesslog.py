@@ -3,14 +3,18 @@
 The default access log line has the whole request line, and the sign-in
 callback's query string holds the OIDC authorization code. The ``%(U)s``
 atom has no query, but gunicorn fills it from the percent-decoded path, and
-its own escaping only covers double quotes, so ``/x%0a...`` or a Basic auth
-user name could write a newline into the access log, and the Referer or user
-agent a C1 control such as NEL (U+0085) or CSI (U+009B). This logger sets
-``%(U)s`` to the request target as the client sent it (still
-percent-encoded) without its query, or any ``user:password@`` of an
-absolute-form target, and escapes every character of every atom that isn't
-printable ASCII, and the double quote and the backslash, so an escape can't
-be faked either.
+its own escaping only covers double quotes, so ``/x%0a...`` could write a
+newline into the access log, and the Referer or user agent a C1 control such
+as NEL (U+0085) or CSI (U+009B). This logger sets ``%(U)s`` to the request
+target as the client sent it (still percent-encoded) without its query, or
+any ``user:password@`` of an absolute-form target, and escapes every
+character of every atom that isn't printable ASCII, and the double quote and
+the backslash, so an escape can't be faked either.
+
+``%(u)s`` is always ``-``. Gunicorn fills it from the part of a decoded
+``Authorization: Basic`` header before its first colon, so a client that
+sends a secret there, with or without a colon, would have it logged. The web
+app signs users in with OIDC and never reads Basic credentials.
 
 gunicorn 27 also quotes a request in three error log messages, matched here
 by their text: "Error handling request" (a request that raised), "Invalid
@@ -87,6 +91,7 @@ class AccessLogger(Logger):
 
     def atoms(self, resp, req, environ, request_time):
         atoms = super().atoms(resp, req, environ, request_time)
+        atoms["u"] = "-"
         atoms["U"] = without_query(environ.get("RAW_URI") or "-")
         return atoms
 

@@ -38,7 +38,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
 # The access log has the request target without its query string (%(U)s, not
 # the default's request line): the sign-in callback's query holds the OIDC
 # authorization code. AccessLogger makes %(U)s the target as sent, still
-# percent-encoded and without a user:password@, escapes all but printable ASCII
+# percent-encoded and without a user:password@, makes %(u)s always "-" (not a
+# Basic auth user name), escapes all but printable ASCII
 # in every field, so a request can't write a newline into the access log, and
 # leaves the query out of gunicorn's error log messages that quote a request.
 # (With a --logger-class, gunicorn no longer switches to its statsd logger by

@@ -21,6 +21,11 @@ All notable changes to this project are documented here. The format follows
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
 
 ### Fixed
+- The web image's access log no longer records a user name from an `Authorization:
+  Basic` header. Gunicorn logged everything before the first colon of the decoded
+  header, so a client that sent a secret there, with or without a colon, got it
+  written to the container log. The user field is always `-`; the web app signs users
+  in with OIDC and doesn't use Basic credentials.
 - The web app no longer follows HTTP redirects from the Radicale server. Before, a
   redirect could keep the per-user service credential (to another path on the same
   host and port, or on an http to https upgrade) and replay the request body on 307
