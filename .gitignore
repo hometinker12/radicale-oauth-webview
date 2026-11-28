@@ -8,3 +8,4 @@ data/
 .env
 web.env
 shared.env
+.claude/
