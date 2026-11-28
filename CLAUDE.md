@@ -107,33 +107,44 @@ Dependabot's subjects are accepted as it generates them, including their length 
 `deps-dev` scope. `.github/dependabot.yml` sets their prefixes: `build` for Python packages
 and base images, `ci` for actions.
 
-## Adversarial review of every commit
+## Review of every commit
 
-Review every commit before the next change starts. The wording fixes at the end of that
-review stay in the same commit and are not reviewed again.
+Review every commit once, before the next change starts, with independent review agents
+that run in parallel. Which reviews a commit gets depends on what it changes:
 
-1. Send the commit to independent adversarial review agents. Two is the minimum; use
-   three when the commit touches authentication, `service.py`, `store.py`, CSRF, session
-   handling, or anything listed under *Security invariants*. Reviewers try to break the
-   change: wrong behavior, an auth or isolation bypass, lost coverage, a test that does
-   not exercise the code it names, a fix that hides an error.
-2. Apply every finding that is more than a nit to that same commit. Amend the commit
-   when it has not been pushed.
-3. Review the updated commit again. Report what it still gets wrong, including leftover
-   nits. Do not repeat a finding the update already fixed.
-4. Repeat until every remaining finding is a nit.
-5. Apply those nits to that same commit, then move on to the next change.
+- A `docs` commit that changes only documentation, comments or docstrings, so that
+  nothing that runs or ships behaves differently, gets one **doc review**: the text is
+  accurate against the code and config, doesn't overclaim, keeps operator docs in sync
+  (see the top of this file), and adds nothing deployment-specific.
+- Every other commit, whatever its type, gets a **code review** and a **security
+  review**. So does a `docs` commit that also changes a test, config or anything else
+  that runs or ships; a doc reviewer who finds such a change says so, and the commit
+  goes to the code and security reviews instead.
 
-A nit is wording, naming, or formatting that does not change behavior and would not fail
-CI. Anything that can mislead a later reader about what the code or a test guarantees is
-not a nit.
+The code review looks for wrong behavior, edge cases, lost coverage, a test that does not
+exercise the code it names, a fix that hides an error, and docs, changelog or commit text
+that is wrong or overclaims. The security review looks for an auth or isolation bypass,
+CSRF, escaping, secrets in logs or responses, and anything else listed under *Security
+invariants*.
 
-Reviewers report findings. They do not edit the tree. The implementing agent applies the fixes.
+1. Send the commit to its reviewers.
+2. Apply every finding, nits included, to that same commit. Amend the commit when it has
+   not been pushed. The fixes are not reviewed again.
+3. Move on to the next change.
+
+Reviewers label each finding nit or non-nit so it can be triaged and reported; the label
+doesn't decide whether it is applied. A nit is wording, naming, or formatting that does
+not change behavior and would not fail CI. Anything that can mislead a later reader about
+what the code or a test guarantees is not a nit.
+
+Reviewers report findings. They do not edit the tree. The implementing agent applies the
+fixes.
 
 ## Security invariants
 
 These hold today and are covered by tests. A change that weakens one needs an explicit
-reason in the commit message and a reviewer who agrees.
+reason in the commit message, and the security review must say it agrees; if it doesn't,
+the change waits for the person to decide.
 
 - **CSRF**: every `POST` is checked in the `before_request` hook against the session
   token. Do not add state-changing `GET` routes.
