@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
 ### Added
 - Radicale auth plugin accepting per-device app passwords and a signed per-user
   credential for the web app.
@@ -210,3 +212,6 @@ All notable changes to this project are documented here. The format follows
   old web container logs can delete them; the codes are single-use, short-lived and
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
+
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/hometinker12/radicale-oauth-webview/releases/tag/v0.1.0

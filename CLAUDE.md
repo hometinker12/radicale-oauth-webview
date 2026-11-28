@@ -202,8 +202,8 @@ images and running `docker compose up` until both containers report `healthy`
 ### Tests
 
 Put a test next to the case it extends: `test_store.py`, `test_radicale_plugin.py`,
-`test_calview.py`, or `test_web.py`. Use the `radicale_server` fixture for anything that
-talks to Radicale; it runs a real Radicale with the plugin over HTTP. Mock OIDC by
+`test_calview.py`, `test_web.py`, `test_init_script.py` or `test_version.py`. Use the
+`radicale_server` fixture for anything that talks to Radicale; it runs a real Radicale with the plugin over HTTP. Mock OIDC by
 monkeypatching `app.extensions["oidc_client"]`, and sign in with `session_transaction()`.
 Assert the outcome a caller sees: a status code, rendered text, stored data, or what
 Radicale returns.
@@ -226,8 +226,9 @@ data from a client is skipped with a warning so one bad item doesn't break a pag
 ### Changelog, docs and config
 
 A user-visible change gets a bullet under `## [Unreleased]` in `CHANGELOG.md`. The version
-lives only in `src/radicale_oauth_webview/__init__.py` (`__version__`); `pyproject.toml`
-reads it dynamically.
+is `__version__` in `src/radicale_oauth_webview/__init__.py`, which `pyproject.toml` reads
+dynamically, and is repeated in `VERSION.md`. Change both together;
+`tests/test_version.py` fails when they differ.
 
 A new or changed environment variable is updated in all of: the docstring at the top of
 `web/__init__.py`, the matching `*.env.example` file, and the configuration table in
