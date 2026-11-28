@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   occurrences). Newer Pythons also read `20261127`, `2026-W48-5`, a `Z` suffix or
   `T24:00:00` there while 3.10 did not; anything else now shows today or the event
   itself, the same on Python 3.10 through 3.14.
+- `radicale-apppass` reports a label, id or `list` username that isn't valid in the
+  command line's encoding (decoded to lone surrogates) as an error with exit status 2
+  instead of a traceback, and stores nothing.
 
 ## [0.1.0] - 2026-11-28
 

@@ -1,4 +1,5 @@
 import io
+import os
 import re
 import sqlite3
 import sys
@@ -287,6 +288,23 @@ def test_cli_create_prints_the_password_when_the_console_cannot_encode_the_label
     assert Store(db).verify("alice", pw)
     assert "label:    Phone \\U0001f4f1 " in out
     assert Store(db).list("alice")[0].label == "Phone \U0001f4f1 é"
+
+
+@pytest.mark.parametrize("argv, what", [
+    (["create", "alice", "Phone \udcff"], "label"),
+    (["create", "al\udcffice", "Phone"], "username"),
+    (["revoke", "\udcff"], "id"),
+    (["revoke-user", "al\udcffice"], "username"),
+    (["list", "al\udcffice"], "username"),
+])
+def test_cli_refuses_arguments_that_are_not_valid_text(tmp_path, capsys, argv, what):
+    # What Python makes of argv bytes the locale's encoding can't decode on POSIX.
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db] + argv) == 2
+    captured = capsys.readouterr()
+    assert f"error: the {what} is not valid" in captured.err
+    assert captured.out == ""
+    assert not os.path.exists(db)
 
 
 def test_cli_revoke_user(tmp_path, capsys):
