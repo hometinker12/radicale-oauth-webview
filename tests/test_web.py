@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -158,6 +159,124 @@ def test_callback_lets_token_request_failures_through(app, monkeypatch, error):
         c.get("/callback?code=abc&state=x")
     with c.session_transaction() as s:
         assert "user" not in s
+
+
+@pytest.fixture
+def silent_idp():
+    """An identity provider that accepts connections and never answers.
+
+    It drops each connection after 5 s, so a client without a timeout fails the
+    test with a connection error instead of hanging the suite."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    held = []
+    timers = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            held.append(conn)
+            timer = threading.Timer(5, conn.close)
+            timer.daemon = True
+            timers.append(timer)
+            timer.start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield f"http://127.0.0.1:{server.getsockname()[1]}"
+    server.close()
+    for timer in timers:
+        timer.cancel()
+    for conn in held:
+        conn.close()
+
+
+def silent_idp_app(radicale_server, monkeypatch, base, loaded):
+    monkeypatch.setattr(web, "IDP_TIMEOUT", 0.5)
+    app = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
+                      "RADICALE_INTERNAL_URL": radicale_server["url"],
+                      "SERVICE_SECRET": radicale_server["secret"],
+                      "OIDC_ISSUER": base})
+    if loaded:  # skip discovery, so the call under test is the one that hangs
+        app.extensions["oidc_client"].server_metadata.update({
+            "_loaded_at": time.time(), "authorization_endpoint": base + "/authorize",
+            "token_endpoint": base + "/token", "userinfo_endpoint": base + "/userinfo",
+            "jwks_uri": base + "/jwks"})
+    return app
+
+
+def test_login_times_out_when_identity_provider_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=False)
+    started = time.monotonic()
+    r = app.test_client().get("/login")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+
+
+def test_callback_times_out_when_token_endpoint_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+    c = app.test_client()
+    state = re.search(r"state=([^&]+)", c.get("/login").headers["Location"]).group(1)
+    started = time.monotonic()
+    r = c.get(f"/callback?code=abc&state={state}")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+
+
+def test_callback_times_out_when_userinfo_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"access_token": "at", "token_type": "Bearer"})
+    c = app.test_client()
+    started = time.monotonic()
+    r = c.get("/callback")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+
+
+def test_callback_times_out_when_signing_keys_do_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    # The token endpoint answers with an ID token; fetching the keys to verify it hangs.
+    class Token(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.dumps({"access_token": "at", "token_type": "Bearer",
+                               "id_token": "a.b.c"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    token_server = ThreadingHTTPServer(("127.0.0.1", 0), Token)
+    threading.Thread(target=token_server.serve_forever, daemon=True).start()
+    try:
+        app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+        metadata = app.extensions["oidc_client"].server_metadata
+        metadata["token_endpoint"] = f"http://127.0.0.1:{token_server.server_port}/token"
+        c = app.test_client()
+        state = re.search(r"state=([^&]+)", c.get("/login").headers["Location"]).group(1)
+        started = time.monotonic()
+        r = c.get(f"/callback?code=abc&state={state}")
+        assert time.monotonic() - started < 4
+        assert r.status_code == 504 and b"Sign-in timed out" in r.data
+        with c.session_transaction() as s:
+            assert "user" not in s
+    finally:
+        token_server.shutdown()
+        token_server.server_close()
 
 
 def test_session_ends_twelve_hours_after_sign_in_however_active(app, monkeypatch):

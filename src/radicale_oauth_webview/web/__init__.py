@@ -36,6 +36,7 @@ from authlib.integrations.base_client.errors import MismatchingStateError
 from authlib.integrations.flask_client import OAuth
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session, url_for)
+import requests
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
@@ -46,6 +47,7 @@ from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, val
 MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
+IDP_TIMEOUT = 10  # seconds, for each request to the identity provider
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
 
@@ -188,7 +190,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         client_id=app.config["OIDC_CLIENT_ID"],
         client_secret=app.config["OIDC_CLIENT_SECRET"] or None,
         server_metadata_url=issuer + "/.well-known/openid-configuration",
-        client_kwargs={"scope": app.config["OIDC_SCOPES"], "code_challenge_method": "S256"},
+        # default_timeout reaches every request Authlib makes to the identity
+        # provider: metadata, JWKS, token exchange and UserInfo.
+        client_kwargs={"scope": app.config["OIDC_SCOPES"], "code_challenge_method": "S256",
+                       "default_timeout": IDP_TIMEOUT},
     )
 
     def oidc():
@@ -350,9 +355,18 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             return redirect(url_for("calendar"))
         return render_template("login.html")
 
+    def idp_timeout_page(e: requests.Timeout):
+        app.logger.error("identity provider timed out: %s", e.__class__.__name__)
+        return render_template("error.html", title="Sign-in timed out",
+                               message="The identity provider didn't answer in time. "
+                                       "Try again in a moment."), 504
+
     @app.get("/login")
     def login():
-        return oidc().authorize_redirect(url_for("callback", _external=True))
+        try:
+            return oidc().authorize_redirect(url_for("callback", _external=True))
+        except requests.Timeout as e:
+            return idp_timeout_page(e)
 
     @app.get("/callback")
     def callback():
@@ -360,7 +374,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         # provider sent the user back with an error (they declined, say), or
         # there is no matching sign-in state (an old or reused link, another
         # browser). Errors from the token request itself, such as a wrong client
-        # secret, are left to propagate so the operator sees them.
+        # secret, are left to propagate so the operator sees them. A request to the
+        # identity provider that times out gets its own error page.
         if request.args.get("error"):
             app.logger.warning("identity provider returned sign-in error %r",
                                request.args["error"][:64])
@@ -370,6 +385,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         except MismatchingStateError:
             app.logger.warning("sign-in callback without a matching sign-in state")
             abort(400, "Sign-in didn't complete. Go back and sign in again.")
+        except requests.Timeout as e:
+            return idp_timeout_page(e)
         # Authlib puts the ID token's claims here once it has verified them, which
         # it does when an ID token came back for an "openid" scope. (Without an ID
         # token, a "userinfo" member of the token response passes through as is.)
@@ -377,7 +394,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         needs_more = (app.config["USERNAME_CLAIM"] not in claims or
                       (app.config["ALLOWED_GROUPS"] and app.config["GROUPS_CLAIM"] not in claims))
         if needs_more:
-            info = oidc().userinfo(token=token)
+            try:
+                info = oidc().userinfo(token=token)
+            except requests.Timeout as e:
+                return idp_timeout_page(e)
             # OIDC Core 5.3.2: a UserInfo response about anyone other than the
             # ID token's subject must not be used.
             if "userinfo" in token and (claims.get("sub") is None

@@ -33,6 +33,10 @@ All notable changes to this project are documented here. The format follows
 - Usernames with more than one `@`, or one at the end (`alice@`, `a@b@c`), are now refused
   by the plugin, the CLI and the web app. Radicale refuses to log such a user in, so an
   app password for one never worked and a web sign-in could not reach Radicale.
+- Requests to the identity provider (discovery, signing keys, token exchange and
+  UserInfo) now stop waiting when it sends nothing for 10 seconds, instead of waiting
+  forever, so an unresponsive provider no longer ties up the web app's workers; sign-in
+  shows an error page then.
 - `scripts/init.sh` now creates `shared.env` and `web.env` readable only by their owner
   from the start, instead of after a short window with the default permissions, and
   makes `data/` mode 700 (owned by uid 1000) rather than world-readable. To tighten an
