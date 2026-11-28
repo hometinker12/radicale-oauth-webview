@@ -112,9 +112,10 @@ Month view on a phone:
   - with the default `preferred_username`, don't let users change their own username at
     the identity provider, also not indirectly (as with Keycloak's "Email as username"),
     and don't allow two usernames that differ only in case;
-  - with `email` (the only claim checked against `email_verified`), make sure the identity provider keeps addresses unique (also ignoring
-    case) and sends `email_verified` as the boolean `true` only for an address the user
-    has proven they control, including after they change it;
+  - with `email` (the only claim checked against `email_verified`), make sure the
+    identity provider keeps addresses unique (also ignoring case) and sends
+    `email_verified` as the boolean `true` only for an address the user has proven they
+    control, including after they change it;
   - with any claim, make sure nobody else can get a name that is in use here, such as a
     former user's or one created only with `radicale-apppass`. Don't reassign it
     yourself, and make sure self-registration or a linked upstream provider can't claim
@@ -217,21 +218,35 @@ If a client is given the web address instead, `/.well-known/caldav` there redire
 | `OIDC_CLIENT_ID` | *required* | OIDC client ID. |
 | `OIDC_CLIENT_SECRET` | | Client secret (confidential clients). |
 | `OIDC_SCOPES` | `openid profile email` | Requested scopes. |
-| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username (`email` requires `email_verified`). See [Security model](#security-model). |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username. See the note on `OIDC_USERNAME_CLAIM` below. |
 | `OIDC_ALLOWED_GROUPS` | | Comma-separated; if set, the user must be in one of them. |
 | `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
 | `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
 | `RADICALE_URL` | | Public DAV URL shown for device setup and used by the `/.well-known` redirect. |
-| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. `compose.yaml` sets it to Radicale's fixed address on the internal network; any other value is only safe if no untrusted container shares a network with the web app. Requests to it ignore proxy settings, so it must be reachable directly. |
+| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. See the note on `RADICALE_INTERNAL_URL` below. |
 | `DEFAULT_TIMEZONE` | `UTC` | Until a user picks one in Settings. |
 | `SITE_NAME` | `Radicale` | Header and tab title. |
 | `WEB_INSECURE_COOKIES` | `false` | Allow cookies over plain HTTP. Local testing only. |
+
+Notes on the table:
+
+- `OIDC_USERNAME_CLAIM`: `email` requires `email_verified`. See
+  [Security model](#security-model).
+- `RADICALE_INTERNAL_URL`: `compose.yaml` sets it to Radicale's fixed address on the
+  internal network. Any other value is only safe if no untrusted container shares a
+  network with the web app. Requests to it ignore proxy settings, so it must be
+  reachable directly.
 
 ### `shared.env` (both containers)
 
 | Variable | Description |
 | --- | --- |
-| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user. Anyone who has it can act as any user in Radicale (see [Security model](#security-model)). |
+| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user; grants access to every user's data. See the note on `RADICALE_APPPASS_SERVICE_SECRET` below. |
+
+Notes on the table:
+
+- `RADICALE_APPPASS_SERVICE_SECRET`: anyone who has it can act as any user in Radicale
+  (see [Security model](#security-model)).
 
 ### Radicale
 
