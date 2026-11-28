@@ -1,5 +1,6 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
+import io
 import re
 import sqlite3
 import time
@@ -7,6 +8,8 @@ from datetime import date
 
 import pytest
 import requests
+from flask import Request
+from werkzeug.test import EnvironBuilder, run_wsgi_app
 
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
 from radicale_oauth_webview.web.dav import DavClient, clean_color
@@ -257,6 +260,48 @@ def test_callback_denies_unmapped_user(app, monkeypatch):
     monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
                         lambda: {"userinfo": {"preferred_username": "../evil"}})
     assert app.test_client().get("/callback").status_code == 403
+
+
+def test_anonymous_post_is_refused_before_its_body_is_read(app, monkeypatch):
+    read = []
+    monkeypatch.setattr(Request, "form", property(lambda self: read.append(1) or {}))
+    monkeypatch.setattr(Request, "get_data", lambda self, *a, **k: read.append(1) or b"")
+    r = app.test_client().post("/settings/app-passwords", data={"label": "x" * 200_000})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert read == []  # neither parsed nor refused as too large
+    assert app.test_store.list("alice") == []
+
+
+def test_oversized_post_is_refused(app):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords",
+               data={"csrf": "tok", "label": "Phone", "pad": "x" * web.MAX_REQUEST_BODY})
+    assert r.status_code == 413 and b"too large to send, so nothing was saved" in r.data
+    assert app.test_store.list("alice") == []
+    # A normal form still fits.
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 200
+    assert [e.label for e in app.test_store.list("alice")] == ["Phone"]
+
+
+def test_chunked_post_is_refused(app):
+    # As gunicorn passes a chunked body on: no Content-Length, input terminated.
+    # Werkzeug would read it up to the limit and parse what it got.
+    c = signed_in(app)
+    body = b"csrf=tok&label=Phone&pad=" + b"x" * (2 * web.MAX_REQUEST_BODY)
+    builder = EnvironBuilder(path="/settings/app-passwords", method="POST",
+                             input_stream=io.BytesIO(body),
+                             content_type="application/x-www-form-urlencoded",
+                             headers={"Transfer-Encoding": "chunked",
+                                      "Cookie": "cal_session=" + c.get_cookie("cal_session").value})
+    environ = builder.get_environ()
+    del environ["CONTENT_LENGTH"]
+    environ["wsgi.input_terminated"] = True
+    # Straight to the app: the test client would rebuild this environ.
+    app_iter, status, _ = run_wsgi_app(app, environ)
+    page = b"".join(app_iter)
+    assert status.startswith("411") and b"in a way this site doesn&#39;t accept" in page
+    assert app.test_store.list("alice") == []
 
 
 def test_csrf_required_on_every_post(app):

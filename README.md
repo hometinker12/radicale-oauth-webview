@@ -66,7 +66,9 @@ Month view on a phone:
   computed per request, never stored or sent to a browser, valid only for that user.
   Radicale's `owner_only` rights still apply.
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
-  names and unverified emails; optional group allow-list; CSRF token on every POST;
+  names and unverified emails; optional group allow-list; CSRF token on every POST
+  (a POST without a signed-in session is refused before its body is read); request bodies
+  capped at 64 KiB, chunked ones refused;
   `Secure`/`HttpOnly`/`SameSite=Lax` session cookie, signed out 12 hours after sign-in
   however active (sign in again to continue); signing out of a signed-in session ends
   all of the user's sessions, in every browser and in any copy of the cookie; strict

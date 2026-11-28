@@ -45,6 +45,10 @@ All notable changes to this project are documented here. The format follows
   provider kept using the web app; now they lose it at most 12 hours after signing in
   (their app passwords keep working). Sessions from before this change end at once, so
   everyone signs in again after upgrading.
+- The web app refuses a POST without a session before reading its body. From a
+  signed-in session, it refuses bodies over 64 KiB with a 413, and chunked bodies,
+  which browsers don't send for forms, with a 411. Before, any anonymous client could
+  make it read and parse a form of any size.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

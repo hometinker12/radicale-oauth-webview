@@ -43,6 +43,7 @@ from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, val
 
 MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
+MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
 _MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
@@ -167,6 +168,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_NAME="cal_session",
         PERMANENT_SESSION_LIFETIME=SESSION_MAX_AGE,
+        MAX_CONTENT_LENGTH=MAX_REQUEST_BODY,
     )
     # Trust one proxy hop (Traefik) for scheme/host so redirect URIs are https.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
@@ -247,9 +249,18 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     @app.before_request
     def csrf_protect():
         if request.method == "POST":
-            sent = request.form.get("csrf", "")
+            # Without a session there is nothing to check against: refuse
+            # before reading the body, so anonymous requests can't make the
+            # app parse a form.
             expected = session.get("csrf", "")
-            if not expected or not hmac.compare_digest(sent, expected):
+            if not expected:
+                abort(400, "Your session expired. Go back, reload the page and try again.")
+            # Browsers send forms with a length. A chunked body has none, and
+            # Werkzeug would cut it at MAX_CONTENT_LENGTH instead of refusing it.
+            if "Transfer-Encoding" in request.headers:
+                abort(411)
+            sent = request.form.get("csrf", "")
+            if not hmac.compare_digest(sent, expected):
                 abort(400, "Your session expired. Go back, reload the page and try again.")
 
     @app.context_processor
@@ -301,10 +312,15 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                                message="The calendar server didn't respond correctly. "
                                        "Try again in a moment."), 502
 
-    for code, title in ((400, "Bad request"), (401, "Not signed in"),
-                        (403, "Access denied"), (404, "Not found")):
-        def handler(e, code=code, title=title):
-            msg = getattr(e, "description", "") or title
+    too_large = "That form was too large to send, so nothing was saved. Go back and try again."
+    for code, title, fixed in ((400, "Bad request", None), (401, "Not signed in", None),
+                               (403, "Access denied", None), (404, "Not found", None),
+                               (411, "Bad request",
+                                "Your browser sent the form in a way this site doesn't"
+                                " accept, so nothing was saved. Go back and try again."),
+                               (413, "Request too large", too_large)):
+        def handler(e, code=code, title=title, fixed=fixed):
+            msg = fixed or getattr(e, "description", "") or title
             return render_template("error.html", title=title, message=msg), code
         app.register_error_handler(code, handler)
 
