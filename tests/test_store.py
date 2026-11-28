@@ -84,8 +84,8 @@ def test_rejects_bad_usernames(store, username):
         store.create(username, "Phone")
 
 
-@pytest.mark.parametrize("username", ["alice", "alice@example.com", "a.b_c-d+e@x.org",
-                                      "a" * 128, "A1"])
+@pytest.mark.parametrize("username", ["alice", "alice@example.com",
+                                      "a.b_c-d+e@example.org", "a" * 128, "A1"])
 def test_accepts_valid_usernames(store, username):
     assert store_mod.valid_username(username)
     assert store.create(username, "Phone")[0].username == username
