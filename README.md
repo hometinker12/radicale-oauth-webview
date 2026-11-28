@@ -103,7 +103,8 @@ Month view on a phone:
   all of the user's sessions, in every browser and in any copy of the cookie; strict
   CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
-  digits and `._@+-`, starting with a letter or digit. Whoever holds that value at the
+  digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
+  at the end. Whoever holds that value at the
   identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its
   calendars and address books, and the right to create and revoke its app passwords.
   With `LOWERCASE_USERNAMES=true` (the default), values that differ only in case

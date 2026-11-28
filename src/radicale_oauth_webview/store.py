@@ -96,7 +96,12 @@ def clean_label(label: str) -> str:
 
 def valid_username(username: str) -> bool:
     # fullmatch: with match() and "$", a trailing newline would pass.
-    return USERNAME_RE.fullmatch(username) is not None
+    if USERNAME_RE.fullmatch(username) is None:
+        return False
+    # Radicale 3.9 treats "@" as the realm separator and refuses a login with
+    # more than one or with one at the end, before strip_domain or the plugin
+    # run, so such a user could never sign in.
+    return username.count("@") <= 1 and not username.endswith("@")
 
 
 @dataclass(frozen=True)

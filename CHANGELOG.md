@@ -25,6 +25,9 @@ All notable changes to this project are documented here. The format follows
   redirect could keep the per-user service credential (to another path on the same
   host and port, or on an http to https upgrade) and replay the request body on 307
   and 308. A redirect now shows the calendar-server error page.
+- Usernames with more than one `@`, or one at the end (`alice@`, `a@b@c`), are now refused
+  by the plugin, the CLI and the web app. Radicale refuses to log such a user in, so an
+  app password for one never worked and a web sign-in could not reach Radicale.
 - `scripts/init.sh` now creates `shared.env` and `web.env` readable only by their owner
   from the start, instead of after a short window with the default permissions, and
   makes `data/` mode 700 (owned by uid 1000) rather than world-readable. To tighten an

@@ -98,6 +98,26 @@ def test_plugin_refuses_invalid_username_itself(radicale_server):
     assert auth._login("alice\n", service.service_password(secret, "alice\n")) == ""
 
 
+def test_username_with_misplaced_at_sign_is_refused_by_plugin_and_radicale(radicale_server):
+    """Radicale refuses "alice@" and "a@b@c" itself, even with a valid credential, so
+    the plugin's store must not hand out names like that."""
+    from radicale import config
+
+    from radicale_oauth_webview.auth import Auth
+
+    secret = radicale_server["secret"]
+    auth = Auth(config.load())
+    for name in ("alice@", "a@b@c"):
+        svc = service.service_password(secret, name)
+        assert propfind(radicale_server, "/" + name + "/", name, svc) == 401
+        assert auth._login(name, svc) == ""
+    # One "@" in the middle is fine for both.
+    name = "alice@example.com"
+    svc = service.service_password(secret, name)
+    assert propfind(radicale_server, "/" + name + "/", name, svc) == 207
+    assert auth._login(name, svc) == name
+
+
 def test_reference_config_answers_failed_logins_at_once(radicale_server, tmp_path):
     """A failed login mustn't hold one of Radicale's few connections for seconds."""
     import base64

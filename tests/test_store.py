@@ -77,10 +77,18 @@ def test_last_used_throttled(store, monkeypatch):
 
 
 @pytest.mark.parametrize("username", ["", "../etc", "a/b", "a b", ".hidden", "x" * 200,
-                                      "alice\n", "alice\r\n", "\nalice"])
+                                      "alice\n", "alice\r\n", "\nalice",
+                                      "alice@", "a@b@c", "alice@example.com@"])
 def test_rejects_bad_usernames(store, username):
     with pytest.raises(ValueError):
         store.create(username, "Phone")
+
+
+@pytest.mark.parametrize("username", ["alice", "alice@example.com", "a.b_c-d+e@x.org",
+                                      "a" * 128, "A1"])
+def test_accepts_valid_usernames(store, username):
+    assert store_mod.valid_username(username)
+    assert store.create(username, "Phone")[0].username == username
 
 
 @pytest.mark.parametrize("label", ["", "   ", "x" * 65, "\x1b\x07", "\u202e"])
