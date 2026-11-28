@@ -1,4 +1,5 @@
 import re
+import sqlite3
 
 import pytest
 
@@ -140,6 +141,36 @@ def test_cli_roundtrip(tmp_path, capsys):
     assert cli_main(["--db", db, "revoke", entry_id]) == 0
     assert not Store(db).verify("alice", pw)
     assert cli_main(["--db", db, "revoke", entry_id]) == 1
+
+
+def test_cli_list_escapes_what_a_terminal_would_act_on(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    Store(db)
+    # Rows as an older version could store them: the label and username weren't cleaned.
+    rows = [("a1", "alice\n", "Phone\x1b]0;owned\x07"), ("b2", "bob", "Ph\u202eone \\x1b"),
+            ("c3", "carol", "T\u00e9l\u00e9phone \U0001f4f1"),
+            ("d4", "dave", "C1\x9b DEL\x7f ZW\u200b LS\u2028")]
+    with sqlite3.connect(db) as c:
+        c.executemany("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                      " VALUES (?, ?, ?, ?, 0)", [(i, u, lbl, i) for i, u, lbl in rows])
+    assert cli_main(["--db", db, "list"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 4  # the newline in a username doesn't start a new line
+    assert "alice\\n" in out and "Phone\\x1b]0;owned\\x07" in out
+    assert "Ph\\u202eone \\\\x1b" in out  # a typed backslash can't pass for an escape
+    assert "T\u00e9l\u00e9phone \U0001f4f1" in out  # printable text is shown as it is
+    assert "C1\\x9b DEL\\x7f ZW\\u200b LS\\u2028" in out  # C1, DEL, format, separator
+    assert not any(not ch.isprintable() for line in lines for ch in line)
+
+
+def test_cli_create_escapes_the_label_it_prints(tmp_path, capsys):
+    # Cleaning keeps format characters such as a zero-width space, and backslashes.
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Ph\u200bone \\x1b"]) == 0
+    out = capsys.readouterr().out
+    assert "label:    Ph\\u200bone \\\\x1b\n" in out
+    assert Store(db).list("alice")[0].label == "Ph\u200bone \\x1b"  # stored as typed
 
 
 def test_cli_revoke_user(tmp_path, capsys):

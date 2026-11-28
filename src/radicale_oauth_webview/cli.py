@@ -14,6 +14,16 @@ def _ts(value: Optional[int]) -> str:
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
+def _shown(text: str) -> str:
+    """Text from the database, made safe to print: anything not printable (for example
+    controls, which a terminal would act on, bidi and other format characters, and
+    private-use characters) and the backslash are shown as Python escapes. Labels can
+    hold some of these today, such as a zero-width space, and rows written by earlier
+    versions can hold controls, bidi controls or a username with a trailing newline."""
+    return "".join(ch if ch.isprintable() and ch != "\\"
+                   else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="radicale-apppass")
     parser.add_argument("--db", help="database path (default: $RADICALE_APPPASS_DB)")
@@ -44,14 +54,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"error: {e}", file=sys.stderr)
             return 2
         print(f"id:       {entry.id}")
-        print(f"user:     {entry.username}")
-        print(f"label:    {entry.label}")
+        print(f"user:     {_shown(entry.username)}")
+        print(f"label:    {_shown(entry.label)}")
         print(f"password: {password}")
         print("This password is shown only once.")
     elif args.cmd == "list":
         for e in store.list(args.username, include_revoked=args.all):
             status = "revoked" if e.revoked_at else "active"
-            print(f"{e.id}  {e.username:<20} {e.label:<24} created {_ts(e.created_at)}"
+            print(f"{e.id}  {_shown(e.username):<20} {_shown(e.label):<24}"
+                  f" created {_ts(e.created_at)}"
                   f"  last used {_ts(e.last_used_at)}  {status}")
     elif args.cmd == "revoke":
         if not store.revoke(args.id):
