@@ -139,3 +139,6 @@ All notable changes to this project are documented here. The format follows
   themselves. Some characters current labels can hold are shown as escapes too, for
   example the zero-width joiner inside some emoji, the tags in subdivision flags, soft
   hyphens and private-use icons, and a backslash is shown doubled.
+- Once a user has 50 active app passwords, creating another asks them to revoke one
+  first. Before, one signed-in session could add any number of them to the shared
+  database. Users who already have more keep them.

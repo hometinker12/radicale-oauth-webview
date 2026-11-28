@@ -22,6 +22,7 @@ from werkzeug.test import EnvironBuilder, run_wsgi_app
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
 from radicale_oauth_webview.web.dav import DavClient, clean_color
 from radicale_oauth_webview import service, web
+from radicale_oauth_webview import store as store_mod
 from radicale_oauth_webview.cli import main as cli_main
 from radicale_oauth_webview.store import Store
 
@@ -252,6 +253,17 @@ def test_revoke_user_ends_web_sessions_and_device_sync(app):
     # bob keeps both.
     assert propfind("bob", bobs) == 207
     assert bob.get("/calendar").status_code == 200
+
+
+def test_app_password_over_the_limit_is_refused(app, monkeypatch):
+    monkeypatch.setattr(store_mod, "MAX_APP_PASSWORDS", 2)
+    c = signed_in(app)
+    for n in range(2):
+        assert c.post("/settings/app-passwords",
+                      data={"csrf": "tok", "label": f"Device {n}"}).status_code == 200
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Third"})
+    assert r.status_code == 400 and b"revoke one you no longer use first" in r.data
+    assert sorted(e.label for e in app.test_store.list("alice")) == ["Device 0", "Device 1"]
 
 
 @pytest.mark.parametrize("meanwhile", ["revoke-user", "key row deleted"])

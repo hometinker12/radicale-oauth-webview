@@ -33,6 +33,9 @@ LAST_USED_RESOLUTION = 300
 
 USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 MAX_LABEL_LEN = 64
+# Active app passwords per user; one per device is plenty, and it bounds what one
+# signed-in session can add to the database.
+MAX_APP_PASSWORDS = 50
 # Bidi controls change how the text around them is shown, so one label could pass
 # for another.
 _BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
@@ -151,6 +154,15 @@ class Store:
         entry = AppPassword(uuid.uuid4().hex, username, label,
                             int(time.time()), None, None)
         with self._conn() as c:
+            # Take the write lock before counting, so two requests at once can't
+            # both pass the limit; raising here leaves without committing.
+            c.execute("BEGIN IMMEDIATE")
+            active = c.execute("SELECT COUNT(*) FROM app_passwords"
+                               " WHERE username = ? AND revoked_at IS NULL",
+                               (username,)).fetchone()[0]
+            if active >= MAX_APP_PASSWORDS:
+                raise ValueError(f"you already have {MAX_APP_PASSWORDS} app passwords;"
+                                 " revoke one you no longer use first")
             c.execute(
                 "INSERT INTO app_passwords (id, username, label, hash, created_at)"
                 " VALUES (?, ?, ?, ?, ?)",

@@ -1,5 +1,6 @@
 import re
 import sqlite3
+import threading
 
 import pytest
 
@@ -129,6 +130,61 @@ def test_label_bidi_controls_are_dropped(store, control):
     entry, _ = store.create("alice", f"Ph{control}one")
     assert entry.label == "Phone"
     assert [e.label for e in store.list("alice")] == ["Phone"]
+
+
+def test_active_app_passwords_per_user_are_capped(store):
+    limit = store_mod.MAX_APP_PASSWORDS
+    entries = [store.create("alice", f"Device {n}")[0] for n in range(limit)]
+    with pytest.raises(ValueError, match="revoke one"):
+        store.create("alice", "One too many")
+    assert len(store.list("alice")) == limit
+    store.create("bob", "Phone")  # the limit is per user
+    store.revoke(entries[0].id)  # revoked ones don't count
+    entry, pw = store.create("alice", "Replacement")
+    assert store.verify("alice", pw)
+    assert len(store.list("alice")) == limit
+
+
+def test_app_password_cap_holds_for_concurrent_creates(tmp_path, monkeypatch):
+    # Two creates for the last free slot, each on its own connection as from two
+    # processes. digest() runs after the count and before the insert; holding it until
+    # the other create gets there too (the barrier waits up to a second) would line both
+    # up between the count and the insert, so without the write lock both would insert.
+    monkeypatch.setattr(store_mod, "MAX_APP_PASSWORDS", 1)
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    barrier = threading.Barrier(2, timeout=1)
+    real_digest = store_mod.digest
+    hashed = []
+
+    def digest_after_both_counted(password):
+        hashed.append(password)
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass  # the other create is waiting for the write lock (or was slow to start)
+        return real_digest(password)
+
+    monkeypatch.setattr(store_mod, "digest", digest_after_both_counted)
+    results = []
+
+    def create():
+        try:
+            Store(path).create("alice", "Phone")
+            results.append("ok")
+        except ValueError:
+            results.append("refused")
+
+    threads = [threading.Thread(target=create) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["ok", "refused"]
+    assert len(Store(path).list("alice")) == 1
+    # The refused create stopped at the count. If hashing moves before the count,
+    # this fails, since the barrier would then no longer sit between count and insert.
+    assert len(hashed) == 1
 
 
 def test_cli_roundtrip(tmp_path, capsys):

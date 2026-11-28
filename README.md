@@ -61,7 +61,7 @@ Month view on a phone:
 
 - **App passwords**: 24 random characters (~119 bits), shown once, stored as SHA-256
   digests (a slow hash adds nothing at that entropy and would make every sync request
-  expensive), bound to one username, revocable per device.
+  expensive), bound to one username, revocable per device; no more can be created once a user has 50 active.
 - **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
   computed per request, never stored or sent to a browser; each credential is valid only
   for its one user. In `compose.yaml` the web app sends it to Radicale's fixed address on
