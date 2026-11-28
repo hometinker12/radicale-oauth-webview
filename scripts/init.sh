@@ -2,6 +2,8 @@
 # One-time setup on the Docker host: env files with fresh secrets, data folders.
 # Safe to re-run: existing env files are left alone.
 set -eu
+# Everything created below, secrets included, is private to the owner from the start.
+umask 077
 cd "$(dirname "$0")/.."
 
 gen() { head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | cut -c1-48; }
@@ -17,12 +19,22 @@ fi
 chmod 600 shared.env web.env
 
 mkdir -p data/collections data/apppass
+# chown and chmod below follow symlinks; data/ may belong to uid 1000 after a first run.
+for d in data data/collections data/apppass; do
+  if [ -L "$d" ]; then
+    echo "error: $d is a symlink; remove it and re-run" >&2
+    exit 1
+  fi
+done
 if [ "$(id -u)" = "0" ]; then
-  chown -R 1000:1000 data
+  as_root=""
 else
-  sudo chown -R 1000:1000 data
+  as_root="sudo"
 fi
-echo "data/ ready (owned by uid 1000)"
+# After the chown only uid 1000 (or root) may change the modes, so go through sudo.
+$as_root chown -R 1000:1000 data
+$as_root chmod 700 data data/collections data/apppass
+echo "data/ ready (owned by uid 1000, mode 700)"
 
 network="${PROXY_NETWORK:-proxy}"
 docker network inspect "$network" >/dev/null 2>&1 || {

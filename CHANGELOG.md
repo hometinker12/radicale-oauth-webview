@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
 
 ### Fixed
+- `scripts/init.sh` now creates `shared.env` and `web.env` readable only by their owner
+  from the start, instead of after a short window with the default permissions, and
+  makes `data/` mode 700 (owned by uid 1000) rather than world-readable. To tighten an
+  existing install, re-run `sh scripts/init.sh` (it is safe to re-run).
 - A calendar item whose recurrence rule expands without end (for example
   `FREQ=SECONDLY`, or a rule that never matches) no longer ties up the web app's month
   and agenda pages. Expanding an item's recurrences is stopped after 2 seconds, and a
