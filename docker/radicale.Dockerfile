@@ -1,8 +1,8 @@
 # Official Radicale image plus the app-password auth plugin.
 #   docker build -f docker/radicale.Dockerfile -t radicale-oauth-webview-radicale .
-# Pin RADICALE_TAG to a release (e.g. 3.6.0) for reproducible builds.
-ARG RADICALE_TAG=stable
-FROM ghcr.io/kozea/radicale:${RADICALE_TAG}
+# The base image is pinned by tag and digest, so builds are reproducible and
+# Dependabot can update the pin. To use another Radicale release, edit this line.
+FROM ghcr.io/kozea/radicale:3.9.2@sha256:c74545ef669a3166646ec13438a31b5d0bfff198d8ba7ecd214c0a5f40f03fb4
 
 ARG VERSION=dev
 ARG REVISION=unknown

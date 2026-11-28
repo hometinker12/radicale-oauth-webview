@@ -372,9 +372,11 @@ Two images are built from this repo:
 | `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
 | `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
 
-Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels; the Radicale
-image also takes `RADICALE_TAG` to pin the upstream version. `compose.yaml` builds locally
-unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
+Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. Each Dockerfile
+pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
+Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
+Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
+`compose.yaml` builds locally unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
 
 ## Development
 

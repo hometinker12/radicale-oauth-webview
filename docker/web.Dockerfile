@@ -1,14 +1,14 @@
 # Web calendar (OIDC sign-in, calendar/task views, settings).
 #   docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
-ARG PYTHON_VERSION=3.13
-
-FROM python:${PYTHON_VERSION}-alpine AS build
+# Both stages pin the base image by tag and digest, so builds are reproducible and
+# Dependabot can update the pins. Keep the two FROM lines identical.
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build
 RUN python -m venv /venv
 COPY pyproject.toml README.md LICENSE.md /src/
 COPY src /src/src
 RUN /venv/bin/pip install --no-cache-dir "/src[web]"
 
-FROM python:${PYTHON_VERSION}-alpine
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED=unknown

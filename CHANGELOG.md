@@ -18,6 +18,9 @@ All notable changes to this project are documented here. The format follows
   someone at the identity provider alone doesn't stop their devices.
 - Docker images for Radicale (with the plugin) and the web app, plus a hardened
   Compose file.
+- Both images build from base images pinned by digest. Dependabot proposes updates weekly.
+  To use another Radicale or Python version, edit the `FROM` line; the `RADICALE_TAG`
+  and `PYTHON_VERSION` build args are gone.
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
 - `radicale-apppass prune --older-than DAYS` deletes app passwords that were revoked
   more than DAYS days ago (DAYS is at least 1). Active ones are never removed. Revoked
