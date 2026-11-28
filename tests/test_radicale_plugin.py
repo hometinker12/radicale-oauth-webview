@@ -7,6 +7,11 @@ import requests
 from radicale_oauth_webview import service
 
 
+ICS = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\n"
+       "UID:bobs-event\r\nDTSTAMP:20240101T000000Z\r\nDTSTART:20240102T100000Z\r\n"
+       "SUMMARY:Private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+
+
 def propfind(server, path, user, password):
     return requests.request("PROPFIND", server["url"] + path, auth=(user, password),
                             headers={"Depth": "0"}, timeout=10).status_code
@@ -42,9 +47,42 @@ def test_wrong_or_revoked_password_denied(radicale_server):
 
 
 def test_owner_only_still_enforced(radicale_server):
-    _, pw = radicale_server["store"].create("alice", "Phone")
-    radicale_server["store"].create("bob", "Phone")
-    assert propfind(radicale_server, "/bob/", "alice", pw) in (403, 404)
+    store = radicale_server["store"]
+    _, pw = store.create("alice", "Phone")
+    _, bobs = store.create("bob", "Phone")
+    url = radicale_server["url"]
+    bob_auth, alice_auth = ("bob", bobs), ("alice", pw)
+
+    def call(method, path, auth, **kw):
+        return requests.request(method, url + path, auth=auth, timeout=10, **kw)
+
+    # Radicale checks rights before it looks at the path, so a missing /bob/ and
+    # an existing one answer alike.
+    assert propfind(radicale_server, "/bob/", "alice", pw) == 403
+    assert call("MKCALENDAR", "/bob/cal/", bob_auth).status_code == 201
+    mine = call("PUT", "/bob/cal/a.ics", bob_auth, data=ICS,
+                headers={"Content-Type": "text/calendar"})
+    assert mine.status_code == 201
+
+    assert propfind(radicale_server, "/bob/", "alice", pw) == 403
+    listing = call("PROPFIND", "/bob/", alice_auth, headers={"Depth": "1"})
+    assert listing.status_code == 403 and "/bob/cal/" not in listing.text
+    assert call("GET", "/bob/cal/a.ics", alice_auth).status_code == 403
+    attack = call("PUT", "/bob/cal/evil.ics", alice_auth,
+                  data=ICS.replace("bobs-event", "evil"),
+                  headers={"Content-Type": "text/calendar"})
+    assert attack.status_code == 403
+    overwrite = call("PUT", "/bob/cal/a.ics", alice_auth,
+                     data=ICS.replace("Private", "Hacked"),
+                     headers={"Content-Type": "text/calendar"})
+    assert overwrite.status_code == 403
+    assert call("DELETE", "/bob/cal/a.ics", alice_auth).status_code == 403
+
+    # Bob's data is untouched.
+    assert call("GET", "/bob/cal/evil.ics", bob_auth).status_code == 404
+    kept = call("GET", "/bob/cal/a.ics", bob_auth)
+    assert kept.status_code == 200 and "UID:bobs-event" in kept.text
+    assert "SUMMARY:Private" in kept.text and "Hacked" not in kept.text
 
 
 def test_service_credential_bound_to_user(radicale_server):
