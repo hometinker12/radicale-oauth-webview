@@ -1,0 +1,1705 @@
+"""The web app end to end, against a real Radicale (OIDC is mocked)."""
+
+import base64
+import http.server
+import io
+import ipaddress
+import json
+import logging
+import re
+import socket
+import sqlite3
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import date, datetime, timedelta
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode, urlsplit
+from zoneinfo import ZoneInfo
+
+import pytest
+import requests
+import yaml
+from authlib.integrations.base_client.errors import OAuthError
+from flask import Request
+from werkzeug.test import EnvironBuilder, run_wsgi_app
+
+from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
+from radicale_oauth_webview.web.dav import DavClient, DavError, clean_color
+from radicale_oauth_webview import service, web
+from radicale_oauth_webview import store as store_mod
+from radicale_oauth_webview.cli import main as cli_main
+from radicale_oauth_webview.store import Store
+
+BASE_CFG = {
+    "SECRET_KEY": "k" * 40,
+    "SERVICE_SECRET": "s" * 40,
+    "OIDC_ISSUER": "https://idp.invalid/",
+    "OIDC_CLIENT_ID": "calendar",
+    "OIDC_CLIENT_SECRET": "x",
+    "OIDC_SCOPES": "openid profile email",
+    "USERNAME_CLAIM": "preferred_username",
+    "GROUPS_CLAIM": "groups",
+    "ALLOWED_GROUPS": set(),
+    "LOWERCASE_USERNAMES": True,
+    "RADICALE_URL": "https://dav.example.com/",
+    "DEFAULT_TIMEZONE": "America/New_York",
+    "SESSION_COOKIE_SECURE": False,
+    "SITE_NAME": "Test Calendar",
+    "TESTING": True,
+}
+
+
+def _app_for(radicale_server):
+    application = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
+                              "RADICALE_INTERNAL_URL": radicale_server["url"],
+                              "SERVICE_SECRET": radicale_server["secret"]})
+    application.test_store = radicale_server["store"]
+    application.radicale = radicale_server
+    return application
+
+
+@pytest.fixture
+def app(radicale_server):
+    return _app_for(radicale_server)
+
+
+def test_short_secret_key_is_refused(tmp_path):
+    cfg = {**BASE_CFG, "DB_PATH": str(tmp_path / "a.db"),
+           "RADICALE_INTERNAL_URL": "http://192.0.2.1:5232"}
+    with pytest.raises(RuntimeError, match="WEB_SECRET_KEY must be at least 32 characters"):
+        create_app({**cfg, "SECRET_KEY": "k" * 31})
+    assert create_app({**cfg, "SECRET_KEY": "k" * 32}).secret_key == "k" * 32
+
+
+def test_short_secret_key_from_environment_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("RADICALE_APPPASS_SERVICE_SECRET", "s" * 40)
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.invalid/")
+    monkeypatch.setenv("OIDC_CLIENT_ID", "calendar")
+    monkeypatch.setenv("RADICALE_APPPASS_DB", str(tmp_path / "a.db"))
+    # Surrounding whitespace, such as a stray space or CR in web.env, doesn't count.
+    monkeypatch.setenv("WEB_SECRET_KEY", "k" * 31 + " \r")
+    with pytest.raises(RuntimeError, match="WEB_SECRET_KEY must be at least 32 characters"):
+        create_app()
+    monkeypatch.setenv("WEB_SECRET_KEY", " " + "k" * 40 + "\n")
+    assert create_app().secret_key == "k" * 40
+
+
+def signed_in(app, user="alice"):
+    c = app.test_client()
+    with c.session_transaction() as s:
+        s["user"] = user
+        s["since"] = int(time.time())
+        s["key"] = app.test_store.session_key(user, create=True)
+        s["csrf"] = "tok"
+    return c
+
+
+def dav_for(app, user="alice"):
+    r = app.radicale
+    return DavClient(r["url"], user, service.service_password(r["secret"], user))
+
+
+def make_calendar(c, name="Home", kind="calendar", color="#ff0000"):
+    r = c.post("/settings/collections", data={"csrf": "tok", "kind": kind, "name": name, "color": color})
+    assert r.status_code == 302
+
+
+# -- sign-in -----------------------------------------------------------------
+
+def test_anonymous_redirected_to_login(app):
+    c = app.test_client()
+    assert b"Sign in" in c.get("/").data
+    assert c.get("/calendar").status_code == 302
+    assert c.post("/settings/collections", data={"csrf": "tok"}).status_code == 400
+
+
+def test_callback_sets_session_and_lands_on_calendar(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "Alice"}})
+    c = app.test_client()
+    r = c.get("/callback")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    with c.session_transaction() as s:
+        assert s["user"] == "alice" and len(s["csrf"]) > 20
+        assert abs(s["since"] - time.time()) < 60
+    assert c.get("/calendar").status_code == 200
+
+
+@pytest.mark.parametrize("query", [
+    "error=access_denied&error_description=The+user+declined&state=x",  # declined at the IdP
+    "code=abc&state=nothing-pending",  # no sign-in under way in this browser
+])
+def test_callback_that_cannot_complete_shows_an_error_page(app, query):
+    c = app.test_client()
+    r = c.get(f"/callback?{query}")
+    assert r.status_code == 400 and b"Sign-in didn&#39;t complete" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+    assert c.get("/calendar").status_code == 302
+
+
+def test_callback_error_from_identity_provider_is_logged_on_one_short_line(app, caplog):
+    # The error code comes from the request, so it must not be able to forge log lines.
+    r = app.test_client().get("/callback?error=bad%0AFAKE+LOG+LINE" + "x" * 200)
+    assert r.status_code == 400
+    [record] = [rec for rec in caplog.records if "sign-in error" in rec.getMessage()]
+    line = record.getMessage()
+    assert "\n" not in line and "FAKE LOG LINE" in line and "x" * 60 not in line
+
+
+@pytest.mark.parametrize("error", [OAuthError(error="invalid_client"),  # e.g. a wrong secret
+                                   requests.ConnectionError("identity provider down")])
+def test_callback_lets_token_request_failures_through(app, monkeypatch, error):
+    # A server-side failure must reach the operator, not look like the user's mistake.
+    def fail():
+        raise error
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token", fail)
+    c = app.test_client()
+    with pytest.raises(type(error)):
+        c.get("/callback?code=abc&state=x")
+    with c.session_transaction() as s:
+        assert "user" not in s
+
+
+@pytest.fixture
+def silent_idp():
+    """An identity provider that accepts connections and never answers.
+
+    It drops each connection after 5 s, so a client without a timeout fails the
+    test with a connection error instead of hanging the suite."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    held = []
+    timers = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            held.append(conn)
+            timer = threading.Timer(5, conn.close)
+            timer.daemon = True
+            timers.append(timer)
+            timer.start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield f"http://127.0.0.1:{server.getsockname()[1]}"
+    server.close()
+    for timer in timers:
+        timer.cancel()
+    for conn in held:
+        conn.close()
+
+
+def silent_idp_app(radicale_server, monkeypatch, base, loaded):
+    monkeypatch.setattr(web, "IDP_TIMEOUT", 0.5)
+    app = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
+                      "RADICALE_INTERNAL_URL": radicale_server["url"],
+                      "SERVICE_SECRET": radicale_server["secret"],
+                      "OIDC_ISSUER": base})
+    if loaded:  # skip discovery, so the call under test is the one that hangs
+        app.extensions["oidc_client"].server_metadata.update({
+            "_loaded_at": time.time(), "authorization_endpoint": base + "/authorize",
+            "token_endpoint": base + "/token", "userinfo_endpoint": base + "/userinfo",
+            "jwks_uri": base + "/jwks"})
+    return app
+
+
+def test_login_times_out_when_identity_provider_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=False)
+    started = time.monotonic()
+    r = app.test_client().get("/login")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+
+
+def test_callback_times_out_when_token_endpoint_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+    c = app.test_client()
+    state = re.search(r"state=([^&]+)", c.get("/login").headers["Location"]).group(1)
+    started = time.monotonic()
+    r = c.get(f"/callback?code=abc&state={state}")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+
+
+def test_callback_times_out_when_userinfo_does_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"access_token": "at", "token_type": "Bearer"})
+    c = app.test_client()
+    started = time.monotonic()
+    r = c.get("/callback")
+    assert time.monotonic() - started < 4
+    assert r.status_code == 504 and b"Sign-in timed out" in r.data
+    with c.session_transaction() as s:
+        assert "user" not in s
+
+
+def test_callback_times_out_when_signing_keys_do_not_answer(
+        radicale_server, monkeypatch, silent_idp):
+    # The token endpoint answers with an ID token; fetching the keys to verify it hangs.
+    class Token(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.dumps({"access_token": "at", "token_type": "Bearer",
+                               "id_token": "a.b.c"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    token_server = ThreadingHTTPServer(("127.0.0.1", 0), Token)
+    threading.Thread(target=token_server.serve_forever, daemon=True).start()
+    try:
+        app = silent_idp_app(radicale_server, monkeypatch, silent_idp, loaded=True)
+        metadata = app.extensions["oidc_client"].server_metadata
+        metadata["token_endpoint"] = f"http://127.0.0.1:{token_server.server_port}/token"
+        c = app.test_client()
+        state = re.search(r"state=([^&]+)", c.get("/login").headers["Location"]).group(1)
+        started = time.monotonic()
+        r = c.get(f"/callback?code=abc&state={state}")
+        assert time.monotonic() - started < 4
+        assert r.status_code == 504 and b"Sign-in timed out" in r.data
+        with c.session_transaction() as s:
+            assert "user" not in s
+    finally:
+        token_server.shutdown()
+        token_server.server_close()
+
+
+def test_session_ends_twelve_hours_after_sign_in_however_active(app, monkeypatch):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        start = s["since"]
+    for hours in (0, 4, 8, 11.9):  # every request renews the cookie...
+        monkeypatch.setattr(web, "time_now", lambda h=hours: start + int(h * 3600))
+        assert c.get("/calendar").status_code == 200
+    with c.session_transaction() as s:
+        s["_flashes"] = [("message", "Deleted Work.")]  # from the last request before
+    monkeypatch.setattr(web, "time_now", lambda: start + 12 * 3600)
+    r = c.get("/calendar")  # ...but not the time since sign-in
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
+    body = c.get("/").data
+    assert b"Sign in" in body and b"Deleted Work." not in body
+
+
+def test_first_request_after_session_end_can_be_a_post(app, monkeypatch):
+    # The ended session still holds a valid CSRF token; the POST must not run.
+    c = signed_in(app)
+    state = {"data": {"nonce": "n"}, "exp": time.time() + 3600}
+    with c.session_transaction() as s:
+        s["_state_oidc_abc"] = state  # Authlib's, for a sign-in already under way
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()) + 12 * 3600)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
+    with c.session_transaction() as s:
+        assert dict(s) == {"_state_oidc_abc": state}
+
+
+@pytest.mark.parametrize("since", ["missing", "a string", "a float", "in the future"])
+def test_session_without_a_valid_sign_in_time_is_ended(app, since):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        now = int(time.time())
+        if since == "missing":
+            del s["since"]
+        else:
+            # A recent float would pass the age check; only the type check ends it.
+            s["since"] = {"a string": str(now), "a float": now - 10.0,
+                          "in the future": now + 3600}.get(since, since)
+    r = c.get("/calendar")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
+
+
+def test_sign_out_ends_every_session_of_the_user(app):
+    laptop, phone, bob = signed_in(app), signed_in(app), signed_in(app, "bob")
+    copied = app.test_client()
+    copied.set_cookie("cal_session", laptop.get_cookie("cal_session").value)
+    assert copied.get("/calendar").status_code == 200
+    assert laptop.post("/logout", data={"csrf": "tok"}).status_code == 302
+    # The copy's first request after sign-out is a POST with a valid CSRF token.
+    r = copied.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400
+    assert app.test_store.list("alice") == []
+    with copied.session_transaction() as s:
+        assert dict(s) == {}
+    for c in (laptop, phone):
+        r = c.get("/calendar")
+        assert r.status_code == 302 and r.headers["Location"] == "/"
+    # Other users stay signed in.
+    assert bob.get("/calendar").status_code == 200
+
+
+def test_sign_out_ends_only_the_signed_in_users_sessions(app):
+    alice, bob = signed_in(app), signed_in(app, "bob")
+    alices = app.test_store.session_key("alice")
+    bobs = app.test_store.session_key("bob")
+    assert alices is not None and bobs is not None
+    # No request field may choose whose sessions end.
+    r = bob.post("/logout?user=alice", data={"csrf": "tok", "user": "alice"})
+    assert r.status_code == 302
+    assert app.test_store.session_key("alice") == alices
+    assert alice.get("/calendar").status_code == 200
+    assert app.test_store.session_key("bob") != bobs  # bob's sessions did end
+
+
+def test_revoke_user_ends_web_sessions_and_device_sync(app):
+    r = app.radicale
+    _, pw = app.test_store.create("alice", "Phone")
+    _, bobs = app.test_store.create("bob", "Phone")
+    alice, bob = signed_in(app), signed_in(app, "bob")
+
+    def propfind(user, password):
+        return requests.request("PROPFIND", f"{r['url']}/{user}/", auth=(user, password),
+                                headers={"Depth": "0"}, timeout=10).status_code
+
+    assert propfind("alice", pw) == 207
+    assert alice.get("/calendar").status_code == 200
+    assert cli_main(["--db", r["db"], "revoke-user", "alice"]) == 0
+    assert propfind("alice", pw) == 401
+    resp = alice.get("/calendar")
+    assert resp.status_code == 302 and resp.headers["Location"] == "/"
+    # bob keeps both.
+    assert propfind("bob", bobs) == 207
+    assert bob.get("/calendar").status_code == 200
+
+
+def test_app_password_over_the_limit_is_refused(app, monkeypatch):
+    monkeypatch.setattr(store_mod, "MAX_APP_PASSWORDS", 2)
+    c = signed_in(app)
+    for n in range(2):
+        assert c.post("/settings/app-passwords",
+                      data={"csrf": "tok", "label": f"Device {n}"}).status_code == 200
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Third"})
+    assert r.status_code == 400 and b"revoke one you no longer use first" in r.data
+    assert sorted(e.label for e in app.test_store.list("alice")) == ["Device 0", "Device 1"]
+
+
+@pytest.mark.parametrize("meanwhile", ["revoke-user", "key row deleted"])
+def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch, meanwhile):
+    # The user is signed out everywhere between the request's session check and
+    # its insert, so only the route's re-check can revoke the new password.
+    c = signed_in(app)
+    create = Store.create
+
+    def end_sessions_then_create(self, username, label):
+        if meanwhile == "revoke-user":
+            assert cli_main(["--db", app.radicale["db"], "revoke-user", username]) == 0
+        else:  # an operator cleaning up by hand
+            db = sqlite3.connect(app.radicale["db"])
+            with db:
+                db.execute("DELETE FROM web_sessions WHERE username = ?", (username,))
+            db.close()
+        return create(self, username, label)
+
+    monkeypatch.setattr(Store, "create", end_sessions_then_create)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
+
+
+def test_signing_in_again_keeps_other_sessions(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "alice"}})
+    laptop, phone = app.test_client(), app.test_client()
+    laptop.get("/callback")
+    phone.get("/callback")
+    assert laptop.get("/calendar").status_code == 200
+    assert phone.get("/calendar").status_code == 200
+
+
+def test_sign_in_after_sign_out_works(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "alice"}})
+    old = signed_in(app)
+    stale = app.test_client()
+    stale.set_cookie("cal_session", old.get_cookie("cal_session").value)
+    assert old.post("/logout", data={"csrf": "tok"}).status_code == 302
+    c = app.test_client()
+    c.get("/callback")
+    assert c.get("/calendar").status_code == 200
+    assert old.get("/calendar").status_code == 302
+    # A copy of the old session can't sign out the new one.
+    key = app.test_store.session_key("alice")
+    assert stale.post("/logout", data={"csrf": "tok"}).status_code == 400
+    assert app.test_store.session_key("alice") == key
+    assert c.get("/calendar").status_code == 200
+
+
+@pytest.mark.parametrize("key", ["missing", "wrong", "not a string", "no key stored"])
+def test_session_without_the_users_session_key_is_ended(app, key):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        if key == "missing":
+            del s["key"]
+        elif key == "no key stored":
+            s["user"] = "carol"  # signed in once, but carol has no key in the store
+        else:
+            s["key"] = {"wrong": "x" * 43, "not a string": 5}[key]
+    r = c.get("/calendar")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
+
+
+@pytest.mark.parametrize("id_token, info, user", [
+    # The ID token lacks the username claim, so the UserInfo endpoint is asked.
+    ({"sub": "s-1"}, {"sub": "s-1", "preferred_username": "alice"}, "alice"),
+    ({"sub": "s-1"}, {"sub": "s-2", "preferred_username": "bob"}, None),  # someone else
+    ({"sub": "s-1"}, {"preferred_username": "bob"}, None),  # no subject
+    ({"sub": "s-1"}, {"sub": "S-1", "preferred_username": "bob"}, None),  # exact match only
+    ({}, {"preferred_username": "bob"}, None),  # no subject; Authlib refuses this today
+    ({}, {"sub": "s-1", "preferred_username": "bob"}, None),  # nor can UserInfo supply one
+    (None, {"preferred_username": "alice"}, "alice"),  # no ID token to check against
+])
+def test_callback_checks_userinfo_subject(app, monkeypatch, caplog, id_token, info, user):
+    token = {"access_token": "at"} if id_token is None else {"access_token": "at",
+                                                             "userinfo": id_token}
+    client = app.extensions["oidc_client"]
+    monkeypatch.setattr(client, "authorize_access_token", lambda: dict(token))
+    monkeypatch.setattr(client, "userinfo", lambda token: dict(info))
+    c = app.test_client()
+    r = c.get("/callback")
+    with c.session_transaction() as s:
+        assert s.get("user") == user
+    if user:
+        assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    else:
+        assert r.status_code == 403 and b"couldn&#39;t be verified" in r.data
+        assert "UserInfo subject doesn't match the ID token's" in caplog.text
+        assert app.test_store.session_key("bob") is None
+
+
+@pytest.mark.parametrize("sub, user", [("s-1", "alice"), ("s-2", None)])
+def test_callback_checks_userinfo_subject_when_asking_for_groups(app, monkeypatch, caplog,
+                                                                 sub, user):
+    # The ID token names the user but not their groups, so UserInfo is asked.
+    monkeypatch.setitem(app.config, "ALLOWED_GROUPS", {"cal"})
+    client = app.extensions["oidc_client"]
+    monkeypatch.setattr(client, "authorize_access_token", lambda: {
+        "access_token": "at", "userinfo": {"sub": "s-1", "preferred_username": "alice"}})
+    monkeypatch.setattr(client, "userinfo", lambda token: {
+        "sub": sub, "preferred_username": user or "bob", "groups": ["cal"]})
+    c = app.test_client()
+    r = c.get("/callback")
+    with c.session_transaction() as s:
+        assert s.get("user") == user
+    if user:
+        assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    else:
+        assert r.status_code == 403 and b"couldn&#39;t be verified" in r.data
+        assert "UserInfo subject doesn't match the ID token's" in caplog.text
+        assert app.test_store.session_key("bob") is None
+
+
+def test_callback_denies_unmapped_user(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "../evil"}})
+    assert app.test_client().get("/callback").status_code == 403
+
+
+def test_anonymous_post_is_refused_before_its_body_is_read(app, monkeypatch):
+    read = []
+    monkeypatch.setattr(Request, "form", property(lambda self: read.append(1) or {}))
+    monkeypatch.setattr(Request, "get_data", lambda self, *a, **k: read.append(1) or b"")
+    r = app.test_client().post("/settings/app-passwords", data={"label": "x" * 200_000})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert read == []  # neither parsed nor refused as too large
+    assert app.test_store.list("alice") == []
+
+
+def test_oversized_post_is_refused(app):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords",
+               data={"csrf": "tok", "label": "Phone", "pad": "x" * web.MAX_REQUEST_BODY})
+    assert r.status_code == 413 and b"too large to send, so nothing was saved" in r.data
+    assert app.test_store.list("alice") == []
+    # A normal form still fits.
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 200
+    assert [e.label for e in app.test_store.list("alice")] == ["Phone"]
+
+
+def test_chunked_post_is_refused(app):
+    # As gunicorn passes a chunked body on: no Content-Length, input terminated.
+    # Werkzeug would read it up to the limit and parse what it got.
+    c = signed_in(app)
+    body = b"csrf=tok&label=Phone&pad=" + b"x" * (2 * web.MAX_REQUEST_BODY)
+    builder = EnvironBuilder(path="/settings/app-passwords", method="POST",
+                             input_stream=io.BytesIO(body),
+                             content_type="application/x-www-form-urlencoded",
+                             headers={"Transfer-Encoding": "chunked",
+                                      "Cookie": "cal_session=" + c.get_cookie("cal_session").value})
+    environ = builder.get_environ()
+    del environ["CONTENT_LENGTH"]
+    environ["wsgi.input_terminated"] = True
+    # Straight to the app: the test client would rebuild this environ.
+    app_iter, status, _ = run_wsgi_app(app, environ)
+    page = b"".join(app_iter)
+    assert status.startswith("411") and b"in a way this site doesn&#39;t accept" in page
+    assert app.test_store.list("alice") == []
+
+
+def _web_image_gunicorn_cmd():
+    dockerfile = Path(__file__).parent.parent / "docker" / "web.Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8").replace("\\\n", " ")
+    cmds = re.findall(r"^\s*CMD\s+(.*)$", text, re.M | re.I)
+    assert len(cmds) == 1  # HEALTHCHECK's CMD is part of its own line
+    assert not re.search(r"^\s*ENTRYPOINT\b", text, re.M | re.I)
+    cmd = json.loads(cmds[0])  # exec form; Docker would run anything else in a shell
+    assert cmd[0] == "gunicorn" and "--access-logfile" in cmd
+    # gunicorn keeps the last of a repeated option; there must be only one of each.
+    assert cmd.count("--access-logformat") == 1 and cmd.count("--logger-class") == 1
+    return cmd
+
+
+# gunicorn's default with the request line (%(r)s, which has the query) split into
+# method, path and protocol.
+ACCESS_LOG_FORMAT = '%(h)s %(l)s %(u)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s "%(f)s" "%(a)s"'
+
+
+def test_web_image_access_log_leaves_out_query_strings():
+    # The sign-in callback's query string holds the OIDC authorization code.
+    cmd = _web_image_gunicorn_cmd()
+    # Exactly this, so no atom with the URL or a header that could carry it gets in.
+    assert cmd[cmd.index("--access-logformat") + 1] == ACCESS_LOG_FORMAT
+    # %(U)s comes from the logger below, not from gunicorn's decoded PATH_INFO.
+    assert cmd[cmd.index("--logger-class") + 1] == (
+        "radicale_oauth_webview.web.accesslog.AccessLogger")
+
+
+gunicorn_only = pytest.mark.skipif(sys.platform == "win32",
+                                   reason="gunicorn needs fcntl, which Windows lacks")
+
+
+@pytest.mark.parametrize("text, logged", [
+    ("/x%0a192.0.2.9%20-%20-", "/x%0a192.0.2.9%20-%20-"),  # percent-encoding stays
+    ("/x\n\r\t\x00\x1b[31m\x7f\x85\x9b", "/x\\x0a\\x0d\\x09\\x00\\x1b[31m\\x7f\\x85\\x9b"),
+    ('a\\x0a"b', "a\\x5cx0a\\x22b"),  # a backslash or quote can't fake an escape or end a field
+    ("\xe9\u2028\U0001f600", "\\xe9\\u2028\\U0001f600"),
+    ("Mozilla/5.0 (X11; Linux) ~", "Mozilla/5.0 (X11; Linux) ~"),
+])
+def test_log_safe_escapes_what_a_terminal_or_log_reader_would_act_on(text, logged):
+    from radicale_oauth_webview.web.logsafe import log_safe
+
+    assert log_safe(text) == logged
+
+
+@pytest.fixture
+def web_image_logger(tmp_path):
+    """The web image's gunicorn logger, configured from its CMD, writing to files."""
+    from gunicorn.config import Config
+
+    cfg = Config()
+    args = cfg.parser().parse_args(_web_image_gunicorn_cmd()[1:])
+    for key, value in vars(args).items():  # as gunicorn's own load_config does
+        if value is not None and key != "args":
+            cfg.set(key.lower(), value)
+    cfg.set("accesslog", str(tmp_path / "access.log"))
+    cfg.set("errorlog", str(tmp_path / "error.log"))
+    logs = [logging.getLogger(name) for name in ("gunicorn.access", "gunicorn.error")]
+    saved = [(log.propagate, log.level) for log in logs]
+    logger = cfg.logger_class(cfg)
+    yield logger
+    for log, (propagate, level) in zip(logs, saved):
+        for handler in log.handlers[:]:
+            handler.close()
+            log.removeHandler(handler)
+        log.propagate, log.level = propagate, level
+
+
+@gunicorn_only
+def test_web_image_access_log_line_has_no_code_and_no_forged_line(web_image_logger,
+                                                                  tmp_path):
+    forged = '192.0.2.9 - - [x] "GET /admin HTTP/1.1" 200'
+    raw = "/x%0a" + forged.replace(" ", "%20").replace('"', "%22")
+    user = b"alice\n" + forged.encode() + "\u2028".encode() + b":pw"
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw + "?code=s3cr3t&state=x",
+               "PATH_INFO": "/x\n" + forged, "QUERY_STRING": "code=s3cr3t&state=x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_REFERER": "https://example.com/\x85\x9b31m",
+               # gunicorn 27 refuses C0 controls in headers; this checks the escaping anyway.
+               "HTTP_USER_AGENT": 'x\x1b[2J\x7f"\n' + forged}
+    web_image_logger.access(SimpleNamespace(status="404 NOT FOUND", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    logged = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    line, = logged.splitlines()  # splitlines() also breaks at U+0085
+    assert logged == line + "\n" and all(" " <= ch <= "~" for ch in line)
+    assert line.startswith('192.0.2.1 - - [')
+    assert line.endswith(
+        f'] "GET {raw} HTTP/1.1" 404 0 "https://example.com/\\x85\\x9b31m"'
+        ' "x\\x1b[2J\\x7f\\x22\\x0a192.0.2.9 - - [x] \\x22GET /admin HTTP/1.1\\x22 200"')
+
+
+@gunicorn_only
+@pytest.mark.parametrize("credentials", [b"s3cr3tt0ken", b"alice:s3cr3t"])
+def test_web_image_access_log_has_no_basic_auth_user(web_image_logger, tmp_path,
+                                                     credentials):
+    # gunicorn logs everything before the first colon of a Basic header as the user.
+    encoded = base64.b64encode(credentials).decode()
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/", "PATH_INFO": "/",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_AUTHORIZATION": "Basic " + encoded}
+    web_image_logger.access(SimpleNamespace(status="200 OK", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    line = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert line.startswith("192.0.2.1 - - [")
+    for secret in (credentials.decode(), encoded, "s3cr3t", "alice"):
+        assert secret not in line
+
+
+@gunicorn_only
+def test_web_image_access_log_record_args_hold_only_the_logged_atoms(web_image_logger):
+    # When a handler fails, logging prints the record's args to stderr.
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    web_image_logger.access_log.addHandler(Capture())
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/callback?code=s3cr3t&state=x",
+               "PATH_INFO": "/callback", "QUERY_STRING": "code=s3cr3t&state=x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_USER_AGENT": "curl/8.0", "HTTP_COOKIE": "session=s3ssi0n"}
+    req = SimpleNamespace(headers=[("Cookie", "session=s3ssi0n"),
+                                   ("Authorization", "Bearer t0k3n")])
+    resp = SimpleNamespace(status="200 OK", sent=5, headers=[("Set-Cookie", "x=s3t")])
+    web_image_logger.access(resp, req, environ, timedelta(seconds=0))
+    record, = records
+    assert set(record.args) == {"h", "l", "u", "t", "m", "U", "H", "s", "b", "f", "a"}
+    shown = repr(dict(record.args))
+    for secret in ("s3cr3t", "s3ssi0n", "t0k3n", "s3t"):
+        assert secret not in shown
+    assert record.getMessage().endswith(
+        '"GET /callback HTTP/1.1" 200 5 "-" "curl/8.0"')
+
+
+@gunicorn_only
+def test_access_log_record_args_follow_header_atoms_of_any_case(web_image_logger,
+                                                                tmp_path):
+    # %%({cookie}i)s is a literal, not an atom; header atoms match case-insensitively.
+    web_image_logger.cfg.set(
+        "access_log_format",
+        "%({X-Forwarded-For}i)s %({X-Request-Id}o)s %(U)s %%({cookie}i)s")
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    web_image_logger.access_log.addHandler(Capture())
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/x", "PATH_INFO": "/x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1"}
+    req = SimpleNamespace(headers=[("X-FORWARDED-for", "192.0.2.7"),
+                                   ("Cookie", "session=s3ssi0n")])
+    resp = SimpleNamespace(status="200 OK", sent=0, headers=[("x-request-ID", "r-1")])
+    web_image_logger.access(resp, req, environ, timedelta(seconds=0))
+    record, = records
+    assert set(record.args) == {"{x-forwarded-for}i", "{x-request-id}o", "U"}
+    assert "s3ssi0n" not in repr(dict(record.args))
+    assert record.getMessage() == "192.0.2.7 r-1 /x %({cookie}i)s"
+
+
+@gunicorn_only
+@pytest.mark.parametrize("raw_uri, logged", [
+    ("http://alice:s3cr3t@example.com/cb?code=x", "http://example.com/cb"),
+    ("https://s3cr3t@example.com:8443/cb", "https://example.com:8443/cb"),
+    ("/cb/a@b", "/cb/a@b"),  # an @ in a path is kept
+    ("http://example.com/a@b", "http://example.com/a@b"),
+])
+def test_web_image_access_log_leaves_out_userinfo(web_image_logger, tmp_path,
+                                                  raw_uri, logged):
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw_uri, "PATH_INFO": "/cb",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1"}
+    web_image_logger.access(SimpleNamespace(status="200 OK", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    line = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in line and f'"GET {logged} HTTP/1.1" 200' in line
+
+
+@gunicorn_only
+def test_web_image_error_log_leaves_out_query_strings(web_image_logger, tmp_path):
+    # What gunicorn's workers log when handling a request raises (workers/base.py).
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        web_image_logger.exception("Error handling request %s %s", "GET",
+                                   "/callback?code=s3cr3t&state=x")
+        web_image_logger.exception("Error handling request %s", "/x\n%0a?code=s3cr3t")
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged and "RuntimeError: boom" in logged
+    assert "Error handling request GET /callback?(rest not logged)\n" in logged
+    assert "Error handling request /x\\x0a%0a?(rest not logged)\n" in logged
+
+
+@gunicorn_only
+def test_web_image_error_log_leaves_out_query_of_unparsable_request(web_image_logger,
+                                                                   tmp_path):
+    # gunicorn's own message for a request line it rejects (workers/base.py).
+    web_image_logger.warning("Invalid request from ip=192.0.2.1: Invalid HTTP request "
+                             "line: 'GET /callback?code=s3cr3t\\tx HTTP/1.1'")
+    web_image_logger.warning("Invalid request from ip=192.0.2.1: Invalid HTTP request "
+                             "line: 'GET /x\xc3\xa9 HTTP/1.1'")
+    web_image_logger.warning("Worker timeout?")  # other warnings are left alone
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    assert "request line: 'GET /callback?(rest not logged)\n" in logged
+    assert "'GET /x\\xc3\\xa9 HTTP/1.1'\n" in logged and "Worker timeout?\n" in logged
+
+
+@gunicorn_only
+@pytest.mark.parametrize("method", ["debug", "info", "warning", "error", "critical",
+                                    "exception", "log"])
+def test_web_image_error_log_redacts_request_messages_however_logged(web_image_logger,
+                                                                    tmp_path, method):
+    # The same messages, formatted with arguments or sent through another method,
+    # as a later gunicorn might.
+    web_image_logger.error_log.setLevel(logging.DEBUG)
+    log = getattr(web_image_logger, method)
+    if method == "log":
+        log = partial(log, "warning")
+    log("Invalid request from ip=%s: %s", "192.0.2.1",
+        "Invalid HTTP request line: 'GET /a?code=s3cr3t HTTP/1.1'")
+    log("Error handling request %s %s", "GET", "/b%0a?code=s3cr3t")
+    log("Error handling request %s %s", "GET", "http://alice:s3cr3t@example.com/c")
+    log("Ignored premature client disconnection. %s",
+        "No more data after: b'Cookie: session=s3cr3t\\r\\n'")
+    log("Worker %s?", "booted")  # other messages are formatted as usual
+    log("Error handling request %s %s", "GET")  # a bad format doesn't raise
+    log(ValueError("not a string?"))  # gunicorn's --reload logs an exception object
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    # "[time] [pid] [LEVEL] message"; exception() outside an except adds "NoneType: None".
+    lines = [line.split("] ", 3)[3] for line in logged.splitlines() if line.startswith("[")]
+    assert lines == ["Invalid request from ip=192.0.2.1: Invalid HTTP request line: "
+                     "'GET /a?(rest not logged)",
+                     "Error handling request GET /b%0a?(rest not logged)",
+                     "Error handling request GET http://example.com/c",
+                     "Ignored premature client disconnection",
+                     "Worker booted?",
+                     "Error handling request",
+                     "not a string?"]
+
+
+def test_compose_reaches_radicale_by_its_fixed_address():
+    # A name on the shared proxy network could be answered by another container,
+    # which would then receive the web app's per-user Radicale credentials.
+    compose = yaml.safe_load((Path(__file__).parent.parent / "compose.yaml").read_text(encoding="utf-8"))
+    web_service, radicale = compose["services"]["web"], compose["services"]["radicale"]
+    env = web_service["environment"]
+    if isinstance(env, list):
+        env = dict(item.partition("=")[::2] for item in env)
+    url = urlsplit(env["RADICALE_INTERNAL_URL"])
+    host = ipaddress.ip_address(url.hostname)  # an address, not a name
+    assert (url.scheme, url.port, url.username) == ("http", 5232, None)
+    backend = compose["networks"]["backend"]
+    # Compose creates this network for the project, internal, with this subnet, as a
+    # new bridge (driver_opts could attach it to an existing one) with IPv4 only.
+    assert backend["internal"] is True
+    assert set(backend) <= {"internal", "driver", "ipam", "labels"}
+    assert backend.get("driver", "bridge") == "bridge"
+    ipam = backend["ipam"]
+    assert ipam.get("driver", "default") == "default"  # it honours ip_range
+    assert set(ipam) <= {"driver", "config"}
+    [pool] = ipam["config"]
+    subnet = ipaddress.ip_network(pool["subnet"])
+    dynamic = ipaddress.ip_network(pool["ip_range"])
+    # No gateway or aux_addresses: stricter than needed (one on Radicale's address
+    # only stops it starting), but it keeps the gateway check below simple.
+    assert set(pool) == {"subnet", "ip_range"}
+    fixed = ipaddress.ip_address(radicale["networks"]["backend"]["ipv4_address"])
+    assert host == fixed and fixed in subnet and fixed not in dynamic
+    # Depending on the Docker version, the gateway takes the subnet's first host or
+    # the ip_range's first address (the ip_range check above excludes that one).
+    assert fixed not in (subnet.network_address, subnet.network_address + 1,
+                         subnet.broadcast_address)
+    assert dynamic.subnet_of(subnet)
+    assert "backend" in web_service["networks"]
+    # No other service in the file is given Radicale's address: none is pulled in
+    # from another file, shares another network namespace, or claims the address on
+    # any network. (What a container can do on the bridge with NET_ADMIN or NET_RAW
+    # is up to its capabilities, and compose.override.yaml or COMPOSE_FILE can add
+    # services; neither is checked here.)
+    assert "include" not in compose
+    for name, other in compose["services"].items():
+        if name == "radicale":
+            continue
+        assert "extends" not in other, name
+        assert other.get("network_mode", "bridge") in ("bridge", "default", "none"), name
+        networks = other.get("networks") or {}
+        for entry in (networks.values() if isinstance(networks, dict) else ()):
+            entry = entry or {}
+            for claimed in [entry.get("ipv4_address"), *entry.get("link_local_ips", [])]:
+                if claimed is not None:
+                    claimed = ipaddress.ip_address(claimed)
+                    assert fixed not in (claimed, getattr(claimed, "ipv4_mapped", None)), name
+
+
+def _csrf_state(app):
+    """Everything a POST route of the app can change, for user alice."""
+    store = app.test_store
+    return {
+        "passwords": store.list("alice", include_revoked=True),
+        "settings": store.get_settings("alice"),
+        "session_key": store.session_key("alice"),
+        "collections": [(x.id, x.name, x.color) for x in dav_for(app).list_collections()],
+    }
+
+
+# Every POST route: the form fields of a valid request, and the part of the
+# state that request changes.
+CSRF_ROUTES = {
+    "/logout": ({}, "session_key"),
+    "/settings/collections": ({"kind": "calendar", "name": "Work", "color": "#00ff00"},
+                              "collections"),
+    "/settings/collections/<collection_id>": ({"name": "Renamed", "color": "#0000ff"},
+                                              "collections"),
+    "/settings/collections/<collection_id>/delete": ({"confirm_name": "Home"}, "collections"),
+    "/settings/app-passwords": ({"label": "Phone"}, "passwords"),
+    "/settings/app-passwords/<entry_id>/revoke": ({}, "passwords"),
+    "/settings/preferences": ({"timezone": "Asia/Tokyo", "week_start": "0", "clock": "24"},
+                              "settings"),
+}
+
+
+# Besides GET, HEAD and OPTIONS, the only verbs the app routes are POST and
+# PROPFIND on the two /.well-known redirects.
+OTHER_METHODS = {"/.well-known/caldav": {"PROPFIND"}, "/.well-known/carddav": {"PROPFIND"}}
+
+
+def test_csrf_routes_cover_every_post_route(app):
+    rules = list(app.url_map.iter_rules())
+    assert {r.rule for r in rules if "POST" in r.methods} == set(CSRF_ROUTES)
+    for r in rules:
+        if "POST" in r.methods:
+            assert r.methods <= {"POST", "OPTIONS"}, r.rule
+        else:
+            # A GET, PUT, PATCH or DELETE route would skip the POST-only check.
+            extra = r.methods - {"GET", "HEAD", "OPTIONS"}
+            assert extra <= OTHER_METHODS.get(r.rule, set()), r.rule
+
+
+def _post_as(c, url, form, encoding):
+    if encoding == "multipart":
+        return c.post(url, data=form, content_type="multipart/form-data")
+    if encoding == "text":
+        return c.post(url, data=urlencode(form), content_type="text/plain")
+    return c.post(url, data=form)
+
+
+# "to" and "tokk" share a prefix with the session's token "tok"; "TOK" differs
+# by case only.
+@pytest.mark.parametrize("rule", sorted(CSRF_ROUTES))
+def test_csrf_required_on_every_post(app, rule):
+    data, changed = CSRF_ROUTES[rule]
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    entry, _ = app.test_store.create("alice", "Laptop")
+    home = dav_for(app).list_collections()[0]
+    url = rule.replace("<collection_id>", home.id).replace("<entry_id>", entry.id)
+    before = _csrf_state(app)
+
+    # The token goes missing, wrong or near-miss, in every body encoding, or
+    # sits in the query string, where only a form field counts.
+    attempts = [(url, form, token) for form, token in
+                [(dict(data), "missing")] + [({**data, "csrf": t}, t)
+                                             for t in ("bad", "to", "tokk", "TOK")]]
+    attempts.append((url + "?csrf=tok", dict(data), "query"))
+    for target, form, label in attempts:
+        for encoding in ("urlencoded", "multipart", "text"):
+            if label == "query" and encoding == "text":
+                continue
+            r = _post_as(c, target, form, encoding)
+            assert r.status_code == 400 and b"Your session expired" in r.data, (label, encoding)
+            assert _csrf_state(app) == before, (label, encoding)
+    with c.session_transaction() as s:
+        assert s["user"] == "alice"  # the refused requests ended nothing
+
+    # Reading the page behind a route must not change anything either.
+    c.get(url)
+    assert _csrf_state(app) == before
+
+    # Control: the same request with the right token does change the state.
+    r = c.post(url, data={**data, "csrf": "tok"})
+    assert r.status_code == (200 if rule == "/settings/app-passwords" else 302)
+    after = _csrf_state(app)
+    assert after[changed] != before[changed]
+
+
+# "tök" is a different token of the same length; "toké" is the session's token
+# "tok" plus a non-ASCII letter, so a comparison that drops non-ASCII characters
+# would wrongly accept it.
+@pytest.mark.parametrize("token", ["tök", "toké"])
+def test_non_ascii_csrf_token_is_refused_not_an_error(app, token):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": "Phone", "csrf": token})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
+
+
+# -- collections ------------------------------------------------------------
+
+def test_create_edit_delete_collections(app):
+    c = signed_in(app)
+    make_calendar(c, "Family", "calendar", "#00aa00")
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    colls = {x.name: x for x in dav_for(app).list_collections()}
+    assert set(colls) == {"Family", "Chores", "People"}
+    assert colls["Family"].events and not colls["Family"].tasks and colls["Family"].color == "#00aa00"
+    assert colls["Chores"].tasks and not colls["Chores"].events
+    assert colls["People"].contacts
+
+    fam = colls["Family"]
+    assert c.post(f"/settings/collections/{fam.id}",
+                  data={"csrf": "tok", "name": "Our family", "color": "#123456"}).status_code == 302
+    fam = dav_for(app).get_collection(fam.id)
+    assert fam.name == "Our family" and fam.color == "#123456"
+
+    # wrong confirmation name: nothing deleted
+    c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "nope"})
+    assert dav_for(app).get_collection(fam.id) is not None
+    c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "Our family"})
+    assert dav_for(app).get_collection(fam.id) is None
+
+
+def test_radicale_requests_ignore_proxy_settings(app, monkeypatch):
+    # A proxy from the environment would receive every request to Radicale that
+    # NO_PROXY doesn't exclude, Authorization header included.
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen()
+    seen = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = proxy.accept()
+            except OSError:
+                return
+            try:
+                seen.append(conn.recv(4096))
+            except OSError:
+                seen.append(b"")
+            conn.close()
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+    try:
+        with monkeypatch.context() as m:
+            for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                m.setenv(name, url)
+            for name in ("NO_PROXY", "no_proxy"):
+                m.delenv(name, raising=False)
+            c = signed_in(app)
+            make_calendar(c, "Family")
+            c.get("/settings")  # shows the "Created" message
+            r = c.get("/settings")
+            assert r.status_code == 200 and b"Family" in r.data
+    finally:
+        try:
+            proxy.shutdown(socket.SHUT_RDWR)  # wakes accept() on Linux; close() does on Windows
+        except OSError:
+            pass
+        proxy.close()
+        thread.join(5)
+    assert seen == []
+    assert [x.name for x in dav_for(app).list_collections()] == ["Family"]
+
+
+def test_radicale_requests_keep_ca_bundle_from_environment(monkeypatch):
+    # With trust_env off, requests uses session.verify for every request
+    # (DavClient never passes verify= itself), so this is what TLS checks against.
+    def verify():
+        return DavClient("https://dav.example.com", "alice", "x").session.verify
+
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    assert verify() is True
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/etc/ssl/curl-ca.pem")
+    assert verify() == "/etc/ssl/curl-ca.pem"
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/internal-ca.pem")
+    assert verify() == "/etc/ssl/internal-ca.pem"
+
+
+MULTISTATUS = b'<?xml version="1.0"?><multistatus xmlns="DAV:"></multistatus>'
+
+
+@pytest.mark.parametrize("status", [302, 307])
+@pytest.mark.parametrize("call", ["list", "put"])
+def test_dav_client_does_not_follow_redirects(status, call):
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if self.path.startswith("/elsewhere"):
+                seen.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(204 if self.command == "PUT" else 207)
+                body = MULTISTATUS if self.command != "PUT" else b""
+            else:
+                self.send_response(status)
+                self.send_header("Location", "/elsewhere" + self.path)
+                body = b""
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_PUT = do_PROPFIND = _handle
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DavClient(f"http://127.0.0.1:{server.server_port}", "alice", "secret")
+        coll = SimpleNamespace(href="/alice/cal/")
+        error = None
+        try:
+            if call == "list":
+                client.list_collections()
+            else:
+                client.put_item(coll, "a.ics", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+        except DavError as e:
+            error = e
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+    assert seen == []
+    assert error is not None and "redirect" in str(error)
+
+
+def test_cannot_touch_other_users_collections(app):
+    bob = signed_in(app, "bob")
+    make_calendar(bob, "Bob's")
+    bob_cal = dav_for(app, "bob").list_collections()[0]
+    alice = signed_in(app, "alice")
+    assert alice.get(f"/settings/collections/{bob_cal.id}").status_code == 404
+    alice.post(f"/settings/collections/{bob_cal.id}/delete",
+               data={"csrf": "tok", "confirm_name": "Bob's"})
+    assert dav_for(app, "bob").get_collection(bob_cal.id) is not None
+
+
+@pytest.fixture
+def open_app(open_radicale_server):
+    """The web app on a Radicale whose rights let every user touch everything."""
+    return _app_for(open_radicale_server)
+
+
+def _snapshot(app, user):
+    """Everything the user's collections hold, read back from Radicale."""
+    client = dav_for(app, user)
+    return [(c.id, c.name, c.color, c.events, c.tasks, c.contacts,
+             sorted(client.events(c, datetime(2000, 1, 1), datetime(2100, 1, 1))
+                    if c.events else client.todos(c) if c.tasks
+                    else [client.get_item(c, "c1.vcf")]))
+            for c in client.list_collections()]
+
+
+def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
+    app = open_app
+    bob = signed_in(app, "bob")
+    make_calendar(bob, "Bob's secret cal")
+    make_calendar(bob, "Bob's secret list", "tasks")
+    make_calendar(bob, "Bob's secret contacts", "addressbook")
+    bobs = dav_for(app, "bob")
+    cal = next(c for c in bobs.list_collections() if c.events)
+    lst = next(c for c in bobs.list_collections() if c.tasks)
+    book = next(c for c in bobs.list_collections() if c.contacts)
+    bobs.put_item(cal, "e1.ics", EVENT.replace("Dentist", "Bobs-private-event"))
+    bobs.put_item(lst, "t1.ics", TODO.replace("Buy milk", "Bobs-private-task"))
+    bobs._request("PUT", book.href + "c1.vcf",
+                  b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Bobs-private-contact\r\n"
+                  b"N:Contact;Bobs;;;\r\nEND:VCARD\r\n",
+                  ok=(201, 204), content_type="text/vcard; charset=utf-8")
+    before = _snapshot(app, "bob")
+
+    alice = signed_in(app, "alice")
+    make_calendar(alice, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+    dav_for(app, "alice").put_item(mine, "own.ics", EVENT)
+
+    # The premise: this Radicale would hand bob's data to alice if asked.
+    leak = requests.request("PROPFIND", app.radicale["url"] + cal.href, headers={"Depth": "0"},
+                            auth=("alice", service.service_password(app.radicale["secret"],
+                                                                    "alice")))
+    assert leak.status_code == 207
+
+    def pages_hide_bobs_data():
+        for url in ("/calendar?month=2026-11", "/agenda?start=2026-11-20", "/tasks",
+                    "/settings", "/collections.css"):
+            r = alice.get(url)
+            assert r.status_code == 200, url
+            for secret in (b"Bob", b"Bobs-private", cal.id.encode(), lst.id.encode(),
+                           book.id.encode(), b"bob"):
+                assert secret not in r.data, (url, secret)
+
+    pages_hide_bobs_data()
+
+    ids = [cal.id, lst.id, book.id,
+           f"../bob/{cal.id}", f"bob/{cal.id}", f"../../bob/{cal.id}",
+           f"%2e%2e%2fbob%2f{cal.id}", f"..%2fbob%2f{cal.id}", f"/bob/{cal.id}/",
+           f"{mine.id}/../../bob/{cal.id}", f"{mine.id}/../../bob/{cal.id}%2f"]
+    for cid in ids:
+        # Read routes and state-changing routes that take a collection id.
+        for item in ("e1.ics", "t1.ics", "../bob/" + cal.id + "/e1.ics", "..", ""):
+            r = alice.get("/event", query_string={"c": cid, "i": item})
+            assert r.status_code == 404, (cid, item)
+        # Ids with a "/" (also %2F, which Werkzeug decodes) get their 404 from
+        # routing on the /settings routes, before collection_or_404 runs; only the
+        # plain ids test that check. /event takes the id from the query string, so
+        # every id reaches get_collection() there.
+        quoted = cid.replace("/", "%2F")
+        for path in (f"/settings/collections/{quoted}", f"/settings/collections/{cid}",
+                     f"/settings/collections/{quoted}/delete",
+                     f"/settings/collections/{cid}/delete"):
+            assert alice.get(path).status_code == 404, path
+            for form in ({"name": "Hacked", "color": "#00ff00"},
+                         {"confirm_name": "Bob's secret cal"},
+                         {"confirm_name": "Bob's secret list"},
+                         {"confirm_name": "Bob's secret contacts"}, {"confirm_name": ""}):
+                r = alice.post(path, data={"csrf": "tok", **form})
+                assert r.status_code == 404, (path, form)
+        assert _snapshot(app, "bob") == before, cid
+
+    # Alice's own collection with item names that climb into bob's.
+    for item in ("../bob/" + cal.id + "/e1.ics", f"../../bob/{cal.id}/e1.ics",
+                 f"..%2Fbob%2F{cal.id}%2Fe1.ics", f"%2e%2e/bob/{cal.id}/e1.ics",
+                 "../" + cal.id + "/e1.ics", "/bob/" + cal.id + "/e1.ics", "."):
+        # Raw URL: %2F reaches the app as "/", where the item name is refused.
+        r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert r.status_code == 404, item
+    # These pass the app's item-name check, so they reach Radicale, which refuses the
+    # path or has no such item. The status is not asserted: a missing item currently
+    # shows the 502 page (a known bug, to be fixed separately). What matters here is
+    # that none of bob's data comes back and, below, that it is unchanged.
+    for item in (f"..%5Cbob%5C{cal.id}%5Ce1.ics",  # backslashes
+                 f"..%252Fbob%252F{cal.id}%252Fe1.ics"):
+        r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert b"Bobs-private" not in r.data, item
+    # Her own event is still served, so the 404s above are not just a broken route.
+    assert alice.get("/event", query_string={"c": mine.id, "i": "own.ics"}).status_code == 200
+
+    assert _snapshot(app, "bob") == before
+    pages_hide_bobs_data()
+    # Her own collections are untouched by all of this too.
+    assert [c.name for c in dav_for(app, "alice").list_collections()] == ["Mine"]
+    assert bob.get("/settings").status_code == 200
+
+
+# One value for every field that reaches a page from Radicale, the identity provider or a
+# form. The tests look for its escaped form, so a template that stops escaping fails them.
+EVIL = "<x-evil>\"'&</style>"
+EVIL_HTML = b"&lt;x-evil&gt;&#34;&#39;&amp;&lt;/style&gt;"
+
+
+def assert_escaped(body, times=1):
+    assert body.count(EVIL_HTML) >= times, body
+    assert b"<x-evil" not in body and b"</style>" not in body
+    assert b"\"'&" not in body
+
+
+def event_href(month_page):
+    href = re.search(rb'href="(/event\?[^"]+)"', month_page).group(1)
+    return href.decode().replace("&amp;", "&")
+
+
+def test_collection_name_is_escaped_on_every_page_that_shows_it(app):
+    c = signed_in(app)
+    make_calendar(c, "<script>alert(1)</script>")
+    body = c.get("/settings").data
+    assert b"<script>alert" not in body and b"&lt;script&gt;" in body
+
+    # The name goes through Radicale and comes back; every page that shows it escapes it.
+    for user, kind, pages in (
+            ("bob", "calendar", ("/calendar?month=2026-11", "/agenda?start=2026-11-20")),
+            ("carol", "tasks", ("/tasks",))):
+        c = signed_in(app, user)
+        r = c.post("/settings/collections", data={"csrf": "tok", "kind": kind, "name": EVIL,
+                                                  "color": "#ff0000"}, follow_redirects=True)
+        assert_escaped(r.data, 2)  # the "Created" flash and the list in Settings
+        coll = dav_for(app, user).list_collections()[0]
+        assert coll.name == EVIL
+        for page in ("/settings", f"/settings/collections/{coll.id}",
+                     f"/settings/collections/{coll.id}/delete", *pages):
+            r = c.get(page)
+            assert r.status_code == 200, page
+            assert_escaped(r.data)
+        r = c.post(f"/settings/collections/{coll.id}", data={"csrf": "tok", "name": EVIL + "2",
+                                                              "color": "#00ff00"},
+                   follow_redirects=True)
+        assert_escaped(r.data, 2)
+        r = c.post(f"/settings/collections/{coll.id}/delete",
+                   data={"csrf": "tok", "confirm_name": EVIL + "2"}, follow_redirects=True)
+        assert r.status_code == 200 and dav_for(app, user).list_collections() == []
+        assert_escaped(r.data)
+
+
+def test_collection_name_is_escaped_in_the_event_page(app):
+    c = signed_in(app)
+    make_calendar(c, EVIL)
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    assert_escaped(c.get(event_href(c.get("/calendar?month=2026-11").data)).data)
+
+
+def test_event_fields_from_radicale_are_escaped_on_every_page(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    ics = (EVENT.replace("SUMMARY:Dentist <b>", "SUMMARY:" + EVIL)
+           .replace("LOCATION:Main St", "LOCATION:" + EVIL)
+           .replace("DESCRIPTION:Bring card", "DESCRIPTION:" + EVIL)
+           .replace("END:VEVENT", "URL:http://example.com/" + EVIL + "\r\nEND:VEVENT"))
+    client.put_item(cal, "e1.ics", ics)
+
+    month = c.get("/calendar?month=2026-11").data
+    assert_escaped(month, 2)  # the chip's title attribute and its text
+    assert_escaped(c.get("/agenda?start=2026-11-20").data, 2)  # summary and location
+    detail = c.get(event_href(month)).data
+    assert_escaped(detail, 5)  # title, heading, location, link and description
+    assert b"http://example.com/" + EVIL_HTML in detail
+
+
+def test_event_url_with_a_script_scheme_is_text_not_a_link(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    ics = EVENT.replace("END:VEVENT", "URL:javascript:alert(1)\r\nEND:VEVENT")
+    client.put_item(client.list_collections()[0], "e1.ics", ics)
+    detail = c.get(event_href(c.get("/calendar?month=2026-11").data)).data
+    assert b"javascript:alert(1)" in detail
+    assert b"href=\"javascript" not in detail and b"href='javascript" not in detail
+
+
+def test_task_fields_from_radicale_are_escaped(app):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO.replace("Buy milk", EVIL).replace(
+        "END:VTODO", "DESCRIPTION:" + EVIL + "\r\nEND:VTODO"))
+    done = TODO.replace("UID:t1", "UID:t2").replace("Buy milk", EVIL)
+    client.put_item(lst, "t2.ics", done.replace("END:VTODO", "STATUS:COMPLETED\r\nEND:VTODO"))
+    assert_escaped(c.get("/tasks").data, 3)  # open summary and note, completed summary
+
+
+def test_app_password_label_is_escaped(app):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": EVIL, "csrf": "tok"})
+    assert r.status_code == 200
+    assert_escaped(r.data)
+    assert_escaped(c.get("/settings").data)
+
+
+def test_site_name_is_escaped(app):
+    app.config["SITE_NAME"] = EVIL
+    assert_escaped(app.test_client().get("/").data, 2)  # title and brand
+
+
+def put_raw_color(app, coll, color):
+    root = ET.Element("{DAV:}propertyupdate")
+    prop = ET.SubElement(ET.SubElement(root, "{DAV:}set"), "{DAV:}prop")
+    ET.SubElement(prop, "{http://apple.com/ns/ical/}calendar-color").text = color
+    dav_for(app)._request("PROPPATCH", coll.href, ET.tostring(root))
+
+
+HOSTILE_COLORS = [
+    "red;} body{display:none} x{",
+    "#fff</style>",
+    "url(javascript:alert(1))",
+    "expression(alert(1))",
+    "#ff0000;}body{display:none}",
+    "#ff0000 ; background:url(//192.0.2.1/x)",
+    "#ggg000",
+    "#ff0000\n}body{display:none}",
+]
+
+
+def test_collections_css_only_ever_holds_cleaned_colors(app):
+    c = signed_in(app)
+    colors = {"v0": ("#AABBCC", "#aabbcc"), "v1": ("#11223344", "#112233")}
+    colors.update({f"h{i}": (h, "#2f5bd3") for i, h in enumerate(HOSTILE_COLORS)})
+    for name in colors:
+        make_calendar(c, name)
+    expected = []
+    for coll in dav_for(app).list_collections():
+        raw, cleaned = colors[coll.name]
+        put_raw_color(app, coll, raw)  # Radicale keeps what it is sent
+        expected.append(f".{coll.css}{{--cal:{cleaned}}}")
+    assert len(expected) == len(colors)
+
+    r = c.get("/collections.css")
+    assert r.status_code == 200 and r.mimetype == "text/css"
+    assert sorted(r.get_data(as_text=True).splitlines()) == sorted(expected)
+    for frag in (*HOSTILE_COLORS, "display", "javascript", "expression", "url(", "</style",
+                 "192.0.2.1"):
+        assert frag.encode() not in r.data
+
+
+def test_collections_css_requires_sign_in_and_only_lists_own_collections(app):
+    make_calendar(signed_in(app, "bob"), "Bob's", color="#00ff00")
+    make_calendar(signed_in(app, "alice"), "Mine", color="#0000ff")
+    bob_cal = dav_for(app, "bob").list_collections()[0]
+    alice_cal = dav_for(app, "alice").list_collections()[0]
+    assert app.test_client().get("/collections.css").status_code == 302
+    r = signed_in(app, "alice").get("/collections.css")
+    assert r.status_code == 200
+    assert r.get_data(as_text=True) == f".{alice_cal.css}{{--cal:#0000ff}}\n"
+    assert bob_cal.css.encode() not in r.data
+
+
+# -- calendar views -------------------------------------------------------------
+
+EVENT = """BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20260101T000000Z\r
+SUMMARY:Dentist <b>\r\nLOCATION:Main St\r\nDESCRIPTION:Bring card\r
+DTSTART;TZID=America/New_York:20261127T150000\r\nDTEND;TZID=America/New_York:20261127T160000\r
+END:VEVENT\r\nEND:VCALENDAR\r\n"""
+
+TODO = """BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r
+SUMMARY:Buy milk\r\nDUE;VALUE=DATE:20991231\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"""
+
+
+def test_month_agenda_and_event_views(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "e1.ics", EVENT)
+
+    month = c.get("/calendar?month=2026-11").data
+    assert b"Dentist &lt;b&gt;" in month and b"3pm" in month
+    assert b"November 2026" in month
+
+    agenda = c.get("/agenda?start=2026-11-20").data
+    assert b"Dentist" in agenda and b"Main St" in agenda
+
+    href = re.search(rb'href="(/event\?[^"]+)"', month).group(1).decode().replace("&amp;", "&")
+    detail = c.get(href)
+    assert detail.status_code == 200
+    assert b"Bring card" in detail.data and b"3pm" in detail.data and b"4pm" in detail.data
+
+    css = c.get("/collections.css")
+    assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
+
+
+@pytest.mark.parametrize("month", ["2026-05\n", "\uff12\uff10\uff12\uff16-\uff10\uff15"])
+def test_calendar_month_param_must_match_exactly(app, month):
+    c = signed_in(app)
+    expected = c.get("/calendar?month=garbage").data
+    resp = c.get("/calendar", query_string={"month": month})
+    assert resp.status_code == 200
+    assert re.search(rb"<h1>([^<]*)</h1>", resp.data).group(1) == \
+        re.search(rb"<h1>([^<]*)</h1>", expected).group(1)
+
+
+@pytest.mark.parametrize("start", ["9999-12-01", "0001-01-01", "1899-12-31", "2201-01-01"])
+def test_agenda_start_outside_supported_years_shows_today(app, start):
+    c = signed_in(app)
+    r = c.get(f"/agenda?start={start}")
+    assert r.status_code == 200
+    today = datetime.now(ZoneInfo(BASE_CFG["DEFAULT_TIMEZONE"])).date()
+    days = (today, today - timedelta(days=1))  # in case midnight passed
+    starts = {(d - timedelta(days=60)).isoformat() for d in days}
+    assert any(f"start={s}".encode() in r.data for s in starts)
+
+
+@pytest.mark.parametrize("start, prev", [("1900-01-01", "1899-11-02"), ("2200-12-31", "2200-11-01")])
+def test_agenda_start_on_first_and_last_supported_day_is_kept(app, start, prev):
+    r = signed_in(app).get(f"/agenda?start={start}")
+    assert r.status_code == 200 and f"start={prev}".encode() in r.data
+
+
+def test_event_page_tells_moved_occurrence_from_plain_one_at_the_same_start(app):
+    c = signed_in(app)  # the default zone is America/New_York
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    # Weekly from 27 Nov; the 4 Dec occurrence is moved onto 11 Dec 15:00, where
+    # the plain third occurrence is too, so the month shows two links with the
+    # same start.
+    master = EVENT.replace("UID:e1", "UID:m").replace("Dentist <b>", "Standup").replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261127T160000\r\nRRULE:FREQ=WEEKLY;COUNT=3")
+    moved = (
+        "BEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Moved\r\n"
+        "LOCATION:Annex\r\nRECURRENCE-ID;TZID=America/New_York:20261204T150000\r\n"
+        "DTSTART;TZID=America/New_York:20261211T150000\r\n"
+        "DTEND;TZID=America/New_York:20261211T160000\r\nEND:VEVENT\r\n")
+    client.put_item(cal, "m.ics", master.replace("END:VCALENDAR", moved + "END:VCALENDAR"))
+    month = c.get("/calendar?month=2026-12").data.decode()
+    hrefs = [h.replace("&amp;", "&") for h in re.findall(r'href="(/event\?[^"]+)"', month)]
+    assert len(hrefs) == 2 and "rid=" in hrefs[0]
+    assert len({re.search(r"start=[^&]+", h).group(0) for h in hrefs}) == 1
+    pages = [c.get(h).data for h in hrefs]
+    assert sorted(b"Annex" in p for p in pages) == [False, True]
+    assert sorted(b"Moved" in p for p in pages) == [False, True]
+    assert sorted(b"Standup" in p for p in pages) == [False, True]
+    assert all(b"Fri, Dec 11, 2026" in p for p in pages)
+
+
+def test_event_page_with_dates_that_cannot_be_shown(app):
+    c = signed_in(app)  # the default zone is America/New_York
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "w.ics", EVENT.replace("UID:e1", "UID:w").replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261127T160000\r\nRRULE:FREQ=WEEKLY"))
+    client.put_item(cal, "far.ics", EVENT.replace("UID:e1", "UID:far").replace(
+        "DTSTART;TZID=America/New_York:20261127T150000", "DTSTART:00010101T010000Z").replace(
+        "DTEND;TZID=America/New_York:20261127T160000", "DTEND:00010101T020000Z"))
+    # An occurrence from the link that can't be shown falls back to the event itself.
+    r = c.get("/event", query_string={"c": cal.id, "i": "w.ics", "start": "0001-01-01T01:00:00+00:00"})
+    assert r.status_code == 200 and b"Bring card" in r.data and b"Fri, Nov 27, 2026" in r.data
+    # An event that can't be shown at all is not found, rather than an error.
+    assert c.get("/event", query_string={"c": cal.id, "i": "far.ics"}).status_code == 404
+
+
+def test_runaway_recurrence_does_not_block_pages(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "e1.ics", EVENT)
+    client.put_item(cal, "burst.ics", EVENT.replace("UID:e1", "UID:burst").replace(
+        "SUMMARY:Dentist <b>", "SUMMARY:Burst").replace("END:VEVENT", "RRULE:FREQ=SECONDLY\r\nEND:VEVENT"))
+    for path in ("/calendar?month=2026-11", "/agenda?start=2026-11-20"):
+        started = time.monotonic()
+        r = c.get(path)
+        assert time.monotonic() - started < 10
+        assert r.status_code == 200
+        assert b"Dentist" in r.data and b"Burst" not in r.data
+
+
+def test_page_deadline_is_shared_by_all_calendars(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "A")
+    make_calendar(c, "B")
+    client = dav_for(app)
+    for cal in client.list_collections():
+        client.put_item(cal, "e1.ics", EVENT.replace("SUMMARY:Dentist <b>", f"SUMMARY:Event{cal.name}"))
+    calls = []
+
+    def passed_deadline():
+        calls.append(1)
+        return time.monotonic() - 1  # Windows clocks before Python 3.13 tick every 15 ms
+
+    with monkeypatch.context() as m:
+        m.setattr(calview, "page_deadline", passed_deadline)
+        body = c.get("/agenda?start=2026-11-20").data
+    assert len(calls) == 1  # one deadline for the whole page...
+    assert b"EventA" not in body and b"EventB" not in body  # ...used for every calendar
+    body = c.get("/agenda?start=2026-11-20").data
+    assert b"EventA" in body and b"EventB" in body
+
+
+def test_page_deadline_starts_after_fetching(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    slow_events = DavClient.events
+
+    def slow_fetch(self, *args):
+        time.sleep(1.5)  # Radicale's time doesn't count against the page
+        return slow_events(self, *args)
+
+    monkeypatch.setattr(DavClient, "events", slow_fetch)
+    monkeypatch.setattr(calview, "PAGE_SECONDS", 1)
+    assert b"Dentist" in c.get("/agenda?start=2026-11-20").data
+
+
+def test_event_view_rejects_bad_item_names(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    cal = dav_for(app).list_collections()[0]
+    assert c.get(f"/event?c={cal.id}&i=../x").status_code == 404
+    assert c.get("/event?c=nope&i=a.ics").status_code == 404
+
+
+def test_tasks_view(app):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO)
+    body = c.get("/tasks").data
+    assert b"Buy milk" in body and b"1 open" in body
+
+
+def test_tasks_view_skips_task_due_beyond_year_9999_locally(app):
+    c = signed_in(app)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Asia/Tokyo",
+                                                 "week_start": "6"}).status_code == 302
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO)
+    client.put_item(lst, "far.ics", TODO.replace("UID:t1", "UID:far").replace(
+        "SUMMARY:Buy milk", "SUMMARY:Far away").replace("DUE;VALUE=DATE:20991231", "DUE:99991231T230000Z"))
+    r = c.get("/tasks")
+    assert r.status_code == 200
+    assert b"Buy milk" in r.data and b"Far away" not in r.data and b"1 open" in r.data
+
+
+def test_preferences_change_display(app):
+    c = signed_in(app)
+    r = c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Europe/Berlin",
+                                              "week_start": "0", "clock": "24"})
+    assert r.status_code == 302
+    s = app.test_store.get_settings("alice")
+    assert s.timezone == "Europe/Berlin" and s.week_start == 0 and s.clock24
+    body = c.get("/calendar?month=2026-11").data
+    assert re.search(rb"<th[^>]*>Mon</th>", body)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Mars/Base",
+                                                 "week_start": "0"}).status_code == 400
+
+
+def test_radicale_down_shows_friendly_error(app):
+    app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:1"
+    r = signed_in(app).get("/calendar")
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+# -- app passwords ------------------------------------------------------------------
+
+def test_create_password_shown_once_and_works_in_radicale(app):
+    import requests
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": "Pixel", "csrf": "tok"})
+    pw = re.search(rb'class="secret">([a-z0-9-]+)<', r.data).group(1).decode()
+    assert pw.encode() not in c.get("/settings").data
+    status = requests.request("PROPFIND", app.radicale["url"] + "/alice/", auth=("alice", pw),
+                              headers={"Depth": "0"}, timeout=10).status_code
+    assert status == 207
+
+
+def test_cannot_revoke_other_users_password(app):
+    entry, pw = app.test_store.create("bob", "Phone")
+    signed_in(app, "alice").post(f"/settings/app-passwords/{entry.id}/revoke", data={"csrf": "tok"})
+    assert app.test_store.verify("bob", pw)
+
+
+def test_well_known_redirects_to_dav_host(app):
+    c = app.test_client()
+    for path in ("/.well-known/caldav", "/.well-known/carddav"):
+        for method in ("GET", "PROPFIND"):
+            r = c.open(path, method=method)
+            assert r.status_code == 301
+            assert r.headers["Location"] == "https://dav.example.com/"
+    app.config["RADICALE_URL"] = ""
+    assert c.get("/.well-known/caldav").status_code == 404
+
+
+def test_site_name_in_header(app):
+    assert b"Test Calendar" in app.test_client().get("/").data
+
+
+def test_security_headers(app):
+    r = app.test_client().get("/")
+    assert r.headers["Content-Security-Policy"] == (
+        "default-src 'none'; style-src 'self'; img-src 'self'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    assert r.headers["Cache-Control"] == "no-store"
+
+
+# -- helpers ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("claims,cfg,expected", [
+    ({"preferred_username": "Bob"}, {}, "bob"),
+    ({"preferred_username": "Bob"}, {"LOWERCASE_USERNAMES": False}, "Bob"),
+    ({"email": "a@b.c", "email_verified": True}, {"USERNAME_CLAIM": "email"}, "a@b.c"),
+    ({"email": "a@b.c", "email_verified": False}, {"USERNAME_CLAIM": "email"}, None),
+    ({"email": "a@b.c"}, {"USERNAME_CLAIM": "email"}, None),
+    ({"preferred_username": "bob", "groups": ["cal"]}, {"ALLOWED_GROUPS": {"cal"}}, "bob"),
+    ({"preferred_username": "bob", "groups": ["x"]}, {"ALLOWED_GROUPS": {"cal"}}, None),
+    ({"preferred_username": "bob"}, {"ALLOWED_GROUPS": {"cal"}}, None),
+    ({"preferred_username": 5}, {}, None),
+    # The Kelvin sign lowercases to an ASCII k.
+    ({"preferred_username": "\u212aate"}, {}, None),
+    ({"preferred_username": "Kate"}, {}, "kate"),
+    ({"preferred_username": "alice\n"}, {}, None),
+])
+def test_username_from_claims(claims, cfg, expected):
+    assert username_from_claims(claims, {**BASE_CFG, **cfg}) == expected
+
+
+def test_clean_color_and_clock():
+    assert clean_color("#AABBCCFF") == "#aabbcc"
+    assert clean_color("red;}body{display:none") == "#2f5bd3"
+    from datetime import datetime
+    assert fmt_clock(datetime(2026, 1, 1, 15, 30), False) == "3:30pm"
+    assert fmt_clock(datetime(2026, 1, 1, 0, 0), False) == "12am"
+    assert fmt_clock(datetime(2026, 1, 1, 15, 30), True) == "15:30"
+
+
+def test_exception_log_line_escapes_the_request_path(app, caplog):
+    @app.route("/boom/<rest>")
+    def boom(rest):
+        raise RuntimeError("kaboom")
+
+    app.config.update(TESTING=False, PROPAGATE_EXCEPTIONS=False)
+    with caplog.at_level(logging.ERROR, logger=app.logger.name):
+        r = app.test_client().get("/boom/a%0aFAKE%20LINE%c2%85x")
+    assert r.status_code == 500
+    records = [rec for rec in caplog.records if rec.getMessage().startswith("Exception on")]
+    assert len(records) == 1
+    assert records[0].getMessage() == "Exception on /boom/a\\x0aFAKE LINE\\x85x [GET]"
+    assert records[0].exc_info[0] is RuntimeError
+
+
+def test_web_image_lock_pins_every_requirement_of_the_web_extra_with_hashes():
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    root = Path(__file__).resolve().parent.parent
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    block = re.search(r"^web = \[(.*?)^\]", pyproject, re.S | re.M).group(1)
+    wanted = [Requirement(m) for m in re.findall(r'"([^"]+)"', block)]
+    assert len(wanted) >= 9
+
+    lock = (root / "docker" / "requirements-web.txt").read_text(encoding="utf-8")
+    entries = {}
+    backslash = "\\"
+    pattern = (r"^([A-Za-z0-9._-]+)==(\S+) " + re.escape(backslash) + r"\n"
+               r"(?:    --hash=sha256:[0-9a-f]{64}(?: " + re.escape(backslash) + r")?\n)+")
+    for m in re.finditer(pattern, lock, re.M):
+        entries[canonicalize_name(m.group(1))] = Version(m.group(2))
+    # Every non-comment line of the lock is a pinned, hashed entry.
+    assert len(entries) == len(re.findall(r"^[A-Za-z0-9._-]+==", lock, re.M))
+    for req in wanted:
+        version = entries.get(canonicalize_name(req.name))
+        assert version is not None, f"{req.name} is not pinned in docker/requirements-web.txt"
+        assert req.specifier.contains(version), f"{req.name} {version} is outside {req.specifier}"

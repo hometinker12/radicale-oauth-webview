@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="toolbar"><h1>Settings</h1></div>
+
+<section class="card" id="collections">
+  <h2>Calendars, task lists and address books</h2>
+  {% if collections %}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Type</th><th></th></tr></thead>
+    <tbody>
+    {% for c in collections %}
+      <tr>
+        <td><span class="name">{% if not c.contacts %}<span class="dot {{ c.css }}"></span>{% endif %}{{ c.name }}</span></td>
+        <td class="muted">{{ c.kind_label }}</td>
+        <td class="actions">
+          <a href="{{ url_for('edit_collection', collection_id=c.id) }}">Edit</a>
+          <a class="danger" href="{{ url_for('confirm_delete_collection', collection_id=c.id) }}">Delete</a>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">Nothing here yet. Create your first calendar below.</p>
+  {% endif %}
+
+  <h3>Create new</h3>
+  <form method="post" action="{{ url_for('create_collection') }}" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Type
+      <select name="kind">
+        <option value="calendar">Calendar</option>
+        <option value="tasks">Task list</option>
+        <option value="addressbook">Address book</option>
+      </select>
+    </label>
+    <label>Name <input name="name" required maxlength="{{ name_max }}" placeholder="e.g. Family"></label>
+    <label>Color <input type="color" name="color" value="#2f5bd3"></label>
+    <button type="submit">Create</button>
+  </form>
+</section>
+
+<section class="card" id="devices">
+  <h2>Devices (app passwords)</h2>
+  <p class="muted">Each phone or computer gets its own password. Revoke one and only that device stops syncing.</p>
+  {% if entries %}
+  <table class="list">
+    <thead><tr><th>Device</th><th>Created</th><th>Last synced</th><th></th></tr></thead>
+    <tbody>
+    {% for e in entries %}
+      <tr>
+        <td>{{ e.label }}</td>
+        <td class="muted">{{ e.created_at | ts }}</td>
+        <td class="muted">{{ e.last_used_at | ts }}</td>
+        <td class="actions">
+          <form method="post" action="{{ url_for('revoke_app_password', entry_id=e.id) }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button type="submit" class="danger small">Revoke</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <form method="post" action="{{ url_for('create_app_password') }}" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Device name <input name="label" required maxlength="{{ label_max }}" placeholder="e.g. Pixel 9 (DAVx⁵)"></label>
+    <button type="submit">Create password</button>
+  </form>
+  {% if radicale_url %}
+  <details class="help">
+    <summary>How to set up DAVx⁵ on Android</summary>
+    <ol>
+      <li>Create a password above and keep the page open.</li>
+      <li>In DAVx⁵ tap <strong>+</strong> → <strong>Login with URL and user name</strong>.</li>
+      <li>Base URL <code>{{ radicale_url }}</code>, user name <code>{{ user }}</code>, and the new password.</li>
+      <li>Pick the calendars, task lists and address books to sync.</li>
+    </ol>
+  </details>
+  {% endif %}
+</section>
+
+<section class="card" id="preferences">
+  <h2>Display</h2>
+  <form method="post" action="{{ url_for('save_preferences') }}" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Timezone
+      <select name="timezone">
+        {% for z in timezones %}<option value="{{ z }}" {% if z == current_tz %}selected{% endif %}>{{ z }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Week starts on
+      <select name="week_start">
+        <option value="6" {% if prefs.week_start == 6 %}selected{% endif %}>Sunday</option>
+        <option value="0" {% if prefs.week_start == 0 %}selected{% endif %}>Monday</option>
+      </select>
+    </label>
+    <label>Clock
+      <select name="clock">
+        <option value="12" {% if not prefs.clock24 %}selected{% endif %}>12-hour (3:30pm)</option>
+        <option value="24" {% if prefs.clock24 %}selected{% endif %}>24-hour (15:30)</option>
+      </select>
+    </label>
+    <button type="submit">Save</button>
+  </form>
+</section>
+{% endblock %}

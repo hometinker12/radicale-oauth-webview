@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <a class="button ghost" href="{{ url_for('calendar', month=prev) }}" aria-label="Previous month">‹</a>
+  <a class="button ghost" href="{{ url_for('calendar', month=next) }}" aria-label="Next month">›</a>
+  <h1>{{ title }}</h1>
+  <a class="button ghost" href="{{ url_for('calendar') }}">Today</a>
+  <span class="spacer"></span>
+  <div class="segmented">
+    <a href="{{ url_for('calendar') }}" aria-current="page">Month</a>
+    <a href="{{ url_for('agenda') }}">Agenda</a>
+  </div>
+</div>
+{% include "_legend.html" %}
+<table class="month">
+  <thead><tr>{% for h in headers %}<th scope="col">{{ h }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for week in weeks %}
+    <tr>
+    {% for day in week %}
+      <td class="{% if not day.in_month %}out{% endif %}{% if day.is_today %} today{% endif %}">
+        <a class="daynum" href="{{ url_for('agenda', start=day.date.isoformat()) }}">{{ day.date.day }}</a>
+        {% for e in day.events[:4] %}
+        <a class="chip {{ e.collection.css }}{% if e.all_day %} allday{% endif %}" href="{{ event_url(e) }}" title="{{ e.summary }}">
+          {%- if not e.all_day %}<span class="t">{{ e.start | clock }}</span> {% endif %}{{ e.summary -}}
+        </a>
+        {% endfor %}
+        {% if day.events | length > 4 %}
+        <a class="more" href="{{ url_for('agenda', start=day.date.isoformat()) }}">+{{ day.events | length - 4 }} more</a>
+        {% endif %}
+      </td>
+    {% endfor %}
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

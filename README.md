@@ -1,2 +1,430 @@
 # radicale-oauth-webview
-Authentication plugin for Radicale with support for app passwords, includes a web interface to view calendar/lists and setup app passwords.
+
+Authentication plugin for [Radicale](https://radicale.org) with per-device **app passwords**,
+plus a small **web calendar** behind OpenID Connect (OAuth) sign-in where users view their
+calendars and tasks, manage collections, and create app passwords for their phones.
+
+```
+browser ──OIDC sign-in──► reverse proxy ──► web        calendar.example.com
+                                             │  calendar, agenda, tasks, settings
+                                             │  internal network, signed per-user credential
+                                             ▼
+phones ──app password───► reverse proxy ──► radicale   dav.example.com (CalDAV/CardDAV)
+(DAVx⁵, iOS, Thunderbird)                    │  owner_only rights
+                                             ▼
+                              data/collections   data/apppass/apppass.db
+```
+
+**Why:** CalDAV/CardDAV clients only speak HTTP Basic auth, so they can't do an OAuth
+redirect or MFA. This project keeps your identity provider (Authentik, Keycloak, Authelia, …)
+in charge of who signs in to the web app, and gives each device its own random, revocable
+password. Device passwords don't go through the identity provider, so removing someone there
+doesn't stop their devices; see [Removing a user](#removing-a-user).
+
+## Features
+
+- **Web calendar**: month and agenda views, event details, recurring events and
+  timezones handled, color per calendar, task lists with due dates and overdue flags.
+  Works on phones. No JavaScript.
+- **Settings**: create, rename, recolor and delete calendars, task lists and address books;
+  create and revoke app passwords with "last synced" times; timezone, week start, 12/24-hour clock.
+- **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
+  No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
+- **Admin CLI** for creating and revoking app passwords without the web app, and for
+  removing a user's access.
+
+Event and task editing happens in your calendar apps; the web view is read-only for now.
+
+## Screenshots
+
+Month view, with one color per calendar:
+
+![Month view](docs/screenshots/month.png)
+
+Agenda view:
+
+![Agenda view](docs/screenshots/agenda.png)
+
+Task lists with due dates and overdue flags (read-only; tasks are completed in your apps):
+
+![Task lists](docs/screenshots/tasks.png)
+
+Settings: collections, app passwords per device, and display preferences:
+
+![Settings](docs/screenshots/settings.png)
+
+Month view on a phone:
+
+<img src="docs/screenshots/month-mobile.png" alt="Month view on a phone" width="320">
+
+## Security model
+
+- **App passwords**: 24 random characters (~119 bits), shown once, stored as SHA-256
+  digests (a slow hash adds nothing at that entropy and would make every sync request
+  expensive), bound to one username, revocable per device; no more can be created once a user has 50 active.
+- **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
+  computed per request, never stored or sent to a browser; each credential is valid only
+  for its one user. In `compose.yaml` the web app sends it to Radicale's fixed address on
+  the internal network, not to a name that another container could answer to. Radicale's
+  `owner_only` rights still apply, but they don't limit someone who has the secret.
+- **The service secret is a master key**: Radicale accepts the service credential from
+  any client that reaches it, including through the reverse proxy that serves the DAV
+  URL. Whoever has `RADICALE_APPPASS_SERVICE_SECRET` can therefore read, change and
+  delete every user's calendars and contacts, and create them under any valid username,
+  including people who haven't signed in yet. Besides `shared.env` (which `init.sh`
+  leaves at mode 600) and its backups, anyone who can use Docker on the host
+  (`docker inspect`) or run code in either container can read it. If it may have leaked:
+  1. Delete `shared.env` and run `sh scripts/init.sh` to generate a new one, or put a new
+     value of 32+ random characters in it, for example from
+     `head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | cut -c1-48`.
+  2. Run `docker compose up -d --force-recreate`. Rotating this secret on its own doesn't
+     affect web sessions or app passwords.
+  3. Rotating doesn't undo what was already done with it. Compare `data/collections` (as
+     root or uid 1000) with a backup from before the secret could have leaked (one kept
+     off the host, if step 4 applies), look for users you don't know, restore if
+     needed, and don't restore the old `shared.env`.
+  4. If it leaked through Docker access or code running in a container, more than this
+     secret is exposed, so do this instead of step 2. Code in Radicale's container sees
+     app passwords as devices send them, and both containers can write to the app
+     password database, so nothing in it can be trusted. Run `docker compose down`,
+     rotate the secrets in `web.env` too (`WEB_SECRET_KEY`, 32+ characters made as in
+     step 1, and the OIDC client secret at the identity provider, if you use one), move
+     `data/apppass/apppass.db*` out of `data/` (as root or uid 1000) and never restore
+     them, and run `docker compose up -d`. A new, empty database is created: every app
+     password and web session ends, display settings are reset, and users create new
+     app passwords. Docker access on the host amounts to root on it, so treat the host,
+     and any backups kept on it, as compromised.
+- **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
+  names and unverified emails; optional group allow-list; CSRF token on every POST
+  (a POST without a signed-in session is refused before its body is read); request bodies
+  capped at 64 KiB, chunked ones refused;
+  `Secure`/`HttpOnly`/`SameSite=Lax` session cookie, signed out 12 hours after sign-in
+  however active (sign in again to continue); signing out of a signed-in session ends
+  all of the user's sessions, in every browser and in any copy of the cookie; strict
+  CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
+- **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
+  digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
+  at the end. Whoever holds that value at the
+  identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its
+  calendars and address books, and the right to create and revoke its app passwords.
+  With `LOWERCASE_USERNAMES=true` (the default), values that differ only in case
+  (`Alice`, `alice`) are the same account. So:
+  - with the default `preferred_username`, don't let users change their own username at
+    the identity provider, also not indirectly (as with Keycloak's "Email as username"),
+    and don't allow two usernames that differ only in case;
+  - with `email` (the only claim checked against `email_verified`), make sure the
+    identity provider keeps addresses unique (also ignoring case) and sends
+    `email_verified` as the boolean `true` only for an address the user has proven they
+    control, including after they change it;
+  - with any claim, make sure nobody else can get a name that is in use here, such as a
+    former user's or one created only with `radicale-apppass`. Don't reassign it
+    yourself, and make sure self-registration or a linked upstream provider can't claim
+    it. The new holder would get that account's data.
+- **Containers**: non-root, read-only root filesystem, all capabilities dropped,
+  `no-new-privileges`, no published ports. Radicale's built-in web UI is disabled.
+- **If the identity provider is down**, phones keep syncing; only the web app is unavailable.
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## Quick start (Docker Compose)
+
+Requires Docker with Compose, a reverse proxy that terminates TLS (examples use Traefik),
+and an OIDC provider.
+
+1. **Clone** this repo on the Docker host.
+2. **Create an OIDC client** at your identity provider: confidential client, redirect URI
+   `https://calendar.example.com/callback`, scopes `openid profile email` (plus a groups
+   claim if you use `OIDC_ALLOWED_GROUPS`).
+3. **Initialize**: `sh scripts/init.sh` creates `shared.env` and `web.env` with fresh secrets
+   and a `data/` folder owned by uid 1000 (the user both containers run as).
+4. **Edit `web.env`**: set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and
+   `RADICALE_URL`. See [Configuration](#configuration).
+5. **Network**: both containers join an external Docker network named `proxy` (override with
+   `PROXY_NETWORK` in `.env`, see `.env.example`). It must be the network your proxy is on.
+   Every container on it must be trusted: any of them can take the `rowv-*` names your proxy
+   uses. The web app reaches Radicale over the internal `backend` network at a fixed
+   address, `10.231.53.2`, not by name; if `10.231.53.0/28` is taken on your host, change
+   the subnet, its `ip_range` and Radicale's address in `compose.yaml`. Keep Radicale's
+   address outside the `ip_range`, and the same in both places it appears: if they differ,
+   the web app sends users' Radicale credentials to whatever answers at that address.
+6. **Start**: `docker compose up -d --build`
+7. **Route** two hostnames through your proxy (below), open `https://calendar.example.com`,
+   sign in, create a calendar in **Settings**, then an app password for each device.
+
+### Traefik example (file provider)
+
+The containers are reachable on the proxy network as `rowv-web:8000` and
+`rowv-radicale:5232`.
+
+```yaml
+http:
+  routers:
+    rowv-web:
+      rule: Host(`calendar.example.com`)
+      entryPoints: [websecure]
+      service: rowv-web
+      middlewares: [rowv-ratelimit]
+      tls: { certResolver: myresolver }
+    rowv-dav:
+      rule: Host(`dav.example.com`)
+      entryPoints: [websecure]
+      service: rowv-dav
+      middlewares: [rowv-ratelimit, rowv-strip-auth-headers]
+      tls: { certResolver: myresolver }
+  middlewares:
+    rowv-ratelimit:
+      rateLimit: { average: 20, burst: 50 }
+    rowv-strip-auth-headers:
+      headers:
+        customRequestHeaders:
+          X-Remote-User: ""
+          X-Remote-Addr: ""
+          X-Script-Name: ""
+  services:
+    rowv-web:
+      loadBalancer: { servers: [ { url: "http://rowv-web:8000" } ] }
+    rowv-dav:
+      loadBalancer: { servers: [ { url: "http://rowv-radicale:5232" } ] }
+```
+
+Add HTTP→HTTPS redirects as your setup requires. Any reverse proxy works the same way:
+one host to the web container, one to Radicale.
+
+**Single hostname instead?** Uncomment `script_name = /dav` in `config/radicale/config`,
+set `RADICALE_URL=https://calendar.example.com/dav/`, and route
+``Host(`calendar.example.com`) && (Path(`/dav`) || PathPrefix(`/dav/`))`` to Radicale. Clients
+that skip `/.well-known` discovery then need `/dav/` typed in, so two hostnames is the default.
+
+## Connecting devices
+
+Create an app password in **Settings → Devices**, then:
+
+- **Android**: [DAVx⁵](https://www.davx5.com/) → **+** → *Login with URL and user name* →
+  base URL `https://dav.example.com/`, your user name, the app password. Calendars and tasks
+  then appear in any calendar or tasks app (Fossify Calendar, Etar, jtx Board, Tasks.org, …).
+- **iOS / macOS**: Settings → Calendar → Accounts → Add Account → Other → CalDAV account.
+- **Thunderbird**: New Calendar → On the Network → `https://dav.example.com/`.
+
+If a client is given the web address instead, `/.well-known/caldav` there redirects to `RADICALE_URL`.
+
+## Configuration
+
+### `web.env` (web container)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WEB_SECRET_KEY` | *required* | Signs session cookies; 32+ characters (generated by `init.sh`). |
+| `OIDC_ISSUER` | *required* | Issuer URL; `/.well-known/openid-configuration` is appended. |
+| `OIDC_CLIENT_ID` | *required* | OIDC client ID. |
+| `OIDC_CLIENT_SECRET` | | Client secret (confidential clients). |
+| `OIDC_SCOPES` | `openid profile email` | Requested scopes. |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username. See the note on `OIDC_USERNAME_CLAIM` below. |
+| `OIDC_ALLOWED_GROUPS` | | Comma-separated; if set, the user must be in one of them. |
+| `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
+| `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
+| `RADICALE_URL` | | Public DAV URL shown for device setup and used by the `/.well-known` redirect. |
+| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. See the note on `RADICALE_INTERNAL_URL` below. |
+| `DEFAULT_TIMEZONE` | `UTC` | Until a user picks one in Settings. |
+| `SITE_NAME` | `Radicale` | Header and tab title. |
+| `WEB_INSECURE_COOKIES` | `false` | Allow cookies over plain HTTP. Local testing only. |
+
+Notes on the table:
+
+- `OIDC_USERNAME_CLAIM`: `email` requires `email_verified`. See
+  [Security model](#security-model).
+- `RADICALE_INTERNAL_URL`: `compose.yaml` sets it to Radicale's fixed address on the
+  internal network. Any other value is only safe if no untrusted container shares a
+  network with the web app. Requests to it ignore proxy settings, so it must be
+  reachable directly.
+
+### `shared.env` (both containers)
+
+| Variable | Description |
+| --- | --- |
+| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user; grants access to every user's data. See the note on `RADICALE_APPPASS_SERVICE_SECRET` below. |
+
+Notes on the table:
+
+- `RADICALE_APPPASS_SERVICE_SECRET`: anyone who has it can act as any user in Radicale
+  (see [Security model](#security-model)).
+
+### Radicale
+
+`config/radicale/config` is mounted read-only. The plugin reads `RADICALE_APPPASS_DB` and
+`RADICALE_APPPASS_SERVICE_SECRET` from the environment because Radicale rejects unknown
+config options. To use the plugin in an existing Radicale install:
+
+```ini
+[auth]
+type = radicale_oauth_webview.auth
+lc_username = True
+delay = 0
+```
+
+`delay = 0` turns off Radicale's pause after a failed login, a request without
+credentials or a refused one. App passwords and the service credential (made from a
+random secret) are too long to guess, so the pause protects nothing here, and each
+paused request holds one of `[server] max_connections` for 0.5 to 1.5 times `delay`
+seconds. About `max_connections` / `delay` failing requests a second (10 with 20
+connections and a delay of 2, within the Traefik example's rate limit) leave no connection
+for anyone else.
+
+## Admin CLI
+
+```sh
+docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
+docker compose exec radicale /app/bin/radicale-apppass list
+docker compose exec radicale /app/bin/radicale-apppass revoke <id>
+docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
+docker compose exec radicale /app/bin/radicale-apppass prune --older-than 365
+```
+
+Use it to bootstrap, or as a break-glass when the identity provider is unavailable.
+
+Give `create` the username in lowercase. With `lc_username = True` (the reference config)
+Radicale lowercases every login, so a password stored for `Alice` could never match, and
+`create` refuses a name with uppercase letters. If Radicale doesn't lowercase
+logins in your deployment (`lc_username = False`), pass `--keep-case` to store the name
+as given.
+
+Revoked app passwords stay in the database, and `list --all` shows them, so you can see
+what was revoked and when it was last used. `prune --older-than DAYS` (DAYS is at least 1)
+deletes the ones revoked more than DAYS days ago and prints how many it removed. It never
+touches active app passwords, and the limit on active app passwords per user is unaffected.
+Pruned rows are gone from `list --all`, so keep the age as long as you want that history.
+A backup restores the rows as they were when it was taken, so pruned rows come back, and
+restoring one from before a revocation makes that password work again (revoke it again
+after restoring).
+
+## Removing a user
+
+1. Remove or disable the user at the identity provider, or take them out of the groups in
+   `OIDC_ALLOWED_GROUPS`. This only stops new sign-ins to the web app.
+2. Then run `docker compose exec radicale /app/bin/radicale-apppass revoke-user alice`, with
+   the username as the web app shows it (lowercase by default). It signs out their web
+   sessions and revokes all of their app passwords, so their devices stop syncing at once.
+   Without it, their devices keep syncing, and a web session that is already open lasts up
+   to 12 hours. Run it after step 1, or the user can sign in again and create new ones.
+3. Their calendars and address books stay in `data/collections/collection-root/alice/`.
+   Delete that directory to remove them (the files belong to uid 1000, so this may need
+   `sudo`). Their display settings, a web session key, and the revoked app password entries
+   (device names, dates and password digests) stay in `data/apppass/apppass.db`;
+   `prune --older-than DAYS` removes the revoked entries after a while, and no command
+   removes the settings and key. Don't give the name to someone else; see [Security model](#security-model).
+
+## Backups
+
+Back up `data/` (calendars, contacts and the app password database) and the env files.
+The two parts of `data/` need different care.
+
+**App password database (`data/apppass/apppass.db`).** It is a SQLite database in WAL mode,
+so recent writes can sit in `apppass.db-wal` next to it. Copying `apppass.db` alone while
+the containers run can miss them or give you an inconsistent file. Use one of:
+
+- SQLite's own backup, which gives a consistent copy while the containers run. Run it on
+  the host, as root or uid 1000 (the owner of the files), with the `sqlite3` command-line
+  tool installed there:
+
+  ```sh
+  sqlite3 data/apppass/apppass.db ".backup '/backups/apppass.db'"
+  ```
+
+  The user running it needs write access to the destination and to `data/apppass/`,
+  because SQLite writes its `-shm` file there.
+- The same backup without the `sqlite3` tool, using the Python in the Radicale image. The
+  root filesystem is read-only, so write the copy to the mounted volume, copy it out, and
+  delete it:
+
+  ```sh
+  docker compose exec radicale python3 -c "import sqlite3; s = sqlite3.connect('/var/lib/radicale/apppass/apppass.db'); d = sqlite3.connect('/var/lib/radicale/apppass/backup.db'); s.backup(d); d.close()"
+  mv data/apppass/backup.db /backups/apppass.db
+  ```
+
+  (`data/apppass` is mounted at `/var/lib/radicale/apppass`, the default
+  `RADICALE_APPPASS_DB` location.)
+- Stop both containers (`docker compose stop`), then copy `apppass.db` together with any
+  `apppass.db-wal` and `apppass.db-shm` files beside it.
+
+**Calendars and contacts (`data/collections`).** These are plain files that Radicale writes
+as clients sync. A file copy doesn't coordinate with Radicale's writes, so a copy made while it runs is a
+point-in-time snapshot that can catch a change half-written. For a copy you can rely on, run
+`docker compose stop radicale` first and start it again afterwards, or take a filesystem or
+volume snapshot if your storage offers one.
+
+**Restoring.** To put the database back, stop both containers, put the restored
+`apppass.db` in place, and delete any `apppass.db-wal` and `apppass.db-shm` left beside it:
+a leftover `-wal` from the newer database can corrupt the older file or replay later
+writes. For a backup made by copying while stopped, restore the `.db`, `-wal` and `-shm`
+files together instead. A backup holds the app passwords as they were when it was taken. If one was
+revoked after that, restoring makes it work again, so after a restore revoke it again with
+`radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. See
+[Admin CLI](#admin-cli) for the commands and for what pruning does to a restore. If you
+restore because a secret was exposed, rotate it as described under
+[Security model](#security-model). Keep backups as protected as `data/`: they contain
+the password digests and the web session key.
+
+## Container images
+
+Two images are built from this repo:
+
+| Image | Dockerfile | Contents |
+| --- | --- | --- |
+| `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
+| `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
+
+Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. Each Dockerfile
+pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
+Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
+Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
+The web image installs its Python dependencies, and its build backend (setuptools), from
+the hashed pins in `docker/requirements-web.txt` and `docker/requirements-build.txt`.
+Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set
+and CI does not build the image. After merging one, regenerate both files from the
+repository root and build the image to check that the set still installs:
+
+```sh
+docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '
+  pip install pip-tools &&
+  pip-compile --extra web --generate-hashes --strip-extras --no-emit-index-url \
+    --output-file docker/requirements-web.txt pyproject.toml &&
+  pip-compile --build-deps-for wheel --allow-unsafe --generate-hashes --strip-extras \
+    --no-emit-index-url --output-file docker/requirements-build.txt pyproject.toml'
+docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
+```
+
+`compose.yaml` builds locally unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
+
+## Development
+
+```sh
+python -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -e ".[test]"
+pytest
+```
+
+The tests run the plugin and the web app against a real Radicale over HTTP (OIDC is mocked):
+collection management, cross-user isolation, recurrence and timezone handling, CSRF,
+escaping, credential forgery and revocation.
+
+## Roadmap
+
+- Create/edit events and complete tasks from the web view
+- Week and day views
+- Sharing calendars between users
+
+## License
+
+Copyright © 2026 hometinker12
+
+This program is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the GNU General Public License in [LICENSE.md](LICENSE.md) for more details.
+
+[Radicale](https://github.com/Kozea/Radicale), which the auth plugin imports and the Radicale
+container image is built on, is licensed under the same terms: its source files say GPL
+version 3 or later.

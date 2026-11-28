@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}New app password{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Password for “{{ entry.label }}”</h1>
+  <p>Enter these in the device's account settings. The password is shown <strong>only once</strong>.</p>
+  <dl class="details">
+    {% if radicale_url %}<dt>Server</dt><dd><code>{{ radicale_url }}</code></dd>{% endif %}
+    <dt>User name</dt><dd><code>{{ user }}</code></dd>
+    <dt>Password</dt><dd><code class="secret">{{ password }}</code></dd>
+  </dl>
+  <p class="muted">Dashes and capital letters are optional when typing it.</p>
+  <p><a class="button" href="{{ url_for('settings') }}#devices">Done</a></p>
+</section>
+{% endblock %}

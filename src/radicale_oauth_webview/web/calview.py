@@ -1,0 +1,629 @@
+"""Turn iCalendar data into what the web pages display (pure functions)."""
+
+from __future__ import annotations
+
+import calendar as pycal
+import logging
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, tzinfo
+from time import monotonic
+from typing import Iterable, Iterator, Optional, Union
+
+import dateutil.rrule
+import icalendar
+from icalendar.timezone import tzp
+import recurring_ical_events
+
+from radicale_oauth_webview.web.dav import Collection
+
+log = logging.getLogger(__name__)
+When = Union[date, datetime]
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MAX_SPAN_DAYS = 366
+
+# Limits on expanding events into occurrences, so that one hostile item (say
+# RRULE:FREQ=SECONDLY) can't tie up a worker. The time limits leave room: on a
+# desktop, with an IANA time zone such as Europe/Berlin, a daily event since
+# 1900 takes about 0.2 s and an hourly one since 2000 about 1 s, and a page of
+# ordinary events far less than PAGE_SECONDS. An item that brings its own
+# VTIMEZONE definition (Outlook's "Customized Time Zone") is much slower,
+# because dateutil looks up each time in such a zone by scanning its rules
+# from their start. The limits count wall-clock time, so a slow or busy host
+# reaches them sooner.
+MAX_OCCURRENCES = 2000         # per item in the requested range
+MAX_DATES_PER_PERIOD = 20_000  # bound on the dates one pass may build (counted
+                               # conservatively), and on BYHOUR x BYMINUTE x
+                               # BYSECOND times per item
+ITEM_SECONDS = 2.0             # per item
+PAGE_SECONDS = 5.0             # shared by every item of one page
+MAX_LIST_TEXT = 300            # characters of summary and location kept per event
+MAX_DAY_ENTRIES = 10_000       # per page; an event shown on three days counts three
+
+
+class ExpansionLimit(Exception):
+    """An item, or a page, went over one of the limits above."""
+
+
+# Kept on dateutil's module so that the wrappers installed below, which stay
+# installed if this module is reloaded, read the same deadline.
+_limit = dateutil.rrule.__dict__.setdefault("_radicale_oauth_webview_limit", threading.local())
+
+
+def page_deadline() -> float:
+    """The deadline to pass to every expand_events call for one page."""
+    return monotonic() + PAGE_SECONDS
+
+
+def _check_deadline() -> None:
+    deadline = getattr(_limit, "deadline", None)
+    if deadline is not None and monotonic() > deadline:
+        raise ExpansionLimit("recurrence took too long to expand")
+
+
+def _dates_per_period(rule: dateutil.rrule.rrule, days: int) -> int:
+    """An upper bound on the dates one pass of rrule._iter builds.
+
+    YEARLY to DAILY build each day of the period that passes the BY* day
+    filters times every BYHOUR x BYMINUTE x BYSECOND time (rule._timeset).
+    Which days pass isn't known before the pass, so every day of the period
+    is counted: a rule with many times of day on one day a year can be
+    refused although it builds few dates. HOURLY and shorter cover one hour
+    or less per pass, at most 3,600 times; they count as one, which is only
+    safe while MAX_DATES_PER_PERIOD is above 3,600. With BYSETPOS, each
+    position scans the period's days again.
+    """
+    times = len(rule._timeset) if rule._timeset is not None else 1
+    return days * (times + len(rule._bysetpos or ()))
+
+
+def _guard_rrule() -> None:
+    """Stop dateutil's rule iteration at the item's deadline.
+
+    dateutil checks UNTIL only when it produces a date, so a rule whose BY*
+    parts never match (FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31) loops to the year
+    9999 without producing one. Each pass of rrule._iter starts by asking
+    _iterinfo for the period's days, so the deadline is checked there. One
+    pass could still build every day of a year times every BYHOUR x BYMINUTE
+    x BYSECOND time, 31 million dates, so a rule whose pass would build more
+    than MAX_DATES_PER_PERIOD is refused before that pass. What is left of a
+    pass is a bounded search; the longest found takes about a tenth of a
+    second.
+
+    A cached rule replays the dates it has already built without new passes,
+    and recurring_ical_events 3.8.2 walks the master rule again for each
+    override that has its own RRULE and a lower SEQUENCE, so rules built
+    while a deadline is set are not cached. That makes a series with such
+    overrides slower, and long-running ones can reach the limit.
+
+    Only rules built while a deadline is set are checked; they are marked
+    when they are built. Others may be inside a cached rule set: dateutil
+    holds its lock while it extends the cache and doesn't release it if that
+    raises, so raising there would hang the next use. icalendar builds such
+    rule sets for each VTIMEZONE it parses; they are rebuilt for every
+    parsed item and freed after it, but the work they do is still not
+    bounded here.
+
+    Building rules is not checked: an item may have up to 20,000 RRULE lines
+    (_check_rule_times), which takes about a second to build on a desktop.
+
+    Outside expand_events no deadline is set and nothing changes. The
+    wrappers are installed once per process; if this module is reloaded they
+    keep raising the first copy's ExpansionLimit and reading its limits. Import
+    fails if dateutil no longer has _iterinfo and its dayset methods,
+    rrulebase.__init__ and between, or rruleset._iter; the rule
+    attributes _dates_per_period reads are looked up per item, so if those
+    change, every item with an RRULE is skipped with a warning.
+    """
+    info = dateutil.rrule._iterinfo
+    if getattr(info.ddayset, "_deadline_guard", False):
+        return
+    for name in ("ydayset", "mdayset", "wdayset", "ddayset"):
+        def dayset(self, *args, _original=getattr(info, name)):
+            checked = (getattr(_limit, "deadline", None) is not None
+                       and getattr(self.rrule, "_guarded", False))
+            if checked:
+                _check_deadline()
+            days, start, end = _original(self, *args)
+            if checked and _dates_per_period(self.rrule, end - start) > MAX_DATES_PER_PERIOD:
+                raise ExpansionLimit("recurrence builds too many dates per period")
+            return days, start, end
+        dayset._deadline_guard = True  # type: ignore[attr-defined]
+        setattr(info, name, dayset)
+
+    original_init = dateutil.rrule.rrulebase.__init__
+
+    def __init__(self, cache=False):
+        guarded = getattr(_limit, "deadline", None) is not None
+        original_init(self, cache and not guarded)
+        self._guarded = guarded
+    dateutil.rrule.rrulebase.__init__ = __init__  # type: ignore[method-assign]
+
+    # recurring_ical_events keeps RDATEs in a rule set of their own and walks
+    # it again for some overrides; those walks make no rule passes.
+    original_set_iter = dateutil.rrule.rruleset._iter
+
+    def _iter(self):
+        if not getattr(self, "_guarded", False):
+            yield from original_set_iter(self)
+            return
+        for value in original_set_iter(self):
+            _check_deadline()
+            yield value
+    dateutil.rrule.rruleset._iter = _iter  # type: ignore[method-assign]
+
+    # between() returns a finished list, and recurring_ical_events then does
+    # work for every date in it, also for dates outside the shown range that
+    # build no occurrence. Hand guarded lists out one checked date at a time.
+    original_between = dateutil.rrule.rrulebase.between
+
+    def between(self, after, before, inc=False, count=1):
+        dates = original_between(self, after, before, inc, count)
+        if not getattr(self, "_guarded", False):
+            return dates
+        return _checked(dates)
+    dateutil.rrule.rrulebase.between = between  # type: ignore[method-assign]
+
+
+def _checked(dates: list) -> Iterator:
+    for value in dates:
+        _check_deadline()
+        yield value
+
+
+_guard_rrule()
+
+
+@contextmanager
+def _item_deadline(page: Optional[float]) -> Iterator[None]:
+    deadline = monotonic() + ITEM_SECONDS
+    _limit.deadline = deadline if page is None else min(deadline, page)
+    try:
+        yield
+    finally:
+        _limit.deadline = None
+
+
+def _text(comp, name: str, default: str = "") -> str:
+    value = comp.get(name)
+    return str(value).strip() if value is not None else default
+
+
+def _local(value: When, tz: tzinfo) -> When:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:  # floating time: show as local wall-clock time
+            value = value.replace(tzinfo=tz)
+        return value.astimezone(tz)
+    return value
+
+
+# icalendar caches each VTIMEZONE it parses by TZID, process-wide, and the first
+# definition of a name wins. Left alone, one user's item would decide what the
+# same TZID means in everyone else's items, and distinct TZIDs would grow the
+# cache without bound. So each item is parsed with an empty cache, which is
+# emptied again afterwards. The lock keeps two parses from clearing each
+# other's entries. use_default() also resets the provider to zoneinfo, so a
+# later tzp.use_pytz() elsewhere would be undone.
+_parse_lock = threading.Lock()
+
+
+def _parse(ics: str) -> Optional[icalendar.Calendar]:
+    try:
+        with _parse_lock:
+            tzp.use_default()  # isolates this parse from earlier items
+            try:
+                return icalendar.Calendar.from_ical(ics)
+            finally:
+                tzp.use_default()  # frees this item's entries
+    except Exception as e:  # malformed data from some client shouldn't break the page
+        log.warning("skipping unparsable calendar item: %s", e)
+        return None
+
+
+@dataclass
+class Event:
+    summary: str
+    start: When
+    end: When
+    all_day: bool
+    location: str
+    recurring: bool
+    collection: Collection
+    item: str
+    rid: str = ""  # the occurrence's RECURRENCE-ID, to tell it from its neighbors
+
+    def days_between(self, first: date, last: date) -> list[date]:
+        """Days in [first, last] that this event covers."""
+        if self.all_day:
+            start_day, end_day = self.start, self.end - timedelta(days=1)
+        else:
+            start_day = self.start.date()
+            end_day = (self.end - timedelta(microseconds=1)).date() if self.end > self.start else start_day
+        end_day = min(end_day, start_day + timedelta(days=MAX_SPAN_DAYS))
+        d, out = max(start_day, first), []
+        while d <= min(end_day, last):
+            out.append(d)
+            d += timedelta(days=1)
+        return out
+
+    @property
+    def sort_key(self) -> tuple:
+        if self.all_day:
+            return (0, self.start.toordinal(), self.summary.lower())
+        return (1, self.start.timestamp(), self.summary.lower())
+
+
+def event_times(comp, tz: tzinfo) -> Optional[tuple[When, When, bool]]:
+    dtstart = comp.get("DTSTART")
+    if dtstart is None:
+        return None
+    start = dtstart.dt
+    if comp.get("DTEND") is not None:
+        end = comp.get("DTEND").dt
+    elif comp.get("DURATION") is not None:
+        end = start + comp.get("DURATION").dt
+    else:
+        end = start if isinstance(start, datetime) else start + timedelta(days=1)
+    if not isinstance(start, datetime):
+        if isinstance(end, datetime):
+            end = end.date()
+        if end <= start:
+            end = start + timedelta(days=1)
+        return start, end, True
+    start = _local(start, tz)
+    end = _local(end, tz) if isinstance(end, datetime) else datetime.combine(end, time(), tz)
+    return start, max(start, end), False
+
+
+def _check_rule_times(cal: icalendar.Calendar) -> None:
+    """Refuse before dateutil builds the rules: for YEARLY to DAILY it builds
+    every BYHOUR x BYMINUTE x BYSECOND time with the rule, up to 86,400 per
+    RRULE line. Shorter frequencies are counted too, which is stricter than
+    needed. (recurring_ical_events ignores EXRULE.) Reads the parsed rules, so
+    folding and parameters are read the way icalendar reads them."""
+    total = 0
+    for comp in cal.walk("VEVENT"):
+        rules = comp.get("RRULE") or []
+        for rule in rules if isinstance(rules, list) else [rules]:
+            times = 1
+            for part in ("BYHOUR", "BYMINUTE", "BYSECOND"):
+                times *= len(rule.get(part) or (0,))
+            total += times
+    if total > MAX_DATES_PER_PERIOD:
+        raise ExpansionLimit("recurrence rules have too many times of day")
+
+
+def _occurrences(cal: icalendar.Calendar, range_start: datetime,
+                 range_end: datetime) -> list:
+    """recurring_ical_events' between(), built one occurrence at a time so the
+    limits stop it early."""
+    _check_rule_times(cal)
+    query = recurring_ical_events.of(cal)
+    comps: list = []
+    for series in query.series:
+        for occurrence in series.between(range_start, range_end):
+            if len(comps) == MAX_OCCURRENCES:
+                raise ExpansionLimit(f"more than {MAX_OCCURRENCES} occurrences")
+            _check_deadline()
+            comps.append(occurrence.as_component(query.keep_recurrence_attributes))
+    return comps
+
+
+def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
+                  range_start: datetime, range_end: datetime, tz: tzinfo,
+                  deadline: Optional[float] = None) -> list[Event]:
+    """Occurrences in [range_start, range_end).
+
+    An item that goes over a limit above is skipped with a warning. Pass the
+    same page_deadline() to every call for a page: once it passes, the
+    remaining items of the page are skipped too.
+    """
+    events = []
+    items = list(items)
+    for n, (item, ics) in enumerate(items):
+        if deadline is not None and monotonic() > deadline:  # don't even parse the rest
+            log.warning("page took too long to expand, skipping %d items from %s",
+                        len(items) - n, item)
+            break
+        cal = _parse(ics)
+        if cal is None:
+            continue
+        try:
+            with _item_deadline(deadline):
+                comps = _occurrences(cal, range_start, range_end)
+        except ExpansionLimit as e:
+            log.warning("skipping item %s: %s", item, e)
+            continue
+        except Exception as e:
+            log.warning("skipping item %s, recurrence expansion failed: %s", item, e)
+            continue
+        recurring = any(c.get("RRULE") or c.get("RDATE") for c in cal.walk("VEVENT"))
+        # Occurrences share their property values: convert each one once, and
+        # keep the value referenced so that its id() is not reused.
+        texts: dict[int, tuple[object, str]] = {}
+
+        def text(comp, name: str, default: str = "") -> str:
+            value = comp.get(name)
+            if value is None:
+                return default
+            if id(value) not in texts:
+                texts[id(value)] = (value, str(value).strip()[:MAX_LIST_TEXT])
+            return texts[id(value)][1]
+
+        for comp in comps:
+            times = event_times(comp, tz)
+            if times is None:
+                continue
+            start, end, all_day = times
+            events.append(Event(
+                summary=text(comp, "SUMMARY", "(no title)"), start=start, end=end,
+                all_day=all_day, location=text(comp, "LOCATION"),
+                recurring=bool(recurring), collection=coll, item=item,
+                rid=_rid_text(comp, tz)))
+    return events
+
+
+# -- month grid ----------------------------------------------------------------
+
+@dataclass
+class Day:
+    date: date
+    in_month: bool
+    is_today: bool
+    events: list = field(default_factory=list)
+
+
+def month_bounds(year: int, month: int, week_start: int) -> tuple[date, date]:
+    """First grid day (inclusive) and the day after the last grid day."""
+    first = date(year, month, 1)
+    offset = (first.weekday() - week_start) % 7
+    days = pycal.monthrange(year, month)[1]
+    weeks = -(-(offset + days) // 7)
+    grid_start = first - timedelta(days=offset)
+    return grid_start, grid_start + timedelta(days=7 * weeks)
+
+
+def weekday_headers(week_start: int) -> list[str]:
+    return WEEKDAYS[week_start:] + WEEKDAYS[:week_start]
+
+
+def _first_day(e: Event) -> date:
+    return e.start if e.all_day else e.start.date()
+
+
+def _by_day(events: Iterable[Event], first: date, last: date) -> dict[date, list[Event]]:
+    """Each event under each day in [first, last] it covers, earliest events
+    first, and at most MAX_DAY_ENTRIES in all: one event over many days times
+    many occurrences would otherwise make a page of millions of rows."""
+    by_day: dict[date, list[Event]] = {}
+    entries = 0
+    for e in sorted(events, key=_first_day):
+        for day in e.days_between(first, last):
+            if entries == MAX_DAY_ENTRIES:
+                log.warning("page has more than %d event days, leaving out the rest",
+                            MAX_DAY_ENTRIES)
+                return by_day
+            by_day.setdefault(day, []).append(e)
+            entries += 1
+    return by_day
+
+
+def build_month(year: int, month: int, week_start: int, events: Iterable[Event],
+                today: date) -> list[list[Day]]:
+    grid_start, grid_end = month_bounds(year, month, week_start)
+    days: dict[date, Day] = {}
+    d = grid_start
+    while d < grid_end:
+        days[d] = Day(d, d.month == month, d == today)
+        d += timedelta(days=1)
+    for day, day_events in _by_day(events, grid_start, grid_end - timedelta(days=1)).items():
+        days[day].events = day_events
+    for day in days.values():
+        day.events.sort(key=lambda e: e.sort_key)
+    ordered = list(days.values())
+    return [ordered[i:i + 7] for i in range(0, len(ordered), 7)]
+
+
+def agenda(events: Iterable[Event], first: date, last: date) -> list[tuple[date, list[Event]]]:
+    by_day = _by_day(events, first, last)
+    return [(d, sorted(by_day[d], key=lambda e: e.sort_key)) for d in sorted(by_day)]
+
+
+# -- single event ----------------------------------------------------------------
+
+@dataclass
+class EventDetail:
+    summary: str
+    start: When
+    end: When
+    all_day: bool
+    location: str
+    description: str
+    recurring: bool
+    url: str
+
+
+def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
+                 rid: Optional[str] = None) -> Optional[EventDetail]:
+    cal = _parse(ics)
+    if cal is None:
+        return None
+    comps = cal.walk("VEVENT")
+    if not comps:
+        return None
+    master = next((c for c in comps if c.get("RECURRENCE-ID") is None), comps[0])
+    try:  # a time near year 1 or 9999 can't be shown in every time zone
+        times = event_times(master, tz)
+    except OverflowError as e:
+        log.warning("can't show event, date out of range: %s", e)
+        return None
+    if times is None:
+        return None
+    start, end, all_day = times
+    recurring = master.get("RRULE") is not None or master.get("RDATE") is not None
+    if occurrence and recurring:
+        # Show the clicked occurrence, keeping the event's duration. The value
+        # comes from the URL; one that can't be shown falls back to the event.
+        try:
+            occ = datetime.fromisoformat(occurrence)
+            occ_start = occ.date() if all_day else _local(occ, tz)
+            occ_end = occ_start + (end - start)
+        except (ValueError, OverflowError):
+            occ = None
+        if occ is not None:
+            start, end = occ_start, occ_end
+            # Which changed occurrence was clicked. Links carry the occurrence's
+            # RECURRENCE-ID (rid) next to its start; with it only an override
+            # with exactly that RECURRENCE-ID matches, so a plain occurrence at
+            # the time an override moved onto stays itself. A link without a
+            # usable rid (an older one) is matched by start: the override that
+            # starts there, else one whose RECURRENCE-ID is there.
+            occ_rid = None
+            if rid:
+                try:
+                    r = datetime.fromisoformat(rid)
+                    occ_rid = r.date() if all_day else _local(r, tz)
+                except (ValueError, OverflowError):
+                    pass
+            found = []
+            for comp in comps:
+                try:  # one bad changed occurrence mustn't hide the others
+                    cid = comp.get("RECURRENCE-ID")
+                    if cid is None:
+                        continue
+                    found.append((comp, cid.dt, event_times(comp, tz)))
+                except OverflowError as e:
+                    log.warning("can't show changed occurrence, date out of range: %s", e)
+                except Exception as e:
+                    log.warning("skipping changed occurrence, can't read it: %s", e)
+            override = o_times = None
+            for comp, cid, comp_times in found:
+                try:
+                    if occ_rid is not None:
+                        hit = _same_instance(cid, occ_rid, tz)
+                    else:
+                        hit = comp_times is not None and _same_instance(comp_times[0], start, tz)
+                except OverflowError:
+                    continue
+                if hit:
+                    override, o_times = comp, comp_times
+                    break
+            if override is None and occ_rid is None:
+                for comp, cid, comp_times in found:
+                    try:
+                        hit = _same_instance(cid, start, tz)
+                    except OverflowError:
+                        continue
+                    if hit:
+                        override, o_times = comp, comp_times
+                        break
+            if override is not None:
+                master = override
+                if o_times:
+                    start, end, all_day = o_times
+    return EventDetail(
+        summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
+        location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
+        recurring=recurring, url=_text(master, "URL"))
+
+
+def _rid_text(comp, tz: tzinfo) -> str:
+    """The occurrence's RECURRENCE-ID as event_detail() reads it back, or ''."""
+    try:
+        value = _local(comp.get("RECURRENCE-ID").dt, tz)
+        return value.isoformat()
+    except Exception:  # none, or one that can't be shown: link by start only
+        return ""
+
+
+def _same_instance(rid: When, start: When, tz: tzinfo) -> bool:
+    if isinstance(rid, datetime) and isinstance(start, datetime):
+        return _local(rid, tz) == start
+    if not isinstance(rid, datetime) and not isinstance(start, datetime):
+        return rid == start
+    return False
+
+
+# -- tasks ------------------------------------------------------------------------
+
+@dataclass
+class Task:
+    summary: str
+    due: Optional[When]
+    completed: bool
+    completed_at: Optional[datetime]
+    priority: int
+    description: str
+    overdue: bool
+
+
+def _task_when(comp, name: str) -> Optional[When]:
+    """The date or date-time in a task's DUE or COMPLETED, or None if it has none.
+
+    Raises ValueError for a value that is neither, such as a duration, a period or
+    a time of day, or for a property given more than once.
+    """
+    prop = comp.get(name)
+    if prop is None:
+        return None
+    if isinstance(prop, list):
+        raise ValueError(f"{name} given more than once")
+    value = getattr(prop, "dt", None)
+    if not isinstance(value, date):  # datetime is a date too
+        raise ValueError(f"{name} is not a date or date-time")
+    return value
+
+
+def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> list[Task]:
+    tasks = []
+    for item, ics in items:
+        cal = _parse(ics)
+        if cal is None:
+            continue
+        for comp in cal.walk("VTODO"):
+            if comp.get("RECURRENCE-ID") is not None:
+                continue
+            status = _text(comp, "STATUS").upper()
+            if status == "CANCELLED":
+                continue
+            try:
+                due = _task_when(comp, "DUE")
+                completed_at = _task_when(comp, "COMPLETED")
+            except ValueError as e:
+                log.warning("skipping task in %s: %s", item, e)
+                continue
+            completed = status == "COMPLETED" or completed_at is not None
+            try:  # a time near year 1 or 9999 can't be shown in every time zone
+                due = _local(due, tz) if due is not None else None
+                completed_at = _local(completed_at, tz) if completed_at is not None else None
+            except OverflowError as e:
+                log.warning("skipping task in %s, date out of range: %s", item, e)
+                continue
+            if due is None:
+                overdue = False
+            elif isinstance(due, datetime):
+                overdue = due < now
+            else:
+                overdue = due < now.date()
+            try:
+                priority = int(comp.get("PRIORITY", 0))
+            except (TypeError, ValueError):
+                priority = 0
+            tasks.append(Task(
+                summary=_text(comp, "SUMMARY", "(no title)"), due=due, completed=completed,
+                completed_at=completed_at,
+                priority=priority, description=_text(comp, "DESCRIPTION"),
+                overdue=overdue and not completed))
+
+    def key(t: Task):
+        due = t.due
+        if due is None:
+            due_key = float("inf")
+        elif isinstance(due, datetime):
+            due_key = due.timestamp()
+        else:
+            due_key = datetime.combine(due, time(23, 59), tz).timestamp()
+        return (due_key, t.priority or 10, t.summary.lower())
+
+    return sorted(tasks, key=key)

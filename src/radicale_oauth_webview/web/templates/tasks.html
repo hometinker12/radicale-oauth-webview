@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Tasks{% endblock %}
+{% block content %}
+<div class="toolbar"><h1>Tasks</h1></div>
+{% if not lists %}
+<p class="empty">You don't have any task lists yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
+{% endif %}
+{% for coll, open_tasks, done in lists %}
+<section class="card">
+  <h2><span class="dot {{ coll.css }}"></span>{{ coll.name }} <span class="muted count">{{ open_tasks | length }} open</span></h2>
+  {% if open_tasks %}
+  <ul class="tasks">
+    {% for t in open_tasks %}
+    <li class="{% if t.overdue %}overdue{% endif %}">
+      <span class="box" aria-hidden="true"></span>
+      <span class="what">
+        {{ t.summary }}
+        {% if t.priority and t.priority <= 4 %}<span class="badge high">High</span>{% endif %}
+        {% if t.description %}<span class="note">{{ t.description }}</span>{% endif %}
+      </span>
+      {% if t.due %}<span class="due">{% if t.overdue %}Overdue · {% endif %}{{ t.due | date }}{% if t.due.hour is defined %} {{ t.due | clock }}{% endif %}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Nothing open.</p>
+  {% endif %}
+  {% if done %}
+  <details>
+    <summary>{{ done | length }} completed</summary>
+    <ul class="tasks done">
+      {% for t in done %}
+      <li><span class="box checked" aria-hidden="true"></span><span class="what">{{ t.summary }}</span>
+        {% if t.completed_at %}<span class="due">{{ t.completed_at | date }}</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

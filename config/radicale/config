@@ -1,0 +1,39 @@
+[server]
+hosts = 0.0.0.0:5232
+max_connections = 20
+max_content_length = 10000000
+timeout = 15
+# Single-hostname alternative: serve Radicale under https://<host>/dav/ by
+# uncommenting this and routing /dav to this container (see README).
+# script_name = /dav
+
+[auth]
+type = radicale_oauth_webview.auth
+# Portal stores lowercase usernames; this makes "Alice" and "alice" the same login.
+lc_username = True
+# No extra pause after a failed login, a request without credentials or a refused one.
+# App passwords and the service credential (from a random secret) are too long to
+# guess, so slowing guesses gains nothing. A non-zero delay holds one of the
+# max_connections above for about delay seconds per such request, so about
+# max_connections / delay of them a second fill them all. (Radicale still pads each
+# failed login the plugin checks to the slowest one since it started.)
+delay = 0
+
+[rights]
+type = owner_only
+
+[storage]
+filesystem_folder = /var/lib/radicale/collections
+
+[web]
+# The web app replaces Radicale's built-in UI.
+type = none
+
+[logging]
+level = info
+
+[headers]
+Content-Security-Policy = default-src 'self'; object-src 'none'
+X-Content-Type-Options = nosniff
+X-Frame-Options = DENY
+Referrer-Policy = no-referrer

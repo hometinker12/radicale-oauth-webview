@@ -1,0 +1,278 @@
+"""SQLite store for per-device app passwords, settings and web session keys.
+
+Shared by the Radicale auth plugin (verify) and the web app/CLI (create, list,
+revoke; the web app also keeps settings and session keys here). App passwords
+are long random secrets generated here, so they are stored as SHA-256 digests:
+a slow KDF (bcrypt/argon2) adds nothing against a ~119-bit secret and would
+make every CalDAV request expensive.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import sqlite3
+import time
+import unicodedata
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Iterator, Optional
+
+DEFAULT_DB = "/var/lib/radicale/apppass/apppass.db"
+
+# 31 symbols, no 0/o/1/l/i so passwords are easy to type on a phone.
+ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+GROUPS = 6
+GROUP_LEN = 4  # 24 symbols * log2(31) ~= 119 bits of entropy
+
+# Only write last_used_at when it is older than this (CalDAV sync is chatty).
+LAST_USED_RESOLUTION = 300
+
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
+MAX_LABEL_LEN = 64
+# Active app passwords per user; one per device is plenty, and it bounds what one
+# signed-in session can add to the database.
+MAX_APP_PASSWORDS = 50
+# Bidi controls change how the text around them is shown, so one label could pass
+# for another.
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                           "\u2066\u2067\u2068\u2069")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id           TEXT PRIMARY KEY,
+    username     TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    hash         TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_username
+    ON app_passwords(username);
+CREATE TABLE IF NOT EXISTS user_settings (
+    username   TEXT PRIMARY KEY,
+    timezone   TEXT,
+    week_start INTEGER NOT NULL DEFAULT 6,
+    clock24    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS web_sessions (
+    username TEXT PRIMARY KEY,
+    key      TEXT NOT NULL
+);
+"""
+
+
+def db_path() -> str:
+    return os.environ.get("RADICALE_APPPASS_DB", DEFAULT_DB)
+
+
+def normalize(password: str) -> str:
+    """Ignore dashes, spaces and case so users can type it either way."""
+    return password.replace("-", "").replace(" ", "").lower()
+
+
+def digest(password: str) -> str:
+    return hashlib.sha256(normalize(password).encode("utf-8")).hexdigest()
+
+
+def generate_password() -> str:
+    chars = [secrets.choice(ALPHABET) for _ in range(GROUPS * GROUP_LEN)]
+    return "-".join("".join(chars[i:i + GROUP_LEN])
+                    for i in range(0, len(chars), GROUP_LEN))
+
+
+def clean_label(label: str) -> str:
+    """Collapse whitespace and drop control characters, which a terminal running
+    the CLI would act on (escape sequences), and bidi controls, which can disguise
+    a label."""
+    kept = "".join(ch for ch in " ".join(label.split())
+                   if unicodedata.category(ch) != "Cc" and ch not in _BIDI_CONTROLS)
+    return " ".join(kept.split())
+
+
+def valid_username(username: str) -> bool:
+    # fullmatch: with match() and "$", a trailing newline would pass.
+    if USERNAME_RE.fullmatch(username) is None:
+        return False
+    # Radicale 3.9 treats "@" as the realm separator and refuses a login with
+    # more than one or with one at the end, before strip_domain or the plugin
+    # run, so such a user could never sign in.
+    return username.count("@") <= 1 and not username.endswith("@")
+
+
+@dataclass(frozen=True)
+class AppPassword:
+    id: str
+    username: str
+    label: str
+    created_at: int
+    last_used_at: Optional[int]
+    revoked_at: Optional[int]
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "AppPassword":
+        return cls(row["id"], row["username"], row["label"],
+                   row["created_at"], row["last_used_at"], row["revoked_at"])
+
+
+@dataclass(frozen=True)
+class UserSettings:
+    timezone: Optional[str] = None  # None = use the server default
+    week_start: int = 6             # 0 = Monday ... 6 = Sunday
+    clock24: bool = False
+
+
+class Store:
+    def __init__(self, path: Optional[str] = None) -> None:
+        self.path = path or db_path()
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with self._conn() as c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.executescript(SCHEMA)
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        # One short-lived connection per operation: Radicale and gunicorn are
+        # multi-threaded/multi-process and sqlite connections are not shared.
+        c = sqlite3.connect(self.path, timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA busy_timeout=10000")
+            yield c
+            c.commit()
+        finally:
+            c.close()
+
+    def create(self, username: str, label: str) -> tuple[AppPassword, str]:
+        if not valid_username(username):
+            raise ValueError("invalid username")
+        label = clean_label(label)
+        if not label or len(label) > MAX_LABEL_LEN:
+            raise ValueError(f"label must be 1-{MAX_LABEL_LEN} characters")
+        password = generate_password()
+        entry = AppPassword(uuid.uuid4().hex, username, label,
+                            int(time.time()), None, None)
+        with self._conn() as c:
+            # Take the write lock before counting, so two requests at once can't
+            # both pass the limit; raising here leaves without committing.
+            c.execute("BEGIN IMMEDIATE")
+            active = c.execute("SELECT COUNT(*) FROM app_passwords"
+                               " WHERE username = ? AND revoked_at IS NULL",
+                               (username,)).fetchone()[0]
+            if active >= MAX_APP_PASSWORDS:
+                raise ValueError(f"you already have {MAX_APP_PASSWORDS} app passwords;"
+                                 " revoke one you no longer use first")
+            c.execute(
+                "INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (entry.id, entry.username, entry.label, digest(password),
+                 entry.created_at))
+        return entry, password
+
+    def list(self, username: Optional[str] = None,
+             include_revoked: bool = False) -> list[AppPassword]:
+        query = "SELECT * FROM app_passwords WHERE 1=1"
+        params: list = []
+        if username is not None:
+            query += " AND username = ?"
+            params.append(username)
+        if not include_revoked:
+            query += " AND revoked_at IS NULL"
+        query += " ORDER BY created_at DESC"
+        with self._conn() as c:
+            return [AppPassword.from_row(r) for r in c.execute(query, params)]
+
+    def revoke(self, entry_id: str, username: Optional[str] = None) -> bool:
+        """Revoke by id; when ``username`` is given it must own the entry."""
+        query = ("UPDATE app_passwords SET revoked_at = ?"
+                 " WHERE id = ? AND revoked_at IS NULL")
+        params: list = [int(time.time()), entry_id]
+        if username is not None:
+            query += " AND username = ?"
+            params.append(username)
+        with self._conn() as c:
+            return c.execute(query, params).rowcount == 1
+
+    def revoke_all(self, username: str) -> int:
+        """Revoke every active app password of the user; returns how many."""
+        with self._conn() as c:
+            return c.execute("UPDATE app_passwords SET revoked_at = ?"
+                             " WHERE username = ? AND revoked_at IS NULL",
+                             (int(time.time()), username)).rowcount
+
+    def prune_revoked(self, older_than_days: int) -> int:
+        """Delete app passwords revoked more than ``older_than_days`` days ago;
+        returns how many. Active rows are never touched, so the per-user limit
+        (which counts only active rows) is unaffected."""
+        if older_than_days < 1:
+            raise ValueError("days must be at least 1")
+        cutoff = int(time.time()) - older_than_days * 86400
+        if cutoff < 0:
+            return 0
+        with self._conn() as c:
+            return c.execute("DELETE FROM app_passwords"
+                             " WHERE revoked_at IS NOT NULL AND revoked_at < ?",
+                             (cutoff,)).rowcount
+
+    def get_settings(self, username: str) -> UserSettings:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM user_settings WHERE username = ?",
+                            (username,)).fetchone()
+        if row is None:
+            return UserSettings()
+        return UserSettings(row["timezone"], row["week_start"], bool(row["clock24"]))
+
+    def save_settings(self, username: str, settings: UserSettings) -> None:
+        if settings.week_start not in range(7):
+            raise ValueError("invalid week start")
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO user_settings (username, timezone, week_start, clock24)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET"
+                " timezone = excluded.timezone, week_start = excluded.week_start,"
+                " clock24 = excluded.clock24",
+                (username, settings.timezone, settings.week_start, int(settings.clock24)))
+
+    def session_key(self, username: str, create: bool = False) -> Optional[str]:
+        """The key every web session of the user carries, or None if it has none.
+
+        With ``create``, a user without one gets one. end_sessions() replaces
+        it, which ends all of the user's web sessions at once.
+        """
+        with self._conn() as c:
+            if create:
+                c.execute("INSERT OR IGNORE INTO web_sessions (username, key) VALUES (?, ?)",
+                          (username, secrets.token_urlsafe(32)))
+            row = c.execute("SELECT key FROM web_sessions WHERE username = ?",
+                            (username,)).fetchone()
+        return row["key"] if row else None
+
+    def end_sessions(self, username: str) -> None:
+        """Give the user a new session key, ending all of their web sessions."""
+        with self._conn() as c:
+            c.execute("INSERT INTO web_sessions (username, key) VALUES (?, ?)"
+                      " ON CONFLICT(username) DO UPDATE SET key = excluded.key",
+                      (username, secrets.token_urlsafe(32)))
+
+    def verify(self, username: str, password: str) -> bool:
+        if not username or not password:
+            return False
+        now = int(time.time())
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id, username, last_used_at FROM app_passwords"
+                " WHERE hash = ? AND revoked_at IS NULL",
+                (digest(password),)).fetchone()
+            if row is None or row["username"] != username:
+                return False
+            last = row["last_used_at"]
+            if last is None or now - last >= LAST_USED_RESOLUTION:
+                c.execute("UPDATE app_passwords SET last_used_at = ? WHERE id = ?",
+                          (now, row["id"]))
+        return True
