@@ -585,6 +585,21 @@ def test_tasks_view(app):
     assert b"Buy milk" in body and b"1 open" in body
 
 
+def test_tasks_view_skips_task_due_beyond_year_9999_locally(app):
+    c = signed_in(app)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Asia/Tokyo",
+                                                 "week_start": "6"}).status_code == 302
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    client.put_item(lst, "t1.ics", TODO)
+    client.put_item(lst, "far.ics", TODO.replace("UID:t1", "UID:far").replace(
+        "SUMMARY:Buy milk", "SUMMARY:Far away").replace("DUE;VALUE=DATE:20991231", "DUE:99991231T230000Z"))
+    r = c.get("/tasks")
+    assert r.status_code == 200
+    assert b"Buy milk" in r.data and b"Far away" not in r.data and b"1 open" in r.data
+
+
 def test_preferences_change_display(app):
     c = signed_in(app)
     r = c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Europe/Berlin",

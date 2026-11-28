@@ -450,3 +450,27 @@ def test_tasks_sorted_and_flagged():
     assert [t.summary for t in tasks if t.completed] == ["Done"]
     assert next(t for t in tasks if t.summary == "Late").overdue
     assert not next(t for t in tasks if t.summary == "Later").overdue
+
+
+@pytest.mark.parametrize("tz, extra", [
+    ("Asia/Tokyo", "DUE:99991231T230000Z"),
+    ("America/New_York", "DUE:00010101T010000Z"),
+    ("Asia/Tokyo", "COMPLETED:99991231T230000Z"),
+])
+def test_task_with_date_out_of_range_is_skipped(tz, extra, caplog):
+    tz = ZoneInfo(tz)
+    def todo(uid, summary, props):
+        return f"BEGIN:VTODO\nUID:{uid}\nDTSTAMP:20260101T000000Z\nSUMMARY:{summary}\n{props}\nEND:VTODO"
+    items = [("far.ics", ics(todo("far", "Far", extra))),
+             ("ok.ics", ics(todo("ok", "Soon", "DUE;VALUE=DATE:20261205")))]
+    tasks = calview.parse_tasks(items, tz, datetime(2026, 11, 27, 12, 0, tzinfo=tz))
+    assert [t.summary for t in tasks] == ["Soon"]
+    assert "far.ics" in caplog.text and "out of range" in caplog.text
+
+
+def test_task_due_on_last_representable_day_is_kept():
+    tz = ZoneInfo("Asia/Tokyo")
+    item = ics("BEGIN:VTODO\nUID:d\nDTSTAMP:20260101T000000Z\nSUMMARY:Last\n"
+               "DUE;VALUE=DATE:99991231\nEND:VTODO")
+    [t] = calview.parse_tasks([("d.ics", item)], tz, datetime(2026, 11, 27, tzinfo=tz))
+    assert t.due == date(9999, 12, 31) and not t.overdue

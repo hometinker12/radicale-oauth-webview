@@ -487,7 +487,7 @@ class Task:
 
 def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> list[Task]:
     tasks = []
-    for _item, ics in items:
+    for item, ics in items:
         cal = _parse(ics)
         if cal is None:
             continue
@@ -499,7 +499,13 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
                 continue
             completed_prop = comp.get("COMPLETED")
             completed = status == "COMPLETED" or completed_prop is not None
-            due = _local(comp.get("DUE").dt, tz) if comp.get("DUE") is not None else None
+            try:  # a time near year 1 or 9999 can't be shown in every time zone
+                due = _local(comp.get("DUE").dt, tz) if comp.get("DUE") is not None else None
+                completed_at = (_local(completed_prop.dt, tz)
+                                if completed_prop is not None else None)
+            except OverflowError as e:
+                log.warning("skipping task in %s, date out of range: %s", item, e)
+                continue
             if due is None:
                 overdue = False
             elif isinstance(due, datetime):
@@ -512,7 +518,7 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
                 priority = 0
             tasks.append(Task(
                 summary=_text(comp, "SUMMARY", "(no title)"), due=due, completed=completed,
-                completed_at=_local(completed_prop.dt, tz) if completed_prop is not None else None,
+                completed_at=completed_at,
                 priority=priority, description=_text(comp, "DESCRIPTION"),
                 overdue=overdue and not completed))
 

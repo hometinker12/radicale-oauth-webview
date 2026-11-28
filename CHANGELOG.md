@@ -81,6 +81,10 @@ All notable changes to this project are documented here. The format follows
   the credentials it saw stay valid, and with them it could read and change those users'
   calendars and contacts; check that data against a backup. It also saw the calendar
   data it carried, and changes saved in the web app through it may be missing.
+- A task due or completed at a time that falls outside years 1-9999 in the user's time
+  zone (for example 23:00 UTC on 31 December 9999, seen from a zone east of UTC) no
+  longer makes the task list fail with an error; that task is skipped with a warning in
+  the log.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in
