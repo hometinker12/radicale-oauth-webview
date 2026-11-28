@@ -328,7 +328,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
 
     @app.errorhandler(DavError)
     def dav_error(e: DavError):
-        app.logger.error("calendar server error: %s", e)
+        app.logger.error("calendar server error: %s", log_safe(str(e), 200))
         return render_template("error.html", title="Calendar server unavailable",
                                message="The calendar server didn't respond correctly. "
                                        "Try again in a moment."), 502

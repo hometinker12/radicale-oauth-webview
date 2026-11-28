@@ -1619,6 +1619,17 @@ def test_event_other_radicale_failure_is_still_502(app, monkeypatch):
     assert r.status_code == 502 and b"Calendar server unavailable" in r.data
 
 
+def test_dav_error_log_is_escaped_and_bounded(app, monkeypatch, caplog):
+    def boom(self):
+        raise DavError("bad href /alice/a\nFAKE\x1b[2J" + "x" * 5000)
+    monkeypatch.setattr(DavClient, "list_collections", boom)
+    r = signed_in(app).get("/calendar")
+    assert r.status_code == 502
+    [msg] = [x.getMessage() for x in caplog.records if "calendar server error" in x.getMessage()]
+    assert "/alice/a\\x0aFAKE\\x1b[2J" in msg
+    assert "\n" not in msg and "\x1b" not in msg and len(msg) < 400
+
+
 # -- app passwords ------------------------------------------------------------------
 
 def test_create_password_shown_once_and_works_in_radicale(app):

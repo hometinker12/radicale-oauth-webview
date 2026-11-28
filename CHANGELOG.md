@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - Opening an event whose item doesn't exist in your own collection now shows the
   "Not found" page instead of the "Calendar server unavailable" error.
+- Log lines about skipped calendar items and calendar server errors escape control
+  characters in item names and error text, and cut error text at 200 characters, so a
+  client can't forge or garble log lines or make them huge.
 
 ## [0.1.0] - 2026-11-28
 
