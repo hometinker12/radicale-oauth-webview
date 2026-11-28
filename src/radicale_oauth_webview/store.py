@@ -1,9 +1,10 @@
-"""SQLite store for per-device app passwords.
+"""SQLite store for per-device app passwords, settings and web session keys.
 
 Shared by the Radicale auth plugin (verify) and the web app/CLI (create, list,
-revoke). App passwords are long random secrets generated here, so they are
-stored as SHA-256 digests: a slow KDF (bcrypt/argon2) adds nothing against a
-~119-bit secret and would make every CalDAV request expensive.
+revoke; the web app also keeps settings and session keys here). App passwords
+are long random secrets generated here, so they are stored as SHA-256 digests:
+a slow KDF (bcrypt/argon2) adds nothing against a ~119-bit secret and would
+make every CalDAV request expensive.
 """
 
 from __future__ import annotations
@@ -49,6 +50,10 @@ CREATE TABLE IF NOT EXISTS user_settings (
     timezone   TEXT,
     week_start INTEGER NOT NULL DEFAULT 6,
     clock24    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS web_sessions (
+    username TEXT PRIMARY KEY,
+    key      TEXT NOT NULL
 );
 """
 
@@ -180,6 +185,27 @@ class Store:
                 " timezone = excluded.timezone, week_start = excluded.week_start,"
                 " clock24 = excluded.clock24",
                 (username, settings.timezone, settings.week_start, int(settings.clock24)))
+
+    def session_key(self, username: str, create: bool = False) -> Optional[str]:
+        """The key every web session of the user carries, or None if it has none.
+
+        With ``create``, a user without one gets one. end_sessions() replaces
+        it, which ends all of the user's web sessions at once.
+        """
+        with self._conn() as c:
+            if create:
+                c.execute("INSERT OR IGNORE INTO web_sessions (username, key) VALUES (?, ?)",
+                          (username, secrets.token_urlsafe(32)))
+            row = c.execute("SELECT key FROM web_sessions WHERE username = ?",
+                            (username,)).fetchone()
+        return row["key"] if row else None
+
+    def end_sessions(self, username: str) -> None:
+        """Give the user a new session key, ending all of their web sessions."""
+        with self._conn() as c:
+            c.execute("INSERT INTO web_sessions (username, key) VALUES (?, ?)"
+                      " ON CONFLICT(username) DO UPDATE SET key = excluded.key",
+                      (username, secrets.token_urlsafe(32)))
 
     def verify(self, username: str, password: str) -> bool:
         if not username or not password:

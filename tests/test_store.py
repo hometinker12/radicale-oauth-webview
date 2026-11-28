@@ -45,6 +45,19 @@ def test_revoke_requires_owner(store):
     assert len(store.list("alice", include_revoked=True)) == 1
 
 
+def test_session_keys(store):
+    assert store.session_key("alice") is None
+    key = store.session_key("alice", create=True)
+    assert len(key) >= 43 and store.session_key("alice", create=True) == key
+    bobs = store.session_key("bob", create=True)
+    store.end_sessions("alice")
+    new = store.session_key("alice")
+    assert new and new != key
+    assert store.session_key("bob") == bobs  # untouched
+    store.end_sessions("carol")  # a user without a key gets a fresh one
+    assert store.session_key("carol")
+
+
 def test_last_used_throttled(store, monkeypatch):
     _, pw = store.create("alice", "Phone")
     now = [1_000_000]

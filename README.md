@@ -65,8 +65,9 @@ Month view on a phone:
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST;
   `Secure`/`HttpOnly`/`SameSite=Lax` session cookie, signed out 12 hours after sign-in
-  however active (sign in again to continue); strict CSP with no scripts;
-  `no-store` caching. Deleting a collection requires typing its name.
+  however active (sign in again to continue); signing out of a signed-in session ends
+  all of the user's sessions, in every browser and in any copy of the cookie; strict
+  CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit. Whoever holds that value at the
   identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its

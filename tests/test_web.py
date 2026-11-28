@@ -44,6 +44,7 @@ def signed_in(app, user="alice"):
     with c.session_transaction() as s:
         s["user"] = user
         s["since"] = int(time.time())
+        s["key"] = app.test_store.session_key(user, create=True)
         s["csrf"] = "tok"
     return c
 
@@ -128,6 +129,82 @@ def test_session_without_a_valid_sign_in_time_is_ended(app, since):
         assert dict(s) == {}
 
 
+def test_sign_out_ends_every_session_of_the_user(app):
+    laptop, phone, bob = signed_in(app), signed_in(app), signed_in(app, "bob")
+    copied = app.test_client()
+    copied.set_cookie("cal_session", laptop.get_cookie("cal_session").value)
+    assert copied.get("/calendar").status_code == 200
+    assert laptop.post("/logout", data={"csrf": "tok"}).status_code == 302
+    # The copy's first request after sign-out is a POST with a valid CSRF token.
+    r = copied.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400
+    assert app.test_store.list("alice") == []
+    with copied.session_transaction() as s:
+        assert dict(s) == {}
+    for c in (laptop, phone):
+        r = c.get("/calendar")
+        assert r.status_code == 302 and r.headers["Location"] == "/"
+    # Other users stay signed in.
+    assert bob.get("/calendar").status_code == 200
+
+
+def test_sign_out_ends_only_the_signed_in_users_sessions(app):
+    alice, bob = signed_in(app), signed_in(app, "bob")
+    alices = app.test_store.session_key("alice")
+    bobs = app.test_store.session_key("bob")
+    assert alices is not None and bobs is not None
+    # No request field may choose whose sessions end.
+    r = bob.post("/logout?user=alice", data={"csrf": "tok", "user": "alice"})
+    assert r.status_code == 302
+    assert app.test_store.session_key("alice") == alices
+    assert alice.get("/calendar").status_code == 200
+    assert app.test_store.session_key("bob") != bobs  # bob's sessions did end
+
+
+def test_signing_in_again_keeps_other_sessions(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "alice"}})
+    laptop, phone = app.test_client(), app.test_client()
+    laptop.get("/callback")
+    phone.get("/callback")
+    assert laptop.get("/calendar").status_code == 200
+    assert phone.get("/calendar").status_code == 200
+
+
+def test_sign_in_after_sign_out_works(app, monkeypatch):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "alice"}})
+    old = signed_in(app)
+    stale = app.test_client()
+    stale.set_cookie("cal_session", old.get_cookie("cal_session").value)
+    assert old.post("/logout", data={"csrf": "tok"}).status_code == 302
+    c = app.test_client()
+    c.get("/callback")
+    assert c.get("/calendar").status_code == 200
+    assert old.get("/calendar").status_code == 302
+    # A copy of the old session can't sign out the new one.
+    key = app.test_store.session_key("alice")
+    assert stale.post("/logout", data={"csrf": "tok"}).status_code == 400
+    assert app.test_store.session_key("alice") == key
+    assert c.get("/calendar").status_code == 200
+
+
+@pytest.mark.parametrize("key", ["missing", "wrong", "not a string", "no key stored"])
+def test_session_without_the_users_session_key_is_ended(app, key):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        if key == "missing":
+            del s["key"]
+        elif key == "no key stored":
+            s["user"] = "carol"  # signed in once, but carol has no key in the store
+        else:
+            s["key"] = {"wrong": "x" * 43, "not a string": 5}[key]
+    r = c.get("/calendar")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
+
+
 def test_callback_denies_unmapped_user(app, monkeypatch):
     monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
                         lambda: {"userinfo": {"preferred_username": "../evil"}})
@@ -138,7 +215,11 @@ def test_csrf_required_on_every_post(app):
     c = signed_in(app)
     assert c.post("/settings/collections", data={"kind": "calendar", "name": "x"}).status_code == 400
     assert c.post("/settings/app-passwords", data={"label": "x", "csrf": "bad"}).status_code == 400
+    key = app.test_store.session_key("alice")
     assert c.post("/logout").status_code == 400
+    # A sign-out without the token ends no session.
+    assert app.test_store.session_key("alice") == key
+    assert c.get("/calendar").status_code == 200
 
 
 # -- collections ------------------------------------------------------------

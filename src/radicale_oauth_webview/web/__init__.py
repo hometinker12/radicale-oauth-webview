@@ -222,16 +222,23 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return coll
 
     @app.before_request
-    def end_old_sessions():
-        # Flask renews a permanent session's cookie on every request, so
-        # PERMANENT_SESSION_LIFETIME alone never ends an active session. End it
-        # SESSION_MAX_AGE after sign-in, so a user removed at the identity
+    def end_ended_sessions():
+        # A session ends SESSION_MAX_AGE after sign-in, or when the user signs
+        # out anywhere. Flask renews a permanent session's cookie on every
+        # request, so PERMANENT_SESSION_LIFETIME alone never ends an active
+        # session; the sign-in time does, so a user removed at the identity
         # provider loses the web app within that time.
         if "user" not in session:
             return
         since = session.get("since")
         age = time_now() - since if isinstance(since, int) else None
-        if age is None or not 0 <= age < SESSION_MAX_AGE.total_seconds():
+        # Signing out replaces the user's session key, which ends their other
+        # sessions too, and any copy of the cookie.
+        carried = session.get("key")
+        current = store.session_key(session["user"])
+        ended = (not isinstance(carried, str) or current is None
+                 or not hmac.compare_digest(carried.encode(), current.encode()))
+        if ended or age is None or not 0 <= age < SESSION_MAX_AGE.total_seconds():
             # Keep only Authlib's state, so a sign-in already under way
             # can finish. Everything else, flashed messages too, goes.
             for key in [k for k in session if not k.startswith("_state_")]:
@@ -340,11 +347,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         session.permanent = True
         session["user"] = username
         session["since"] = time_now()
+        session["key"] = store.session_key(username, create=True)
         session["csrf"] = secrets.token_urlsafe(32)
         return redirect(url_for("calendar"))
 
     @app.post("/logout")
     def logout():
+        if session.get("user"):
+            store.end_sessions(user())
         session.clear()
         return redirect(url_for("index"))
 
