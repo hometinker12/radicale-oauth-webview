@@ -32,6 +32,13 @@ All notable changes to this project are documented here. The format follows
 - The web app's error log line for an unhandled exception no longer writes the request
   path as it was decoded. A path such as `/x%0aFAKE` put a newline, or a control
   character, into the log; the path is now escaped like the access log's fields.
+- The event page of a recurring event's changed occurrence that was moved to another
+  time or day now shows that occurrence's own title, location and time. The pages
+  link an occurrence by the start they show, but the page looked it up by the
+  original time, so it showed the whole series' details instead. The link now also
+  carries the occurrence's original time (`rid`), so a moved occurrence and a plain
+  one that start at the same time open their own details. A malformed changed
+  occurrence is skipped with a warning instead of breaking the page.
 - The web image's access log no longer records a user name from an `Authorization:
   Basic` header. Gunicorn logged everything before the first colon of the decoded
   header, so a client that sent a secret there, with or without a colon, got it

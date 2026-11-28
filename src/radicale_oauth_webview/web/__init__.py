@@ -313,7 +313,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     @app.template_global()
     def event_url(e) -> str:
         start = e.start.isoformat()
-        return url_for("event", c=e.collection.id, i=e.item, start=start)
+        return url_for("event", c=e.collection.id, i=e.item, start=start,
+                       rid=e.rid or None)
 
     @app.after_request
     def security_headers(resp: Response):
@@ -505,7 +506,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             ics = client.get_item(coll, request.args.get("i", ""))
         except ValueError:
             abort(404)
-        detail = calview.event_detail(ics, tz(), request.args.get("start"))
+        detail = calview.event_detail(ics, tz(), request.args.get("start"),
+                                      request.args.get("rid"))
         if detail is None:
             abort(404)
         back = url_for("calendar", month=f"{detail.start:%Y-%m}")

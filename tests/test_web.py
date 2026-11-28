@@ -1092,6 +1092,34 @@ def test_agenda_start_on_first_and_last_supported_day_is_kept(app, start, prev):
     assert r.status_code == 200 and f"start={prev}".encode() in r.data
 
 
+def test_event_page_tells_moved_occurrence_from_plain_one_at_the_same_start(app):
+    c = signed_in(app)  # the default zone is America/New_York
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    # Weekly from 27 Nov; the 4 Dec occurrence is moved onto 11 Dec 15:00, where
+    # the plain third occurrence is too, so the month shows two links with the
+    # same start.
+    master = EVENT.replace("UID:e1", "UID:m").replace("Dentist <b>", "Standup").replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261127T160000\r\nRRULE:FREQ=WEEKLY;COUNT=3")
+    moved = (
+        "BEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Moved\r\n"
+        "LOCATION:Annex\r\nRECURRENCE-ID;TZID=America/New_York:20261204T150000\r\n"
+        "DTSTART;TZID=America/New_York:20261211T150000\r\n"
+        "DTEND;TZID=America/New_York:20261211T160000\r\nEND:VEVENT\r\n")
+    client.put_item(cal, "m.ics", master.replace("END:VCALENDAR", moved + "END:VCALENDAR"))
+    month = c.get("/calendar?month=2026-12").data.decode()
+    hrefs = [h.replace("&amp;", "&") for h in re.findall(r'href="(/event\?[^"]+)"', month)]
+    assert len(hrefs) == 2 and "rid=" in hrefs[0]
+    assert len({re.search(r"start=[^&]+", h).group(0) for h in hrefs}) == 1
+    pages = [c.get(h).data for h in hrefs]
+    assert sorted(b"Annex" in p for p in pages) == [False, True]
+    assert sorted(b"Moved" in p for p in pages) == [False, True]
+    assert sorted(b"Standup" in p for p in pages) == [False, True]
+    assert all(b"Fri, Dec 11, 2026" in p for p in pages)
+
+
 def test_event_page_with_dates_that_cannot_be_shown(app):
     c = signed_in(app)  # the default zone is America/New_York
     make_calendar(c, "Home")

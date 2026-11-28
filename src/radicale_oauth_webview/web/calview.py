@@ -214,6 +214,7 @@ class Event:
     recurring: bool
     collection: Collection
     item: str
+    rid: str = ""  # the occurrence's RECURRENCE-ID, to tell it from its neighbors
 
     def days_between(self, first: date, last: date) -> list[date]:
         """Days in [first, last] that this event covers."""
@@ -341,7 +342,8 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
             events.append(Event(
                 summary=text(comp, "SUMMARY", "(no title)"), start=start, end=end,
                 all_day=all_day, location=text(comp, "LOCATION"),
-                recurring=bool(recurring), collection=coll, item=item))
+                recurring=bool(recurring), collection=coll, item=item,
+                rid=_rid_text(comp, tz)))
     return events
 
 
@@ -425,7 +427,8 @@ class EventDetail:
     url: str
 
 
-def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None) -> Optional[EventDetail]:
+def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
+                 rid: Optional[str] = None) -> Optional[EventDetail]:
     cal = _parse(ics)
     if cal is None:
         return None
@@ -453,20 +456,51 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None) -> Opti
             occ = None
         if occ is not None:
             start, end = occ_start, occ_end
-            override = o_times = None
+            # Which changed occurrence was clicked. Links carry the occurrence's
+            # RECURRENCE-ID (rid) next to its start; with it only an override
+            # with exactly that RECURRENCE-ID matches, so a plain occurrence at
+            # the time an override moved onto stays itself. A link without a
+            # usable rid (an older one) is matched by start: the override that
+            # starts there, else one whose RECURRENCE-ID is there.
+            occ_rid = None
+            if rid:
+                try:
+                    r = datetime.fromisoformat(rid)
+                    occ_rid = r.date() if all_day else _local(r, tz)
+                except (ValueError, OverflowError):
+                    pass
+            found = []
             for comp in comps:
-                rid = comp.get("RECURRENCE-ID")
-                if rid is None:
-                    continue
-                try:  # one changed occurrence too far out mustn't hide the others
-                    if not _same_instance(rid.dt, start, tz):
+                try:  # one bad changed occurrence mustn't hide the others
+                    cid = comp.get("RECURRENCE-ID")
+                    if cid is None:
                         continue
-                    comp_times = event_times(comp, tz)
+                    found.append((comp, cid.dt, event_times(comp, tz)))
                 except OverflowError as e:
                     log.warning("can't show changed occurrence, date out of range: %s", e)
+                except Exception as e:
+                    log.warning("skipping changed occurrence, can't read it: %s", e)
+            override = o_times = None
+            for comp, cid, comp_times in found:
+                try:
+                    if occ_rid is not None:
+                        hit = _same_instance(cid, occ_rid, tz)
+                    else:
+                        hit = comp_times is not None and _same_instance(comp_times[0], start, tz)
+                except OverflowError:
                     continue
-                override, o_times = comp, comp_times
-                break
+                if hit:
+                    override, o_times = comp, comp_times
+                    break
+            if override is None and occ_rid is None:
+                for comp, cid, comp_times in found:
+                    try:
+                        hit = _same_instance(cid, start, tz)
+                    except OverflowError:
+                        continue
+                    if hit:
+                        override, o_times = comp, comp_times
+                        break
             if override is not None:
                 master = override
                 if o_times:
@@ -475,6 +509,15 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None) -> Opti
         summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
         location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
         recurring=recurring, url=_text(master, "URL"))
+
+
+def _rid_text(comp, tz: tzinfo) -> str:
+    """The occurrence's RECURRENCE-ID as event_detail() reads it back, or ''."""
+    try:
+        value = _local(comp.get("RECURRENCE-ID").dt, tz)
+        return value.isoformat()
+    except Exception:  # none, or one that can't be shown: link by start only
+        return ""
 
 
 def _same_instance(rid: When, start: When, tz: tzinfo) -> bool:

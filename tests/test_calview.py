@@ -434,6 +434,94 @@ def test_event_detail_shows_clicked_occurrence():
     assert d.end - d.start == timedelta(minutes=15)
 
 
+def _link_details(item):
+    """event_detail for each occurrence the way the pages link it: by the
+    occurrence's start and RECURRENCE-ID, as web.event_url() puts them in the
+    URL. Returned in the order of the pages' occurrences."""
+    return [calview.event_detail(item, NY, e.start.isoformat(), e.rid or None)
+            for e in sorted(expand([("r.ics", item)]), key=lambda e: e.start)]
+
+
+def test_event_detail_shows_occurrence_moved_in_time_and_to_another_day():
+    item = ics(
+        vevent("r", "Standup", "DTSTART:20261102T140000Z", "DTEND:20261102T143000Z",
+               "RRULE:FREQ=WEEKLY;COUNT=4"),
+        vevent("r", "Later", "DTSTART:20261109T160000Z", "DTEND:20261109T163000Z",
+               "RECURRENCE-ID:20261109T140000Z\nLOCATION:Room 2"),
+        vevent("r", "Other day", "DTSTART:20261118T140000Z", "DTEND:20261118T150000Z",
+               "RECURRENCE-ID:20261116T140000Z"))
+    got = [(d.summary, d.location, d.start, d.end) for d in _link_details(item)]
+    assert got == [
+        ("Standup", "", datetime(2026, 11, 2, 9, 0, tzinfo=NY), datetime(2026, 11, 2, 9, 30, tzinfo=NY)),
+        ("Later", "Room 2", datetime(2026, 11, 9, 11, 0, tzinfo=NY), datetime(2026, 11, 9, 11, 30, tzinfo=NY)),
+        ("Other day", "", datetime(2026, 11, 18, 9, 0, tzinfo=NY), datetime(2026, 11, 18, 10, 0, tzinfo=NY)),
+        ("Standup", "", datetime(2026, 11, 23, 9, 0, tzinfo=NY), datetime(2026, 11, 23, 9, 30, tzinfo=NY)),
+    ]
+
+
+def test_event_detail_tells_moved_occurrence_from_plain_one_at_the_same_start():
+    # "Moved" (RECURRENCE-ID 9 Nov) lands on 16 Nov 09:00, where the plain
+    # occurrence is too: both link the same start, only the rid differs.
+    item = ics(
+        vevent("r", "Standup", "DTSTART:20261102T140000Z", "DTEND:20261102T143000Z",
+               "RRULE:FREQ=WEEKLY;COUNT=3"),
+        vevent("r", "Moved", "DTSTART:20261116T140000Z", "DTEND:20261116T150000Z",
+               "RECURRENCE-ID:20261109T140000Z"))
+    on_16th = [e for e in expand([("r.ics", item)]) if e.start.day == 16]
+    assert sorted(e.summary for e in on_16th) == ["Moved", "Standup"]
+    assert on_16th[0].start == on_16th[1].start and on_16th[0].rid != on_16th[1].rid
+    for e in on_16th:
+        d = calview.event_detail(item, NY, e.start.isoformat(), e.rid)
+        assert (d.summary, d.end - d.start) == (
+            e.summary, e.end - e.start)
+
+
+def test_event_detail_without_rid_prefers_override_that_starts_at_the_clicked_time():
+    # A link with no rid is matched by start: "Moved" starts on 16 Nov and its
+    # RECURRENCE-ID is 9 Nov; "Gone" has the RECURRENCE-ID 16 Nov but moved away.
+    item = ics(
+        vevent("r", "Standup", "DTSTART:20261102T140000Z", "DTEND:20261102T143000Z",
+               "RRULE:FREQ=WEEKLY;COUNT=3"),
+        vevent("r", "Gone", "DTSTART:20261118T140000Z", "DTEND:20261118T143000Z",
+               "RECURRENCE-ID:20261116T140000Z"),
+        vevent("r", "Moved", "DTSTART:20261116T140000Z", "DTEND:20261116T150000Z",
+               "RECURRENCE-ID:20261109T140000Z"))
+    assert calview.event_detail(item, NY, "2026-11-16T09:00:00-05:00").summary == "Moved"
+    assert calview.event_detail(item, NY, "2026-11-18T09:00:00-05:00").summary == "Gone"
+    assert calview.event_detail(item, NY, "2026-11-09T09:00:00-05:00").summary == "Moved"
+
+
+def test_event_detail_rid_without_override_shows_master_at_clicked_start():
+    item = ics(vevent("r", "Standup", "DTSTART:20261102T140000Z", "DTEND:20261102T143000Z",
+                      "RRULE:FREQ=WEEKLY"),
+               vevent("r", "Moved", "DTSTART:20261116T140000Z", "DTEND:20261116T150000Z",
+                      "RECURRENCE-ID:20261109T140000Z"))
+    d = calview.event_detail(item, NY, "2026-11-16T09:00:00-05:00", "2026-11-16T09:00:00-05:00")
+    assert d.summary == "Standup" and d.start == datetime(2026, 11, 16, 9, 0, tzinfo=NY)
+    # A rid that isn't a date is ignored, and the link is read by its start.
+    d = calview.event_detail(item, NY, "2026-11-16T09:00:00-05:00", "junk")
+    assert d.summary == "Moved"
+
+
+@pytest.mark.parametrize("bad", [
+    "DTSTART:20261109T140000Z\nDTSTART:20261109T150000Z",  # given twice
+    "DTSTART:20261109T140000Z\nDURATION:garbage",
+    "DTSTART;VALUE=PERIOD:20261109T140000Z/20261109T150000Z",
+    "DTSTART;VALUE=TIME:140000",
+])
+def test_event_detail_skips_malformed_changed_occurrence(bad, caplog):
+    item = ics(vevent("r", "Standup", "DTSTART:20261102T140000Z", "DTEND:20261102T143000Z",
+                      "RRULE:FREQ=WEEKLY"),
+               vevent("r", "Broken", bad, None, "RECURRENCE-ID:20261109T140000Z"),
+               vevent("r", "Good", "DTSTART:20261116T160000Z", "DTEND:20261116T170000Z",
+                      "RECURRENCE-ID:20261116T140000Z"))
+    d = calview.event_detail(item, NY, "2026-11-16T11:00:00-05:00", "2026-11-16T09:00:00-05:00")
+    assert d.summary == "Good"
+    d = calview.event_detail(item, NY, "2026-11-23T09:00:00-05:00")
+    assert d.summary == "Standup" and d.start == datetime(2026, 11, 23, 9, 0, tzinfo=NY)
+    assert "skipping changed occurrence" in caplog.text
+
+
 def test_tasks_sorted_and_flagged():
     now = datetime(2026, 11, 27, 12, 0, tzinfo=NY)
     def todo(uid, summary, extra):
