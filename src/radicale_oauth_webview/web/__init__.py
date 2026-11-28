@@ -89,6 +89,12 @@ def username_from_claims(claims: Mapping[str, Any], cfg: Mapping[str, Any]) -> O
         return None
     if claim == "email" and claims.get("email_verified") is not True:
         return None
+    # Check before lowercasing: the Kelvin sign (U+212A) lowercases to an
+    # ASCII k, which would let a different IdP account sign in as an
+    # existing user. Lowercasing a valid name keeps it valid; the check
+    # after it stays as a second layer.
+    if not valid_username(username):
+        return None
     if cfg["LOWERCASE_USERNAMES"]:
         username = username.lower()
     if not valid_username(username):

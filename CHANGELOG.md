@@ -34,3 +34,6 @@ All notable changes to this project are documented here. The format follows
   rules, about a second per megabyte each; and Radicale, which can itself be slow to
   store or search such an item. A long-running event in such a time zone can reach the
   limits and be skipped.
+- A username claim containing the Kelvin sign (U+212A), which lowercases to an ASCII
+  `k`, is now refused at sign-in. With `LOWERCASE_USERNAMES=true` (the default) it was
+  lowercased into an ASCII name, which could be another user's.
