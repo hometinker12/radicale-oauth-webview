@@ -384,9 +384,11 @@ Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Do
 Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
 The web image installs its Python dependencies, and its build backend (setuptools), from
 the hashed pins in `docker/requirements-web.txt` and `docker/requirements-build.txt`.
-Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set
-and CI does not build the image. After merging one, regenerate both files from the
-repository root and build the image to check that the set still installs:
+Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set.
+Once its tests pass, CI builds the image for each pull request, so a bump that conflicts
+with another pin, or needs a dependency the set lacks, fails there. A pin the new
+version no longer needs installs without complaint. After merging one, regenerate both
+files from the repository root and build the image to check that the set still installs:
 
 ```sh
 docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '
