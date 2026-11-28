@@ -4,9 +4,15 @@
 # Dependabot can update the pins. Keep the two FROM lines identical.
 FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS build
 RUN python -m venv /venv
+# Dependencies and the build backend (setuptools) come from hashed pins; see the README
+# for how to regenerate them. The package itself is installed without resolving or
+# downloading anything, and setuptools is removed again so it stays out of the image.
+COPY docker/requirements-web.txt docker/requirements-build.txt /
+RUN /venv/bin/pip install --no-cache-dir --require-hashes -r /requirements-web.txt -r /requirements-build.txt
 COPY pyproject.toml README.md LICENSE.md /src/
 COPY src /src/src
-RUN /venv/bin/pip install --no-cache-dir "/src[web]"
+RUN /venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation /src \
+    && /venv/bin/pip uninstall -y setuptools
 
 FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
 ARG VERSION=dev

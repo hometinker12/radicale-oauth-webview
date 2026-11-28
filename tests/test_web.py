@@ -1677,3 +1677,29 @@ def test_exception_log_line_escapes_the_request_path(app, caplog):
     assert len(records) == 1
     assert records[0].getMessage() == "Exception on /boom/a\\x0aFAKE LINE\\x85x [GET]"
     assert records[0].exc_info[0] is RuntimeError
+
+
+def test_web_image_lock_pins_every_requirement_of_the_web_extra_with_hashes():
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    root = Path(__file__).resolve().parent.parent
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    block = re.search(r"^web = \[(.*?)^\]", pyproject, re.S | re.M).group(1)
+    wanted = [Requirement(m) for m in re.findall(r'"([^"]+)"', block)]
+    assert len(wanted) >= 9
+
+    lock = (root / "docker" / "requirements-web.txt").read_text(encoding="utf-8")
+    entries = {}
+    backslash = "\\"
+    pattern = (r"^([A-Za-z0-9._-]+)==(\S+) " + re.escape(backslash) + r"\n"
+               r"(?:    --hash=sha256:[0-9a-f]{64}(?: " + re.escape(backslash) + r")?\n)+")
+    for m in re.finditer(pattern, lock, re.M):
+        entries[canonicalize_name(m.group(1))] = Version(m.group(2))
+    # Every non-comment line of the lock is a pinned, hashed entry.
+    assert len(entries) == len(re.findall(r"^[A-Za-z0-9._-]+==", lock, re.M))
+    for req in wanted:
+        version = entries.get(canonicalize_name(req.name))
+        assert version is not None, f"{req.name} is not pinned in docker/requirements-web.txt"
+        assert req.specifier.contains(version), f"{req.name} {version} is outside {req.specifier}"

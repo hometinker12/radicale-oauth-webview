@@ -376,6 +376,22 @@ Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. Each 
 pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
 Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
 Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
+The web image installs its Python dependencies, and its build backend (setuptools), from
+the hashed pins in `docker/requirements-web.txt` and `docker/requirements-build.txt`.
+Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set
+and CI does not build the image. After merging one, regenerate both files from the
+repository root and build the image to check that the set still installs:
+
+```sh
+docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '
+  pip install pip-tools &&
+  pip-compile --extra web --generate-hashes --strip-extras --no-emit-index-url \
+    --output-file docker/requirements-web.txt pyproject.toml &&
+  pip-compile --build-deps-for wheel --allow-unsafe --generate-hashes --strip-extras \
+    --no-emit-index-url --output-file docker/requirements-build.txt pyproject.toml'
+docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
+```
+
 `compose.yaml` builds locally unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
 
 ## Development
