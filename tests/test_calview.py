@@ -474,3 +474,23 @@ def test_task_due_on_last_representable_day_is_kept():
                "DUE;VALUE=DATE:99991231\nEND:VTODO")
     [t] = calview.parse_tasks([("d.ics", item)], tz, datetime(2026, 11, 27, tzinfo=tz))
     assert t.due == date(9999, 12, 31) and not t.overdue
+
+
+# Radicale refuses these items on upload and by default skips stored files that
+# hold them, so the web app doesn't see them today; parse_tasks takes any text.
+@pytest.mark.parametrize("props, reason", [
+    ("DUE;VALUE=DURATION:P1D", "DUE is not a date or date-time"),
+    ("DUE;VALUE=PERIOD:20260101T000000Z/20260102T000000Z", "DUE is not a date or date-time"),
+    ("DUE;VALUE=TIME:120000", "DUE is not a date or date-time"),
+    ("DUE:20261201T000000Z\nDUE:20261202T000000Z", "DUE given more than once"),
+    ("COMPLETED:20261101T000000Z\nCOMPLETED:20261102T000000Z", "COMPLETED given more than once"),
+    ("COMPLETED;VALUE=DURATION:P1D", "COMPLETED is not a date or date-time"),
+])
+def test_task_with_unusable_due_or_completed_is_skipped(props, reason, caplog):
+    def todo(uid, summary, props):
+        return f"BEGIN:VTODO\nUID:{uid}\nDTSTAMP:20260101T000000Z\nSUMMARY:{summary}\n{props}\nEND:VTODO"
+    items = [("odd.ics", ics(todo("odd", "Odd", props), todo("also", "Also", "PRIORITY:1"))),
+             ("ok.ics", ics(todo("ok", "Soon", "DUE;VALUE=DATE:20261205")))]
+    tasks = calview.parse_tasks(items, NY, datetime(2026, 11, 27, 12, 0, tzinfo=NY))
+    assert [t.summary for t in tasks] == ["Soon", "Also"]
+    assert f"skipping task in odd.ics: {reason}" in caplog.text

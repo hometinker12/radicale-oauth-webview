@@ -485,6 +485,23 @@ class Task:
     overdue: bool
 
 
+def _task_when(comp, name: str) -> Optional[When]:
+    """The date or date-time in a task's DUE or COMPLETED, or None if it has none.
+
+    Raises ValueError for a value that is neither, such as a duration, a period or
+    a time of day, or for a property given more than once.
+    """
+    prop = comp.get(name)
+    if prop is None:
+        return None
+    if isinstance(prop, list):
+        raise ValueError(f"{name} given more than once")
+    value = getattr(prop, "dt", None)
+    if not isinstance(value, date):  # datetime is a date too
+        raise ValueError(f"{name} is not a date or date-time")
+    return value
+
+
 def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> list[Task]:
     tasks = []
     for item, ics in items:
@@ -497,12 +514,16 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
             status = _text(comp, "STATUS").upper()
             if status == "CANCELLED":
                 continue
-            completed_prop = comp.get("COMPLETED")
-            completed = status == "COMPLETED" or completed_prop is not None
+            try:
+                due = _task_when(comp, "DUE")
+                completed_at = _task_when(comp, "COMPLETED")
+            except ValueError as e:
+                log.warning("skipping task in %s: %s", item, e)
+                continue
+            completed = status == "COMPLETED" or completed_at is not None
             try:  # a time near year 1 or 9999 can't be shown in every time zone
-                due = _local(comp.get("DUE").dt, tz) if comp.get("DUE") is not None else None
-                completed_at = (_local(completed_prop.dt, tz)
-                                if completed_prop is not None else None)
+                due = _local(due, tz) if due is not None else None
+                completed_at = _local(completed_at, tz) if completed_at is not None else None
             except OverflowError as e:
                 log.warning("skipping task in %s, date out of range: %s", item, e)
                 continue
