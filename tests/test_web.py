@@ -53,14 +53,18 @@ BASE_CFG = {
 }
 
 
-@pytest.fixture
-def app(radicale_server):
+def _app_for(radicale_server):
     application = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
                               "RADICALE_INTERNAL_URL": radicale_server["url"],
                               "SERVICE_SECRET": radicale_server["secret"]})
     application.test_store = radicale_server["store"]
     application.radicale = radicale_server
     return application
+
+
+@pytest.fixture
+def app(radicale_server):
+    return _app_for(radicale_server)
 
 
 def test_short_secret_key_is_refused(tmp_path):
@@ -1102,6 +1106,113 @@ def test_cannot_touch_other_users_collections(app):
     alice.post(f"/settings/collections/{bob_cal.id}/delete",
                data={"csrf": "tok", "confirm_name": "Bob's"})
     assert dav_for(app, "bob").get_collection(bob_cal.id) is not None
+
+
+@pytest.fixture
+def open_app(open_radicale_server):
+    """The web app on a Radicale whose rights let every user touch everything."""
+    return _app_for(open_radicale_server)
+
+
+def _snapshot(app, user):
+    """Everything the user's collections hold, read back from Radicale."""
+    client = dav_for(app, user)
+    return [(c.id, c.name, c.color, c.events, c.tasks, c.contacts,
+             sorted(client.events(c, datetime(2000, 1, 1), datetime(2100, 1, 1))
+                    if c.events else client.todos(c) if c.tasks
+                    else [client.get_item(c, "c1.vcf")]))
+            for c in client.list_collections()]
+
+
+def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
+    app = open_app
+    bob = signed_in(app, "bob")
+    make_calendar(bob, "Bob's secret cal")
+    make_calendar(bob, "Bob's secret list", "tasks")
+    make_calendar(bob, "Bob's secret contacts", "addressbook")
+    bobs = dav_for(app, "bob")
+    cal = next(c for c in bobs.list_collections() if c.events)
+    lst = next(c for c in bobs.list_collections() if c.tasks)
+    book = next(c for c in bobs.list_collections() if c.contacts)
+    bobs.put_item(cal, "e1.ics", EVENT.replace("Dentist", "Bobs-private-event"))
+    bobs.put_item(lst, "t1.ics", TODO.replace("Buy milk", "Bobs-private-task"))
+    bobs._request("PUT", book.href + "c1.vcf",
+                  b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Bobs-private-contact\r\n"
+                  b"N:Contact;Bobs;;;\r\nEND:VCARD\r\n",
+                  ok=(201, 204), content_type="text/vcard; charset=utf-8")
+    before = _snapshot(app, "bob")
+
+    alice = signed_in(app, "alice")
+    make_calendar(alice, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+    dav_for(app, "alice").put_item(mine, "own.ics", EVENT)
+
+    # The premise: this Radicale would hand bob's data to alice if asked.
+    leak = requests.request("PROPFIND", app.radicale["url"] + cal.href, headers={"Depth": "0"},
+                            auth=("alice", service.service_password(app.radicale["secret"],
+                                                                    "alice")))
+    assert leak.status_code == 207
+
+    def pages_hide_bobs_data():
+        for url in ("/calendar?month=2026-11", "/agenda?start=2026-11-20", "/tasks",
+                    "/settings", "/collections.css"):
+            r = alice.get(url)
+            assert r.status_code == 200, url
+            for secret in (b"Bob", b"Bobs-private", cal.id.encode(), lst.id.encode(),
+                           book.id.encode(), b"bob"):
+                assert secret not in r.data, (url, secret)
+
+    pages_hide_bobs_data()
+
+    ids = [cal.id, lst.id, book.id,
+           f"../bob/{cal.id}", f"bob/{cal.id}", f"../../bob/{cal.id}",
+           f"%2e%2e%2fbob%2f{cal.id}", f"..%2fbob%2f{cal.id}", f"/bob/{cal.id}/",
+           f"{mine.id}/../../bob/{cal.id}", f"{mine.id}/../../bob/{cal.id}%2f"]
+    for cid in ids:
+        # Read routes and state-changing routes that take a collection id.
+        for item in ("e1.ics", "t1.ics", "../bob/" + cal.id + "/e1.ics", "..", ""):
+            r = alice.get("/event", query_string={"c": cid, "i": item})
+            assert r.status_code == 404, (cid, item)
+        # Ids with a "/" (also %2F, which Werkzeug decodes) get their 404 from
+        # routing on the /settings routes, before collection_or_404 runs; only the
+        # plain ids test that check. /event takes the id from the query string, so
+        # every id reaches get_collection() there.
+        quoted = cid.replace("/", "%2F")
+        for path in (f"/settings/collections/{quoted}", f"/settings/collections/{cid}",
+                     f"/settings/collections/{quoted}/delete",
+                     f"/settings/collections/{cid}/delete"):
+            assert alice.get(path).status_code == 404, path
+            for form in ({"name": "Hacked", "color": "#00ff00"},
+                         {"confirm_name": "Bob's secret cal"},
+                         {"confirm_name": "Bob's secret list"},
+                         {"confirm_name": "Bob's secret contacts"}, {"confirm_name": ""}):
+                r = alice.post(path, data={"csrf": "tok", **form})
+                assert r.status_code == 404, (path, form)
+        assert _snapshot(app, "bob") == before, cid
+
+    # Alice's own collection with item names that climb into bob's.
+    for item in ("../bob/" + cal.id + "/e1.ics", f"../../bob/{cal.id}/e1.ics",
+                 f"..%2Fbob%2F{cal.id}%2Fe1.ics", f"%2e%2e/bob/{cal.id}/e1.ics",
+                 "../" + cal.id + "/e1.ics", "/bob/" + cal.id + "/e1.ics", "."):
+        # Raw URL: %2F reaches the app as "/", where the item name is refused.
+        r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert r.status_code == 404, item
+    # These pass the app's item-name check, so they reach Radicale, which refuses the
+    # path or has no such item. The status is not asserted: a missing item currently
+    # shows the 502 page (a known bug, to be fixed separately). What matters here is
+    # that none of bob's data comes back and, below, that it is unchanged.
+    for item in (f"..%5Cbob%5C{cal.id}%5Ce1.ics",  # backslashes
+                 f"..%252Fbob%252F{cal.id}%252Fe1.ics"):
+        r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert b"Bobs-private" not in r.data, item
+    # Her own event is still served, so the 404s above are not just a broken route.
+    assert alice.get("/event", query_string={"c": mine.id, "i": "own.ics"}).status_code == 200
+
+    assert _snapshot(app, "bob") == before
+    pages_hide_bobs_data()
+    # Her own collections are untouched by all of this too.
+    assert [c.name for c in dav_for(app, "alice").list_collections()] == ["Mine"]
+    assert bob.get("/settings").status_code == 200
 
 
 def test_collection_name_is_escaped(app):

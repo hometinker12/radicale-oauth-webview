@@ -16,9 +16,8 @@ class _QuietHandler(WSGIRequestHandler):
         pass
 
 
-@pytest.fixture
-def radicale_server(tmp_path, monkeypatch):
-    """A real Radicale with the plugin, served over HTTP on a random port."""
+def _serve_radicale(tmp_path, monkeypatch, rights):
+    """Serve a real Radicale with the plugin and the given rights type; yield its details."""
     radicale = pytest.importorskip("radicale")
     from radicale import config
 
@@ -30,7 +29,7 @@ def radicale_server(tmp_path, monkeypatch):
     configuration = config.load()
     configuration.update({
         "auth": {"type": "radicale_oauth_webview.auth", "delay": "0", "lc_username": "True"},
-        "rights": {"type": "owner_only"},
+        "rights": {"type": rights},
         "storage": {"filesystem_folder": str(tmp_path / "collections")},
         "logging": {"level": "warning"},
     }, "test", privileged=True)
@@ -45,3 +44,19 @@ def radicale_server(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def radicale_server(tmp_path, monkeypatch):
+    """A real Radicale with the plugin, served over HTTP on a random port."""
+    yield from _serve_radicale(tmp_path, monkeypatch, "owner_only")
+
+
+@pytest.fixture
+def open_radicale_server(tmp_path, monkeypatch):
+    """Like radicale_server, but every signed-in user may read and write everything.
+
+    For tests that must show the web app keeps users apart on its own, without
+    owner_only's help.
+    """
+    yield from _serve_radicale(tmp_path, monkeypatch, "authenticated")
