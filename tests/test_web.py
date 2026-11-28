@@ -3,7 +3,9 @@
 import io
 import ipaddress
 import re
+import socket
 import sqlite3
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -397,6 +399,66 @@ def test_create_edit_delete_collections(app):
     assert dav_for(app).get_collection(fam.id) is not None
     c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "Our family"})
     assert dav_for(app).get_collection(fam.id) is None
+
+
+def test_radicale_requests_ignore_proxy_settings(app, monkeypatch):
+    # A proxy from the environment would receive every request to Radicale that
+    # NO_PROXY doesn't exclude, Authorization header included.
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen()
+    seen = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = proxy.accept()
+            except OSError:
+                return
+            try:
+                seen.append(conn.recv(4096))
+            except OSError:
+                seen.append(b"")
+            conn.close()
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+    try:
+        with monkeypatch.context() as m:
+            for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+                m.setenv(name, url)
+            for name in ("NO_PROXY", "no_proxy"):
+                m.delenv(name, raising=False)
+            c = signed_in(app)
+            make_calendar(c, "Family")
+            c.get("/settings")  # shows the "Created" message
+            r = c.get("/settings")
+            assert r.status_code == 200 and b"Family" in r.data
+    finally:
+        try:
+            proxy.shutdown(socket.SHUT_RDWR)  # wakes accept() on Linux; close() does on Windows
+        except OSError:
+            pass
+        proxy.close()
+        thread.join(5)
+    assert seen == []
+    assert [x.name for x in dav_for(app).list_collections()] == ["Family"]
+
+
+def test_radicale_requests_keep_ca_bundle_from_environment(monkeypatch):
+    # With trust_env off, requests uses session.verify for every request
+    # (DavClient never passes verify= itself), so this is what TLS checks against.
+    def verify():
+        return DavClient("https://dav.example.com", "alice", "x").session.verify
+
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    assert verify() is True
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/etc/ssl/curl-ca.pem")
+    assert verify() == "/etc/ssl/curl-ca.pem"
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/internal-ca.pem")
+    assert verify() == "/etc/ssl/internal-ca.pem"
 
 
 def test_cannot_touch_other_users_collections(app):

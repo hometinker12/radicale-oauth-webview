@@ -67,6 +67,20 @@ All notable changes to this project are documented here. The format follows
   was sent stay valid, and with them it could read and change those users' calendars and
   contacts; check them against a backup. Changes those users saved in the web app
   meanwhile may have gone to it and be missing.
+- The web app ignores proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) for its
+  requests to Radicale; Radicale must be reachable directly. Identity provider requests
+  still use the proxy, and a CA bundle set with `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE`
+  still applies. Before, with an http `RADICALE_INTERNAL_URL` as in the reference
+  deployment, a proxy set in the web container's environment (for example in `web.env`,
+  or injected by Docker's client proxy settings) received the requests to Radicale that
+  `NO_PROXY` didn't exclude, with the user's Radicale credential, and a proxy given by
+  name was found through Docker's DNS; with an https URL, only a TLS-intercepting proxy
+  could read those requests. If such a proxy was set and you can't rule out that it, or
+  something answering to its name, kept them, change `RADICALE_APPPASS_SERVICE_SECRET`
+  in `shared.env` and recreate both containers with `docker compose up -d`. Until then
+  the credentials it saw stay valid, and with them it could read and change those users'
+  calendars and contacts; check that data against a backup. It also saw the calendar
+  data it carried, and changes saved in the web app through it may be missing.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

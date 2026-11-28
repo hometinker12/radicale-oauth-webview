@@ -194,7 +194,7 @@ If a client is given the web address instead, `/.well-known/caldav` there redire
 | `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
 | `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
 | `RADICALE_URL` | | Public DAV URL shown for device setup and used by the `/.well-known` redirect. |
-| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. `compose.yaml` sets it to Radicale's fixed address on the internal network; any other value is only safe if no untrusted container shares a network with the web app. |
+| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. `compose.yaml` sets it to Radicale's fixed address on the internal network; any other value is only safe if no untrusted container shares a network with the web app. Requests to it ignore proxy settings, so it must be reachable directly. |
 | `DEFAULT_TIMEZONE` | `UTC` | Until a user picks one in Settings. |
 | `SITE_NAME` | `Radicale` | Header and tab title. |
 | `WEB_INSECURE_COOKIES` | `false` | Allow cookies over plain HTTP. Local testing only. |

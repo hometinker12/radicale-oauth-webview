@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import uuid
 import xml.etree.ElementTree as ET
@@ -85,6 +86,13 @@ class DavClient:
         self.username = username
         self.timeout = timeout
         self.session = requests.Session()
+        # Requests carry the user's Radicale credential, so they go straight to
+        # base_url: ignore proxy settings (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY) and
+        # .netrc from the environment. A CA bundle from the environment still
+        # applies to an https base_url.
+        self.session.trust_env = False
+        self.session.verify = (os.environ.get("REQUESTS_CA_BUNDLE")
+                               or os.environ.get("CURL_CA_BUNDLE") or True)
         self.session.auth = (username, password)
 
     @property
