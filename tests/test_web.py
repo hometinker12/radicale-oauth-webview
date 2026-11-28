@@ -1,6 +1,7 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import base64
+import http.server
 import io
 import ipaddress
 import json
@@ -26,7 +27,7 @@ from flask import Request
 from werkzeug.test import EnvironBuilder, run_wsgi_app
 
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
-from radicale_oauth_webview.web.dav import DavClient, clean_color
+from radicale_oauth_webview.web.dav import DavClient, DavError, clean_color
 from radicale_oauth_webview import service, web
 from radicale_oauth_webview import store as store_mod
 from radicale_oauth_webview.cli import main as cli_main
@@ -773,6 +774,57 @@ def test_radicale_requests_keep_ca_bundle_from_environment(monkeypatch):
     assert verify() == "/etc/ssl/curl-ca.pem"
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/internal-ca.pem")
     assert verify() == "/etc/ssl/internal-ca.pem"
+
+
+MULTISTATUS = b'<?xml version="1.0"?><multistatus xmlns="DAV:"></multistatus>'
+
+
+@pytest.mark.parametrize("status", [302, 307])
+@pytest.mark.parametrize("call", ["list", "put"])
+def test_dav_client_does_not_follow_redirects(status, call):
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if self.path.startswith("/elsewhere"):
+                seen.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(204 if self.command == "PUT" else 207)
+                body = MULTISTATUS if self.command != "PUT" else b""
+            else:
+                self.send_response(status)
+                self.send_header("Location", "/elsewhere" + self.path)
+                body = b""
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_PUT = do_PROPFIND = _handle
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DavClient(f"http://127.0.0.1:{server.server_port}", "alice", "secret")
+        coll = SimpleNamespace(href="/alice/cal/")
+        error = None
+        try:
+            if call == "list":
+                client.list_collections()
+            else:
+                client.put_item(coll, "a.ics", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+        except DavError as e:
+            error = e
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+    assert seen == []
+    assert error is not None and "redirect" in str(error)
 
 
 def test_cannot_touch_other_users_collections(app):

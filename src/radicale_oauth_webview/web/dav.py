@@ -109,9 +109,15 @@ class DavClient:
             headers["Depth"] = depth
         try:
             resp = self.session.request(method, self.base + href, data=body,
-                                        headers=headers, timeout=self.timeout)
+                                        headers=headers, timeout=self.timeout,
+                                        allow_redirects=False)
         except requests.RequestException as e:
             raise DavError(f"cannot reach calendar server: {e.__class__.__name__}") from e
+        if 300 <= resp.status_code < 400:
+            # Never follow: the server would choose where the credential and the
+            # request body (replayed on 307/308) go.
+            raise DavError(f"{method} {href} failed: unexpected redirect "
+                           f"(HTTP {resp.status_code}) from the calendar server")
         if resp.status_code not in ok:
             raise DavError(f"{method} {href} failed: HTTP {resp.status_code}")
         return resp

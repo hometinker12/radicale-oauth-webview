@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).
 
 ### Fixed
+- The web app no longer follows HTTP redirects from the Radicale server. Before, a
+  redirect could keep the per-user service credential (to another path on the same
+  host and port, or on an http to https upgrade) and replay the request body on 307
+  and 308. A redirect now shows the calendar-server error page.
 - `scripts/init.sh` now creates `shared.env` and `web.env` readable only by their owner
   from the start, instead of after a short window with the default permissions, and
   makes `data/` mode 700 (owned by uid 1000) rather than world-readable. To tighten an
