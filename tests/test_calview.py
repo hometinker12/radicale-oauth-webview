@@ -1,7 +1,7 @@
 import re
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
 from zoneinfo import ZoneInfo
 
@@ -494,3 +494,73 @@ def test_task_with_unusable_due_or_completed_is_skipped(props, reason, caplog):
     tasks = calview.parse_tasks(items, NY, datetime(2026, 11, 27, 12, 0, tzinfo=NY))
     assert [t.summary for t in tasks] == ["Soon", "Also"]
     assert f"skipping task in odd.ics: {reason}" in caplog.text
+
+
+WEEKLY = ("DTSTART:20261102T090000Z", "DTEND:20261102T100000Z", "RRULE:FREQ=WEEKLY")
+ALL_DAY_WEEKLY = ("DTSTART;VALUE=DATE:20261102", "DTEND;VALUE=DATE:20261104",
+                  "RRULE:FREQ=WEEKLY")
+FIRST = (datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc),
+         datetime(2026, 11, 2, 10, 0, tzinfo=timezone.utc), False)
+ALL_DAY_FIRST = (date(2026, 11, 2), date(2026, 11, 4), True)
+
+
+# Each falls back to the event's own first occurrence.
+@pytest.mark.parametrize("zone, occurrence, props, expected", [
+    ("Asia/Tokyo", "9999-12-31T23:00:00+00:00", WEEKLY, FIRST),  # past year 9999 locally
+    ("UTC", "9999-12-31T23:30:00+00:00", WEEKLY, FIRST),  # its end is past year 9999
+    ("America/New_York", "0001-01-01T01:00:00+00:00", WEEKLY, FIRST),  # before year 1 locally
+    ("UTC", "9999-12-31", ALL_DAY_WEEKLY, ALL_DAY_FIRST),  # its end is past year 9999
+])
+def test_event_detail_ignores_occurrence_that_cannot_be_shown(zone, occurrence, props, expected):
+    tz = ZoneInfo(zone)
+    item = ics(vevent("r", "Standup", *props[:2], props[2]))
+    d = calview.event_detail(item, tz, occurrence)
+    # Aware datetimes compare by instant, so the UTC expectations hold in any zone.
+    assert d.recurring and (d.start, d.end, d.all_day) == expected
+    if not d.all_day:
+        assert d.start.tzinfo == tz
+
+
+def test_event_detail_skips_changed_occurrence_that_cannot_be_shown(caplog):
+    tz = ZoneInfo("Asia/Tokyo")
+    item = ics(vevent("r", "Standup", *WEEKLY[:2], WEEKLY[2]),
+               vevent("r", "Moved", "DTSTART:99991231T230000Z", None,
+                      "RECURRENCE-ID:99991231T230000Z"))
+    d = calview.event_detail(item, tz, "2026-11-23T18:00:00+09:00")
+    assert d.summary == "Standup"
+    assert (d.start, d.end) == (datetime(2026, 11, 23, 18, 0, tzinfo=tz),
+                                datetime(2026, 11, 23, 19, 0, tzinfo=tz))
+    assert "changed occurrence, date out of range" in caplog.text
+
+
+def test_event_detail_skips_changed_occurrence_moved_out_of_range(caplog):
+    # Its RECURRENCE-ID matches, but its new DTSTART can't be shown.
+    tz = ZoneInfo("Asia/Tokyo")
+    item = ics(vevent("r", "Standup", *WEEKLY[:2], WEEKLY[2]),
+               vevent("r", "Moved", "DTSTART:99991231T230000Z", None,
+                      "RECURRENCE-ID:20261123T090000Z"))
+    d = calview.event_detail(item, tz, "2026-11-23T18:00:00+09:00")
+    assert d.summary == "Standup"
+    assert (d.start, d.end) == (datetime(2026, 11, 23, 18, 0, tzinfo=tz),
+                                datetime(2026, 11, 23, 19, 0, tzinfo=tz))
+    assert "changed occurrence, date out of range" in caplog.text
+
+
+def test_event_detail_finds_changed_occurrence_after_one_that_cannot_be_shown(caplog):
+    tz = ZoneInfo("Asia/Tokyo")
+    item = ics(vevent("r", "Standup", *WEEKLY[:2], WEEKLY[2]),
+               vevent("r", "Far", "DTSTART:99991231T230000Z", None,
+                      "RECURRENCE-ID:99991231T230000Z"),
+               vevent("r", "Moved", "DTSTART:20261123T100000Z", "DTEND:20261123T110000Z",
+                      "RECURRENCE-ID:20261123T090000Z"))
+    d = calview.event_detail(item, tz, "2026-11-23T18:00:00+09:00")
+    assert d.summary == "Moved"
+    assert (d.start, d.end) == (datetime(2026, 11, 23, 19, 0, tzinfo=tz),
+                                datetime(2026, 11, 23, 20, 0, tzinfo=tz))
+    assert "changed occurrence, date out of range" in caplog.text
+
+
+def test_event_detail_of_event_that_cannot_be_shown_is_none(caplog):
+    item = ics(vevent("f", "Far", "DTSTART:99991231T230000Z", "DTEND:99991231T233000Z"))
+    assert calview.event_detail(item, ZoneInfo("Asia/Tokyo")) is None
+    assert "can't show event, date out of range" in caplog.text

@@ -99,6 +99,11 @@ All notable changes to this project are documented here. The format follows
   to sign in again, instead of an internal server error.
 - The agenda now shows today when its start date is outside 1900-2200, the years the
   month view allows, instead of failing with an error for a date near year 1 or 9999.
+- The event page no longer fails with an error when a date falls outside years 1-9999
+  in the user's time zone. An occurrence date in the link that can't be shown is
+  ignored and the event's own times are shown. A changed occurrence that can't be shown
+  is skipped, and an event whose own times can't be shown is reported as not found,
+  both with a warning in the log.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

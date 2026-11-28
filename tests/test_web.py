@@ -579,6 +579,24 @@ def test_agenda_start_on_first_and_last_supported_day_is_kept(app, start, prev):
     assert r.status_code == 200 and f"start={prev}".encode() in r.data
 
 
+def test_event_page_with_dates_that_cannot_be_shown(app):
+    c = signed_in(app)  # the default zone is America/New_York
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "w.ics", EVENT.replace("UID:e1", "UID:w").replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261127T160000\r\nRRULE:FREQ=WEEKLY"))
+    client.put_item(cal, "far.ics", EVENT.replace("UID:e1", "UID:far").replace(
+        "DTSTART;TZID=America/New_York:20261127T150000", "DTSTART:00010101T010000Z").replace(
+        "DTEND;TZID=America/New_York:20261127T160000", "DTEND:00010101T020000Z"))
+    # An occurrence from the link that can't be shown falls back to the event itself.
+    r = c.get("/event", query_string={"c": cal.id, "i": "w.ics", "start": "0001-01-01T01:00:00+00:00"})
+    assert r.status_code == 200 and b"Bring card" in r.data and b"Fri, Nov 27, 2026" in r.data
+    # An event that can't be shown at all is not found, rather than an error.
+    assert c.get("/event", query_string={"c": cal.id, "i": "far.ics"}).status_code == 404
+
+
 def test_runaway_recurrence_does_not_block_pages(app):
     c = signed_in(app)
     make_calendar(c, "Home")

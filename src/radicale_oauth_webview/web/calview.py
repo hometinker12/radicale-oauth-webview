@@ -433,29 +433,42 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None) -> Opti
     if not comps:
         return None
     master = next((c for c in comps if c.get("RECURRENCE-ID") is None), comps[0])
-    times = event_times(master, tz)
+    try:  # a time near year 1 or 9999 can't be shown in every time zone
+        times = event_times(master, tz)
+    except OverflowError as e:
+        log.warning("can't show event, date out of range: %s", e)
+        return None
     if times is None:
         return None
     start, end, all_day = times
     recurring = master.get("RRULE") is not None or master.get("RDATE") is not None
     if occurrence and recurring:
-        # Show the clicked occurrence, keeping the event's duration.
+        # Show the clicked occurrence, keeping the event's duration. The value
+        # comes from the URL; one that can't be shown falls back to the event.
         try:
             occ = datetime.fromisoformat(occurrence)
-        except ValueError:
+            occ_start = occ.date() if all_day else _local(occ, tz)
+            occ_end = occ_start + (end - start)
+        except (ValueError, OverflowError):
             occ = None
         if occ is not None:
-            duration = end - start
-            if all_day:
-                start = occ.date()
-            else:
-                start = _local(occ, tz)
-            end = start + duration
-            override = next((c for c in comps if c.get("RECURRENCE-ID") is not None and
-                             _same_instance(c.get("RECURRENCE-ID").dt, start, tz)), None)
+            start, end = occ_start, occ_end
+            override = o_times = None
+            for comp in comps:
+                rid = comp.get("RECURRENCE-ID")
+                if rid is None:
+                    continue
+                try:  # one changed occurrence too far out mustn't hide the others
+                    if not _same_instance(rid.dt, start, tz):
+                        continue
+                    comp_times = event_times(comp, tz)
+                except OverflowError as e:
+                    log.warning("can't show changed occurrence, date out of range: %s", e)
+                    continue
+                override, o_times = comp, comp_times
+                break
             if override is not None:
                 master = override
-                o_times = event_times(override, tz)
                 if o_times:
                     start, end, all_day = o_times
     return EventDetail(
