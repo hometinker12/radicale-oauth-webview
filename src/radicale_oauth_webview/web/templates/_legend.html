@@ -1,0 +1,7 @@
+{% if calendars %}
+<ul class="legend">
+  {% for c in calendars %}<li><span class="dot {{ c.css }}"></span>{{ c.name }}</li>{% endfor %}
+</ul>
+{% else %}
+<p class="empty">You don't have any calendars yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
+{% endif %}

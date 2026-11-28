@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ site_name }}{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  {% if user %}<link rel="stylesheet" href="{{ url_for('collections_css') }}">{% endif %}
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="{{ url_for('index') }}">{{ site_name }}</a>
+    {% if user %}
+    <nav>
+      <a href="{{ url_for('calendar') }}" {% if nav == 'calendar' %}aria-current="page"{% endif %}>Calendar</a>
+      <a href="{{ url_for('tasks') }}" {% if nav == 'tasks' %}aria-current="page"{% endif %}>Tasks</a>
+      <a href="{{ url_for('settings') }}" {% if nav == 'settings' %}aria-current="page"{% endif %}>Settings</a>
+    </nav>
+    <form method="post" action="{{ url_for('logout') }}" class="signout">
+      <span class="muted">{{ user }}</span>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="link">Sign out</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+      <p class="flash {{ category }}" role="status">{{ message }}</p>
+      {% endfor %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

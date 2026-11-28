@@ -1,0 +1,129 @@
+"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,prune}."""
+
+import argparse
+import sys
+from datetime import datetime, timezone
+from typing import Optional
+
+from radicale_oauth_webview.store import Store, valid_username
+
+
+def _ts(value: Optional[int]) -> str:
+    if value is None:
+        return "-"
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def _shown(text: str) -> str:
+    """Text from the database, made safe to print: anything not printable (for example
+    controls, which a terminal would act on, bidi and other format characters, and
+    private-use characters) and the backslash are shown as Python escapes. Labels can
+    hold some of these today, such as a zero-width space, and rows written by earlier
+    versions can hold controls, bidi controls or a username with a trailing newline."""
+    return "".join(ch if ch.isprintable() and ch != "\\"
+                   else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    # A label the output encoding can't represent (an emoji when output is redirected
+    # on Windows, where it is cp1252, or with PYTHONIOENCODING=ascii) is printed as a
+    # backslash escape instead of raising. Without this, `create` would store the
+    # password and then fail before printing it, and it is shown only once.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+    parser = argparse.ArgumentParser(prog="radicale-apppass")
+    parser.add_argument("--db", help="database path (default: $RADICALE_APPPASS_DB)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("create", help="create an app password")
+    p.add_argument("username")
+    p.add_argument("label")
+    p.add_argument("--keep-case", action="store_true",
+                   help="allow uppercase letters in the username; only for"
+                        " deployments where Radicale doesn't lowercase logins")
+
+    p = sub.add_parser("list", help="list app passwords")
+    p.add_argument("username", nargs="?")
+    p.add_argument("--all", action="store_true", help="include revoked")
+
+    p = sub.add_parser("revoke", help="revoke an app password by id")
+    p.add_argument("id")
+
+    p = sub.add_parser("revoke-user", help="revoke all of a user's app passwords"
+                                           " and sign out their web sessions")
+    p.add_argument("username")
+
+    p = sub.add_parser("prune", help="delete app passwords revoked a while ago")
+    p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
+                   help="delete rows revoked more than DAYS days ago (at least 1)")
+
+    args = parser.parse_args(argv)
+    store = Store(args.db)
+
+    if args.cmd == "create":
+        # With lc_username = True (the reference config) Radicale lowercases the
+        # login before the plugin sees it, so a password stored for "Alice" would
+        # never match. Refuse rather than hand out a password that cannot work.
+        # Validate first: lower() of an invalid name (a Kelvin sign) is not a hint.
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        if args.username != args.username.lower() and not args.keep_case:
+            print(f"error: {_shown(args.username)} has uppercase letters. Radicale"
+                  " lowercases logins when lc_username = True (the reference"
+                  f" config), so use {_shown(args.username.lower())}. Pass --keep-case"
+                  " only if Radicale doesn't lowercase logins in your"
+                  " deployment.", file=sys.stderr)
+            return 2
+        try:
+            entry, password = store.create(args.username, args.label)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"id:       {entry.id}")
+        print(f"user:     {_shown(entry.username)}")
+        print(f"label:    {_shown(entry.label)}")
+        print(f"password: {password}")
+        print("This password is shown only once.")
+    elif args.cmd == "list":
+        for e in store.list(args.username, include_revoked=args.all):
+            status = "revoked" if e.revoked_at else "active"
+            print(f"{e.id}  {_shown(e.username):<20} {_shown(e.label):<24}"
+                  f" created {_ts(e.created_at)}"
+                  f"  last used {_ts(e.last_used_at)}  {status}")
+    elif args.cmd == "revoke":
+        if not store.revoke(args.id):
+            print("error: no active app password with that id", file=sys.stderr)
+            return 1
+        print("revoked")
+    elif args.cmd == "revoke-user":
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        known = (store.list(args.username, include_revoked=True)
+                 or store.session_key(args.username) is not None)
+        if not known:
+            # Usernames are stored as signed in, lowercased by default.
+            print(f"error: {args.username} has no app passwords and has never signed in"
+                  " (check the spelling and case)", file=sys.stderr)
+            return 1
+        # Sessions first: a request that adds an app password checks the key
+        # again afterwards and revokes its own password if it changed.
+        store.end_sessions(args.username)
+        count = store.revoke_all(args.username)
+        print(f"revoked {count} app password{'' if count == 1 else 's'};"
+              " web sessions signed out")
+    elif args.cmd == "prune":
+        try:
+            count = store.prune_revoked(args.older_than)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"removed {count} revoked app password{'' if count == 1 else 's'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

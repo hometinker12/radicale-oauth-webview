@@ -1,0 +1,454 @@
+import io
+import re
+import sqlite3
+import sys
+import threading
+
+import pytest
+
+from radicale_oauth_webview import store as store_mod
+from radicale_oauth_webview.cli import main as cli_main
+from radicale_oauth_webview.store import Store, generate_password
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(str(tmp_path / "apppass.db"))
+
+
+def test_generated_password_format():
+    pw = generate_password()
+    assert re.fullmatch(r"([a-z2-9]{4}-){5}[a-z2-9]{4}", pw)
+    assert not set(pw.replace("-", "")) & set("01ilo")
+
+
+def test_create_and_verify(store):
+    entry, pw = store.create("alice", "Phone")
+    assert store.verify("alice", pw)
+    assert store.verify("alice", pw.replace("-", "").upper())
+    assert not store.verify("bob", pw)
+    assert not store.verify("alice", "wrong")
+    assert not store.verify("alice", "")
+    assert [e.id for e in store.list("alice")] == [entry.id]
+
+
+def test_plaintext_not_stored(store, tmp_path):
+    _, pw = store.create("alice", "Phone")
+    raw = (tmp_path / "apppass.db").read_bytes()
+    assert pw.encode() not in raw and pw.replace("-", "").encode() not in raw
+
+
+def test_revoke_requires_owner(store):
+    entry, pw = store.create("alice", "Phone")
+    assert not store.revoke(entry.id, username="bob")
+    assert store.verify("alice", pw)
+    assert store.revoke(entry.id, username="alice")
+    assert not store.verify("alice", pw)
+    assert not store.revoke(entry.id, username="alice")
+    assert store.list("alice") == []
+    assert len(store.list("alice", include_revoked=True)) == 1
+
+
+def test_session_keys(store):
+    assert store.session_key("alice") is None
+    key = store.session_key("alice", create=True)
+    assert len(key) >= 43 and store.session_key("alice", create=True) == key
+    bobs = store.session_key("bob", create=True)
+    store.end_sessions("alice")
+    new = store.session_key("alice")
+    assert new and new != key
+    assert store.session_key("bob") == bobs  # untouched
+    store.end_sessions("carol")  # a user without a key gets a fresh one
+    assert store.session_key("carol")
+
+
+def test_last_used_throttled(store, monkeypatch):
+    _, pw = store.create("alice", "Phone")
+    now = [1_000_000]
+    monkeypatch.setattr(store_mod.time, "time", lambda: now[0])
+    store.verify("alice", pw)
+    assert store.list("alice")[0].last_used_at == 1_000_000
+    now[0] += 10
+    store.verify("alice", pw)
+    assert store.list("alice")[0].last_used_at == 1_000_000
+    now[0] += store_mod.LAST_USED_RESOLUTION
+    store.verify("alice", pw)
+    assert store.list("alice")[0].last_used_at == now[0]
+
+
+@pytest.mark.parametrize("username", ["", "../etc", "a/b", "a b", ".hidden", "x" * 200,
+                                      "alice\n", "alice\r\n", "\nalice",
+                                      "alice@", "a@b@c", "alice@example.com@"])
+def test_rejects_bad_usernames(store, username):
+    with pytest.raises(ValueError):
+        store.create(username, "Phone")
+
+
+@pytest.mark.parametrize("username", ["alice", "alice@example.com",
+                                      "a.b_c-d+e@example.org", "a" * 128, "A1"])
+def test_accepts_valid_usernames(store, username):
+    assert store_mod.valid_username(username)
+    assert store.create(username, "Phone")[0].username == username
+
+
+@pytest.mark.parametrize("label", ["", "   ", "x" * 65, "\x1b\x07", "\u202e"])
+def test_rejects_bad_labels(store, label):
+    with pytest.raises(ValueError):
+        store.create("alice", label)
+    assert store.list("alice") == []
+
+
+@pytest.mark.parametrize("label, stored", [
+    ("  Work\t laptop\n", "Work laptop"),  # whitespace collapses, as before
+    ("Work\tlaptop", "Work laptop"),  # a tab or newline still separates words
+    ("Work\nlaptop", "Work laptop"),
+    ("Phone\x1b]0;owned\x07", "Phone]0;owned"),  # terminal escape sequence
+    ("Pho\x00ne\x7f", "Phone"),  # NUL and DEL
+    ("Tablet \x9b31m", "Tablet 31m"),  # C1 control (one-byte CSI)
+    ("T\u00e9l\u00e9phone \U0001f4f1", "T\u00e9l\u00e9phone \U0001f4f1"),  # kept
+    ("\U0001f469\u200d\U0001f4bb", "\U0001f469\u200d\U0001f4bb"),  # ZWJ emoji kept
+    ("a \x1b b", "a b"),  # no double space where a control was
+    ("\x1b Phone", "Phone"),  # nor a leading one
+    ("x" * 64 + "\x1b", "x" * 64),  # the length limit applies after cleaning
+    ("  " + "x" * 64 + "  ", "x" * 64),
+])
+def test_label_control_characters_are_dropped(store, label, stored):
+    entry, _ = store.create("alice", label)
+    assert entry.label == stored
+    assert [e.label for e in store.list("alice")] == [stored]
+
+
+# Every C0 and C1 control and DEL, listed by code point rather than taken from
+# unicodedata so the test doesn't share the code's view of them. The whitespace
+# ones separate words; the rest are dropped.
+_WHITESPACE_CONTROLS = "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f\x85"
+
+
+@pytest.mark.parametrize("control", [chr(c) for c in [*range(0x20), *range(0x7f, 0xa0)]])
+def test_label_every_control_character_is_handled(store, control):
+    entry, _ = store.create("alice", f"Ph{control}one")
+    stored = "Ph one" if control in _WHITESPACE_CONTROLS else "Phone"
+    assert entry.label == stored
+    assert [e.label for e in store.list("alice")] == [stored]
+
+
+# Every bidi control (UAX #9), which changes how the text around it is shown,
+# listed here rather than taken from the store so that one missing there fails.
+@pytest.mark.parametrize("control", "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                                    "\u2066\u2067\u2068\u2069")
+def test_label_bidi_controls_are_dropped(store, control):
+    entry, _ = store.create("alice", f"Ph{control}one")
+    assert entry.label == "Phone"
+    assert [e.label for e in store.list("alice")] == ["Phone"]
+
+
+def test_active_app_passwords_per_user_are_capped(store):
+    limit = store_mod.MAX_APP_PASSWORDS
+    entries = [store.create("alice", f"Device {n}")[0] for n in range(limit)]
+    with pytest.raises(ValueError, match="revoke one"):
+        store.create("alice", "One too many")
+    assert len(store.list("alice")) == limit
+    store.create("bob", "Phone")  # the limit is per user
+    store.revoke(entries[0].id)  # revoked ones don't count
+    entry, pw = store.create("alice", "Replacement")
+    assert store.verify("alice", pw)
+    assert len(store.list("alice")) == limit
+
+
+def test_app_password_cap_holds_for_concurrent_creates(tmp_path, monkeypatch):
+    # Two creates for the last free slot, each on its own connection as from two
+    # processes. digest() runs after the count and before the insert; holding it until
+    # the other create gets there too (the barrier waits up to a second) would line both
+    # up between the count and the insert, so without the write lock both would insert.
+    monkeypatch.setattr(store_mod, "MAX_APP_PASSWORDS", 1)
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    barrier = threading.Barrier(2, timeout=1)
+    real_digest = store_mod.digest
+    hashed = []
+
+    def digest_after_both_counted(password):
+        hashed.append(password)
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass  # the other create is waiting for the write lock (or was slow to start)
+        return real_digest(password)
+
+    monkeypatch.setattr(store_mod, "digest", digest_after_both_counted)
+    results = []
+
+    def create():
+        try:
+            Store(path).create("alice", "Phone")
+            results.append("ok")
+        except ValueError:
+            results.append("refused")
+
+    threads = [threading.Thread(target=create) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["ok", "refused"]
+    assert len(Store(path).list("alice")) == 1
+    # The refused create stopped at the count. If hashing moves before the count,
+    # this fails, since the barrier would then no longer sit between count and insert.
+    assert len(hashed) == 1
+
+
+def test_cli_roundtrip(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Laptop"]) == 0
+    out = capsys.readouterr().out
+    pw = re.search(r"password: (\S+)", out).group(1)
+    entry_id = re.search(r"id:\s+(\S+)", out).group(1)
+    assert Store(db).verify("alice", pw)
+    assert cli_main(["--db", db, "revoke", entry_id]) == 0
+    assert not Store(db).verify("alice", pw)
+    assert cli_main(["--db", db, "revoke", entry_id]) == 1
+
+
+def test_cli_create_refuses_uppercase_username_and_suggests_lowercase(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "Alice", "Laptop"]) == 2
+    captured = capsys.readouterr()
+    assert "use alice" in captured.err
+    assert "password:" not in captured.out
+    assert Store(db).list(include_revoked=True) == []
+
+
+def test_cli_create_reports_an_invalid_name_without_suggesting_a_lowercase_one(
+        tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    # The Kelvin sign lowercases to ASCII "k", which would suggest another user's name.
+    assert cli_main(["--db", db, "create", "Kate", "Laptop"]) == 2
+    captured = capsys.readouterr()
+    assert "invalid username" in captured.err
+    assert "use " not in captured.err
+    assert "password:" not in captured.out
+    assert Store(db).list(include_revoked=True) == []
+
+
+def test_cli_create_keep_case_stores_the_name_as_given(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "--keep-case", "Alice", "Laptop"]) == 0
+    pw = re.search(r"password: (\S+)", capsys.readouterr().out).group(1)
+    assert Store(db).verify("Alice", pw)
+    assert not Store(db).verify("alice", pw)
+
+
+def test_cli_list_escapes_what_a_terminal_would_act_on(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    Store(db)
+    # Rows as an older version could store them: the label and username weren't cleaned.
+    rows = [("a1", "alice\n", "Phone\x1b]0;owned\x07"), ("b2", "bob", "Ph\u202eone \\x1b"),
+            ("c3", "carol", "T\u00e9l\u00e9phone \U0001f4f1"),
+            ("d4", "dave", "C1\x9b DEL\x7f ZW\u200b LS\u2028")]
+    with sqlite3.connect(db) as c:
+        c.executemany("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                      " VALUES (?, ?, ?, ?, 0)", [(i, u, lbl, i) for i, u, lbl in rows])
+    assert cli_main(["--db", db, "list"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert len(lines) == 4  # the newline in a username doesn't start a new line
+    assert "alice\\n" in out and "Phone\\x1b]0;owned\\x07" in out
+    assert "Ph\\u202eone \\\\x1b" in out  # a typed backslash can't pass for an escape
+    assert "T\u00e9l\u00e9phone \U0001f4f1" in out  # printable text is shown as it is
+    assert "C1\\x9b DEL\\x7f ZW\\u200b LS\\u2028" in out  # C1, DEL, format, separator
+    assert not any(not ch.isprintable() for line in lines for ch in line)
+
+
+def test_cli_create_escapes_the_label_it_prints(tmp_path, capsys):
+    # Cleaning keeps format characters such as a zero-width space, and backslashes.
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Ph\u200bone \\x1b"]) == 0
+    out = capsys.readouterr().out
+    assert "label:    Ph\\u200bone \\\\x1b\n" in out
+    assert Store(db).list("alice")[0].label == "Ph\u200bone \\x1b"  # stored as typed
+
+
+# cp1252: output redirected to a file or pipe on Windows; ascii: PYTHONIOENCODING=ascii.
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+def test_cli_create_prints_the_password_when_the_console_cannot_encode_the_label(
+        tmp_path, monkeypatch, encoding):
+    db = str(tmp_path / "cli.db")
+    raw = io.BytesIO()
+    console = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    monkeypatch.setattr(sys, "stdout", console)
+    assert cli_main(["--db", db, "create", "alice", "Phone \U0001f4f1 é"]) == 0
+    console.flush()
+    out = raw.getvalue().decode(encoding)
+    pw = re.search(r"password: (\S+)", out).group(1)
+    assert Store(db).verify("alice", pw)
+    assert "label:    Phone \\U0001f4f1 " in out
+    assert Store(db).list("alice")[0].label == "Phone \U0001f4f1 é"
+
+
+def test_cli_revoke_user(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, phone = store.create("alice", "Phone")
+    _, laptop = store.create("alice", "Laptop")
+    _, bobs = store.create("bob", "Phone")
+    alice_key = store.session_key("alice", create=True)
+    bob_key = store.session_key("bob", create=True)
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 2 app passwords; web sessions signed out" in capsys.readouterr().out
+    assert not store.verify("alice", phone) and not store.verify("alice", laptop)
+    assert store.session_key("alice") != alice_key
+    # bob is untouched.
+    assert store.verify("bob", bobs) and store.session_key("bob") == bob_key
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords" in capsys.readouterr().out
+    assert cli_main(["--db", db, "revoke-user", "bob"]) == 0
+    assert "revoked 1 app password;" in capsys.readouterr().out
+    assert not store.verify("bob", bobs)
+
+
+def _set_revoked_at(db, entry_id, when):
+    import sqlite3
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE app_passwords SET revoked_at = ? WHERE id = ?",
+                     (when, entry_id))
+    conn.close()
+
+
+def test_cli_prune_removes_only_old_revoked_rows(tmp_path, capsys):
+    import time
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    old, _ = store.create("alice", "Old")
+    recent, _ = store.create("alice", "Recent")
+    active, active_pw = store.create("alice", "Active")
+    other, _ = store.create("bob", "Other old")
+    store.revoke(old.id)
+    store.revoke(recent.id)
+    store.revoke(other.id)
+    now = int(time.time())
+    _set_revoked_at(db, old.id, now - 31 * 86400)
+    _set_revoked_at(db, other.id, now - 400 * 86400)
+    _set_revoked_at(db, recent.id, now - 5 * 86400)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 2 revoked app passwords" in capsys.readouterr().out
+    assert {e.id for e in store.list(include_revoked=True)} == {recent.id, active.id}
+    assert store.verify("alice", active_pw)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert len(store.list(include_revoked=True)) == 2
+
+
+def test_cli_prune_cutoff_is_exact(tmp_path, monkeypatch, capsys):
+    now = 1_800_000_000
+    monkeypatch.setattr(store_mod.time, "time", lambda: now)
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    inside, _ = store.create("alice", "Inside")
+    on_cutoff, _ = store.create("alice", "On cutoff")
+    past, _ = store.create("alice", "Past")
+    for e in (inside, on_cutoff, past):
+        store.revoke(e.id)
+    _set_revoked_at(db, inside.id, now - 30 * 86400 + 1)
+    _set_revoked_at(db, on_cutoff.id, now - 30 * 86400)
+    _set_revoked_at(db, past.id, now - 30 * 86400 - 1)
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 1 revoked app password\n" in capsys.readouterr().out
+    assert {e.id for e in store.list(include_revoked=True)} == {inside.id, on_cutoff.id}
+
+
+@pytest.mark.parametrize("days", ["0", "-1"])
+def test_cli_prune_refuses_days_below_one(tmp_path, capsys, days):
+    import time
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Old")
+    store.revoke(entry.id)
+    _set_revoked_at(db, entry.id, int(time.time()) - 400 * 86400)
+    assert cli_main(["--db", db, "prune", "--older-than", days]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
+@pytest.mark.parametrize("argv", [["prune"], ["prune", "--older-than", "soon"]])
+def test_cli_prune_refuses_a_missing_or_non_numeric_age(tmp_path, capsys, argv):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Old")
+    store.revoke(entry.id)
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--db", db] + argv)
+    assert exc.value.code == 2
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
+def test_cli_prune_accepts_an_absurdly_large_age(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Phone")
+    store.revoke(entry.id)
+    assert cli_main(["--db", db, "prune", "--older-than", "99999999999999999999"]) == 0
+    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
+
+
+@pytest.mark.parametrize("username,code", [("Alice", 1), ("alcie", 1), ("../x", 2)])
+def test_cli_revoke_user_refuses_unknown_or_invalid_names(tmp_path, capsys, username, code):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, pw = store.create("alice", "Phone")
+    key = store.session_key("alice", create=True)
+    assert cli_main(["--db", db, "revoke-user", username]) == code
+    assert "error:" in capsys.readouterr().err
+    assert store.verify("alice", pw)
+    assert store.session_key("alice") == key
+    assert store.session_key(username) is None  # nothing stored for the bad name
+
+
+def test_cli_revoke_user_ends_sessions_before_revoking(tmp_path, monkeypatch):
+    # The other order would let a request that inserts after the revoke still
+    # see the old session key when it checks again.
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    store.create("alice", "Phone")
+    key = store.session_key("alice", create=True)
+    seen = []
+    revoke_all = Store.revoke_all
+
+    def spy(self, username):
+        seen.append(Store(db).session_key(username) != key)
+        return revoke_all(self, username)
+
+    monkeypatch.setattr(Store, "revoke_all", spy)
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert seen == [True]
+
+
+def test_cli_revoke_user_revokes_a_user_who_never_signed_in(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, pw = store.create("alice", "Phone")  # as the CLI would; never signed in to the web
+    assert store.session_key("alice") is None
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 1 app password;" in capsys.readouterr().out
+    assert not store.verify("alice", pw)
+
+
+def test_cli_revoke_user_accepts_a_user_with_only_revoked_passwords(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Phone")  # never signed in to the web app
+    store.revoke(entry.id)
+    revoked_at = store.list("alice", include_revoked=True)[0].revoked_at
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords" in capsys.readouterr().out
+    assert store.list("alice", include_revoked=True)[0].revoked_at == revoked_at
+
+
+def test_cli_revoke_user_signs_out_a_user_without_app_passwords(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    key = store.session_key("alice", create=True)  # signed in once, no devices
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords; web sessions signed out" in capsys.readouterr().out
+    assert store.session_key("alice") != key
