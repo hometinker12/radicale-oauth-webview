@@ -1,14 +1,20 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
+import base64
 import io
 import ipaddress
+import json
+import logging
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -429,6 +435,182 @@ def test_chunked_post_is_refused(app):
     page = b"".join(app_iter)
     assert status.startswith("411") and b"in a way this site doesn&#39;t accept" in page
     assert app.test_store.list("alice") == []
+
+
+def _web_image_gunicorn_cmd():
+    dockerfile = Path(__file__).parent.parent / "docker" / "web.Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8").replace("\\\n", " ")
+    cmds = re.findall(r"^\s*CMD\s+(.*)$", text, re.M | re.I)
+    assert len(cmds) == 1  # HEALTHCHECK's CMD is part of its own line
+    assert not re.search(r"^\s*ENTRYPOINT\b", text, re.M | re.I)
+    cmd = json.loads(cmds[0])  # exec form; Docker would run anything else in a shell
+    assert cmd[0] == "gunicorn" and "--access-logfile" in cmd
+    # gunicorn keeps the last of a repeated option; there must be only one of each.
+    assert cmd.count("--access-logformat") == 1 and cmd.count("--logger-class") == 1
+    return cmd
+
+
+# gunicorn's default with the request line (%(r)s, which has the query) split into
+# method, path and protocol.
+ACCESS_LOG_FORMAT = '%(h)s %(l)s %(u)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s "%(f)s" "%(a)s"'
+
+
+def test_web_image_access_log_leaves_out_query_strings():
+    # The sign-in callback's query string holds the OIDC authorization code.
+    cmd = _web_image_gunicorn_cmd()
+    # Exactly this, so no atom with the URL or a header that could carry it gets in.
+    assert cmd[cmd.index("--access-logformat") + 1] == ACCESS_LOG_FORMAT
+    # %(U)s comes from the logger below, not from gunicorn's decoded PATH_INFO.
+    assert cmd[cmd.index("--logger-class") + 1] == (
+        "radicale_oauth_webview.web.accesslog.AccessLogger")
+
+
+gunicorn_only = pytest.mark.skipif(sys.platform == "win32",
+                                   reason="gunicorn needs fcntl, which Windows lacks")
+
+
+@gunicorn_only
+@pytest.mark.parametrize("text, logged", [
+    ("/x%0a192.0.2.9%20-%20-", "/x%0a192.0.2.9%20-%20-"),  # percent-encoding stays
+    ("/x\n\r\t\x00\x1b[31m\x7f\x85\x9b", "/x\\x0a\\x0d\\x09\\x00\\x1b[31m\\x7f\\x85\\x9b"),
+    ('a\\x0a"b', "a\\x5cx0a\\x22b"),  # a backslash or quote can't fake an escape or end a field
+    ("\xe9\u2028\U0001f600", "\\xe9\\u2028\\U0001f600"),
+    ("Mozilla/5.0 (X11; Linux) ~", "Mozilla/5.0 (X11; Linux) ~"),
+])
+def test_log_safe_escapes_what_a_terminal_or_log_reader_would_act_on(text, logged):
+    from radicale_oauth_webview.web.accesslog import log_safe
+
+    assert log_safe(text) == logged
+
+
+@pytest.fixture
+def web_image_logger(tmp_path):
+    """The web image's gunicorn logger, configured from its CMD, writing to files."""
+    from gunicorn.config import Config
+
+    cfg = Config()
+    args = cfg.parser().parse_args(_web_image_gunicorn_cmd()[1:])
+    for key, value in vars(args).items():  # as gunicorn's own load_config does
+        if value is not None and key != "args":
+            cfg.set(key.lower(), value)
+    cfg.set("accesslog", str(tmp_path / "access.log"))
+    cfg.set("errorlog", str(tmp_path / "error.log"))
+    logs = [logging.getLogger(name) for name in ("gunicorn.access", "gunicorn.error")]
+    saved = [(log.propagate, log.level) for log in logs]
+    logger = cfg.logger_class(cfg)
+    yield logger
+    for log, (propagate, level) in zip(logs, saved):
+        for handler in log.handlers[:]:
+            handler.close()
+            log.removeHandler(handler)
+        log.propagate, log.level = propagate, level
+
+
+@gunicorn_only
+def test_web_image_access_log_line_has_no_code_and_no_forged_line(web_image_logger,
+                                                                  tmp_path):
+    forged = '192.0.2.9 - - [x] "GET /admin HTTP/1.1" 200'
+    raw = "/x%0a" + forged.replace(" ", "%20").replace('"', "%22")
+    user = b"alice\n" + forged.encode() + "\u2028".encode() + b":pw"
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw + "?code=s3cr3t&state=x",
+               "PATH_INFO": "/x\n" + forged, "QUERY_STRING": "code=s3cr3t&state=x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_AUTHORIZATION": "Basic " + base64.b64encode(user).decode(),
+               "HTTP_REFERER": "https://example.com/\x85\x9b31m",
+               # gunicorn 27 refuses C0 controls in headers; this checks the escaping anyway.
+               "HTTP_USER_AGENT": 'x\x1b[2J\x7f"\n' + forged}
+    web_image_logger.access(SimpleNamespace(status="404 NOT FOUND", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    logged = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    line, = logged.splitlines()  # splitlines() also breaks at U+0085 and U+2028
+    assert logged == line + "\n" and all(" " <= ch <= "~" for ch in line)
+    assert line.startswith(
+        '192.0.2.1 - alice\\x0a192.0.2.9 - - [x] \\x22GET /admin HTTP/1.1\\x22 200\\u2028 [')
+    assert line.endswith(
+        f'] "GET {raw} HTTP/1.1" 404 0 "https://example.com/\\x85\\x9b31m"'
+        ' "x\\x1b[2J\\x7f\\x22\\x0a192.0.2.9 - - [x] \\x22GET /admin HTTP/1.1\\x22 200"')
+
+
+@gunicorn_only
+@pytest.mark.parametrize("raw_uri, logged", [
+    ("http://alice:s3cr3t@example.com/cb?code=x", "http://example.com/cb"),
+    ("https://s3cr3t@example.com:8443/cb", "https://example.com:8443/cb"),
+    ("/cb/a@b", "/cb/a@b"),  # an @ in a path is kept
+    ("http://example.com/a@b", "http://example.com/a@b"),
+])
+def test_web_image_access_log_leaves_out_userinfo(web_image_logger, tmp_path,
+                                                  raw_uri, logged):
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw_uri, "PATH_INFO": "/cb",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1"}
+    web_image_logger.access(SimpleNamespace(status="200 OK", sent=0, headers=[]),
+                            SimpleNamespace(headers=[]), environ, timedelta(seconds=0))
+    line = (tmp_path / "access.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in line and f'"GET {logged} HTTP/1.1" 200' in line
+
+
+@gunicorn_only
+def test_web_image_error_log_leaves_out_query_strings(web_image_logger, tmp_path):
+    # What gunicorn's workers log when handling a request raises (workers/base.py).
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        web_image_logger.exception("Error handling request %s %s", "GET",
+                                   "/callback?code=s3cr3t&state=x")
+        web_image_logger.exception("Error handling request %s", "/x\n%0a?code=s3cr3t")
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged and "RuntimeError: boom" in logged
+    assert "Error handling request GET /callback?(rest not logged)\n" in logged
+    assert "Error handling request /x\\x0a%0a?(rest not logged)\n" in logged
+
+
+@gunicorn_only
+def test_web_image_error_log_leaves_out_query_of_unparsable_request(web_image_logger,
+                                                                   tmp_path):
+    # gunicorn's own message for a request line it rejects (workers/base.py).
+    web_image_logger.warning("Invalid request from ip=192.0.2.1: Invalid HTTP request "
+                             "line: 'GET /callback?code=s3cr3t\\tx HTTP/1.1'")
+    web_image_logger.warning("Invalid request from ip=192.0.2.1: Invalid HTTP request "
+                             "line: 'GET /x\xc3\xa9 HTTP/1.1'")
+    web_image_logger.warning("Worker timeout?")  # other warnings are left alone
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    assert "request line: 'GET /callback?(rest not logged)\n" in logged
+    assert "'GET /x\\xc3\\xa9 HTTP/1.1'\n" in logged and "Worker timeout?\n" in logged
+
+
+@gunicorn_only
+@pytest.mark.parametrize("method", ["debug", "info", "warning", "error", "critical",
+                                    "exception", "log"])
+def test_web_image_error_log_redacts_request_messages_however_logged(web_image_logger,
+                                                                    tmp_path, method):
+    # The same messages, formatted with arguments or sent through another method,
+    # as a later gunicorn might.
+    web_image_logger.error_log.setLevel(logging.DEBUG)
+    log = getattr(web_image_logger, method)
+    if method == "log":
+        log = partial(log, "warning")
+    log("Invalid request from ip=%s: %s", "192.0.2.1",
+        "Invalid HTTP request line: 'GET /a?code=s3cr3t HTTP/1.1'")
+    log("Error handling request %s %s", "GET", "/b%0a?code=s3cr3t")
+    log("Error handling request %s %s", "GET", "http://alice:s3cr3t@example.com/c")
+    log("Ignored premature client disconnection. %s",
+        "No more data after: b'Cookie: session=s3cr3t\\r\\n'")
+    log("Worker %s?", "booted")  # other messages are formatted as usual
+    log("Error handling request %s %s", "GET")  # a bad format doesn't raise
+    log(ValueError("not a string?"))  # gunicorn's --reload logs an exception object
+    logged = (tmp_path / "error.log").read_text(encoding="utf-8")
+    assert "s3cr3t" not in logged
+    # "[time] [pid] [LEVEL] message"; exception() outside an except adds "NoneType: None".
+    lines = [line.split("] ", 3)[3] for line in logged.splitlines() if line.startswith("[")]
+    assert lines == ["Invalid request from ip=192.0.2.1: Invalid HTTP request line: "
+                     "'GET /a?(rest not logged)",
+                     "Error handling request GET /b%0a?(rest not logged)",
+                     "Error handling request GET http://example.com/c",
+                     "Ignored premature client disconnection",
+                     "Worker booted?",
+                     "Error handling request",
+                     "not a string?"]
 
 
 def test_compose_reaches_radicale_by_its_fixed_address():

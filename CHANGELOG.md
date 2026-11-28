@@ -142,3 +142,13 @@ All notable changes to this project are documented here. The format follows
 - Once a user has 50 active app passwords, creating another asks them to revoke one
   first. Before, one signed-in session could add any number of them to the shared
   database. Users who already have more keep them.
+- The web image's logs no longer record query strings. Gunicorn's default access log
+  line includes the full request line, so every sign-in wrote the OIDC authorization
+  code from `/callback?code=...` to the container log, as did its error log messages
+  for a request it couldn't parse or that failed. Request targets are still logged in
+  the access log, as the client sent them (percent-encoded) but without a
+  `user:password@`, and everything but printable ASCII, `"` and `\` in every field is
+  escaped, so a request can't add lines to the access log either. Anyone who keeps
+  old web container logs can delete them; the codes are single-use, short-lived and
+  useless without the PKCE verifier, which is kept in the user's signed session
+  cookie and not in the log, but they shouldn't be kept.

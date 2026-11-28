@@ -35,5 +35,16 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD wget -qO- http://127.0.0.1:8000/healthz || exit 1
 # X-Forwarded-* from the reverse proxy is handled by ProxyFix inside the app.
+# The access log has the request target without its query string (%(U)s, not
+# the default's request line): the sign-in callback's query holds the OIDC
+# authorization code. AccessLogger makes %(U)s the target as sent, still
+# percent-encoded and without a user:password@, escapes all but printable ASCII
+# in every field, so a request can't write a newline into the access log, and
+# leaves the query out of gunicorn's error log messages that quote a request.
+# (With a --logger-class, gunicorn no longer switches to its statsd logger by
+# itself when --statsd-host is set.)
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", \
-     "--access-logfile", "-", "radicale_oauth_webview.web:create_app()"]
+     "--access-logfile", "-", \
+     "--logger-class", "radicale_oauth_webview.web.accesslog.AccessLogger", \
+     "--access-logformat", "%(h)s %(l)s %(u)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(f)s\" \"%(a)s\"", \
+     "radicale_oauth_webview.web:create_app()"]
