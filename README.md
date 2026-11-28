@@ -242,7 +242,16 @@ config options. To use the plugin in an existing Radicale install:
 [auth]
 type = radicale_oauth_webview.auth
 lc_username = True
+delay = 0
 ```
+
+`delay = 0` turns off Radicale's pause after a failed login, a request without
+credentials or a refused one. App passwords and the service credential (made from a
+random secret) are too long to guess, so the pause protects nothing here, and each
+paused request holds one of `[server] max_connections` for 0.5 to 1.5 times `delay`
+seconds. About `max_connections` / `delay` failing requests a second (10 with 20
+connections and a delay of 2, within the Traefik example's rate limit) leave no connection
+for anyone else.
 
 ## Admin CLI
 

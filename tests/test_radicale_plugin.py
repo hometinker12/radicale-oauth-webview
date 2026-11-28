@@ -96,3 +96,46 @@ def test_plugin_refuses_invalid_username_itself(radicale_server):
     auth = Auth(config.load())
     assert auth._login("alice", service.service_password(secret, "alice")) == "alice"
     assert auth._login("alice\n", service.service_password(secret, "alice\n")) == ""
+
+
+def test_reference_config_answers_failed_logins_at_once(radicale_server, tmp_path):
+    """A failed login mustn't hold one of Radicale's few connections for seconds."""
+    import base64
+    import io
+    import time
+    from pathlib import Path
+
+    import radicale
+    from radicale import config
+
+    path = Path(__file__).resolve().parent.parent / "config" / "radicale" / "config"
+    configuration = config.load([(str(path), False)])
+    # Under pytest Radicale pauses for exactly `delay`, so a small one would slip under the
+    # timing check below; check the value itself too.
+    assert configuration.get("auth", "delay") == 0
+    configuration.update({"storage": {"filesystem_folder": str(tmp_path / "collections")},
+                          "logging": {"level": "warning"}}, "test", privileged=True)
+    app = radicale.Application(configuration)
+
+    def request(authorization):
+        environ = {"REQUEST_METHOD": "PROPFIND", "PATH_INFO": "/alice/", "SCRIPT_NAME": "",
+                   "SERVER_NAME": "x", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1",
+                   "REMOTE_ADDR": "192.0.2.1", "wsgi.url_scheme": "http",
+                   "wsgi.errors": io.StringIO(), "wsgi.input": io.BytesIO(b""),
+                   "CONTENT_LENGTH": "0", "HTTP_DEPTH": "0"}
+        if authorization:
+            environ["HTTP_AUTHORIZATION"] = authorization
+        status = {}
+        start = time.monotonic()
+        b"".join(app(environ, lambda s, h: status.setdefault("code", int(s.split()[0]))))
+        return status["code"], time.monotonic() - start
+
+    _, pw = radicale_server["store"].create("alice", "Phone")
+    # A new Application starts with no constant-time padding, so this sees only `delay`.
+    wrong = "Basic " + base64.b64encode(b"alice:wrong-password").decode()
+    for authorization in (wrong, None):  # a wrong password, and no credentials at all
+        code, seconds = request(authorization)
+        assert code == 401
+        assert seconds < 0.5
+    right = "Basic " + base64.b64encode(f"alice:{pw}".encode()).decode()
+    assert request(right)[0] == 207  # the shipped config still signs devices in

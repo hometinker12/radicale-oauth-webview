@@ -120,3 +120,10 @@ All notable changes to this project are documented here. The format follows
   with a new random one, for example from
   `head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | cut -c1-48` as `init.sh` does;
   everyone is signed out once.
+- The reference `config/radicale/config` sets `delay = 0` instead of 2. Radicale held
+  each failed login, request without credentials and refused request for 1 to 3
+  seconds, so about 10 such requests a second from one address, within the README's
+  example rate limit, used up all 20 connections, and every device's sync waited or
+  failed. App passwords and the service credential are too long to guess, so the pause
+  protected nothing. Existing installs with their own copy of the file can make the
+  same change.

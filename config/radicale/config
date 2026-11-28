@@ -11,7 +11,13 @@ timeout = 15
 type = radicale_oauth_webview.auth
 # Portal stores lowercase usernames; this makes "Alice" and "alice" the same login.
 lc_username = True
-delay = 2
+# No extra pause after a failed login, a request without credentials or a refused one.
+# App passwords and the service credential (from a random secret) are too long to
+# guess, so slowing guesses gains nothing. A non-zero delay holds one of the
+# max_connections above for about delay seconds per such request, so about
+# max_connections / delay of them a second fill them all. (Radicale still pads each
+# failed login the plugin checks to the slowest one since it started.)
+delay = 0
 
 [rights]
 type = owner_only
