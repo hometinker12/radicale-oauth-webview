@@ -63,10 +63,37 @@ Month view on a phone:
   digests (a slow hash adds nothing at that entropy and would make every sync request
   expensive), bound to one username, revocable per device.
 - **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
-  computed per request, never stored or sent to a browser, valid only for that user. In
-  `compose.yaml` the web app sends it to Radicale's fixed address on the internal network,
-  not to a name that another container could answer to. Radicale's `owner_only` rights
-  still apply.
+  computed per request, never stored or sent to a browser; each credential is valid only
+  for its one user. In `compose.yaml` the web app sends it to Radicale's fixed address on
+  the internal network, not to a name that another container could answer to. Radicale's
+  `owner_only` rights still apply, but they don't limit someone who has the secret.
+- **The service secret is a master key**: Radicale accepts the service credential from
+  any client that reaches it, including through the reverse proxy that serves the DAV
+  URL. Whoever has `RADICALE_APPPASS_SERVICE_SECRET` can therefore read, change and
+  delete every user's calendars and contacts, and create them under any valid username,
+  including people who haven't signed in yet. Besides `shared.env` (which `init.sh`
+  leaves at mode 600) and its backups, anyone who can use Docker on the host
+  (`docker inspect`) or run code in either container can read it. If it may have leaked:
+  1. Delete `shared.env` and run `sh scripts/init.sh` to generate a new one, or put a new
+     value of 32+ random characters in it, for example from
+     `head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | cut -c1-48`.
+  2. Run `docker compose up -d --force-recreate`. Rotating this secret on its own doesn't
+     affect web sessions or app passwords.
+  3. Rotating doesn't undo what was already done with it. Compare `data/collections` (as
+     root or uid 1000) with a backup from before the secret could have leaked (one kept
+     off the host, if step 4 applies), look for users you don't know, restore if
+     needed, and don't restore the old `shared.env`.
+  4. If it leaked through Docker access or code running in a container, more than this
+     secret is exposed, so do this instead of step 2. Code in Radicale's container sees
+     app passwords as devices send them, and both containers can write to the app
+     password database, so nothing in it can be trusted. Run `docker compose down`,
+     rotate the secrets in `web.env` too (`WEB_SECRET_KEY`, 32+ characters made as in
+     step 1, and the OIDC client secret at the identity provider, if you use one), move
+     `data/apppass/apppass.db*` out of `data/` (as root or uid 1000) and never restore
+     them, and run `docker compose up -d`. A new, empty database is created: every app
+     password and web session ends, display settings are reset, and users create new
+     app passwords. Docker access on the host amounts to root on it, so treat the host,
+     and any backups kept on it, as compromised.
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST
   (a POST without a signed-in session is refused before its body is read); request bodies
@@ -203,7 +230,7 @@ If a client is given the web address instead, `/.well-known/caldav` there redire
 
 | Variable | Description |
 | --- | --- |
-| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user. |
+| `RADICALE_APPPASS_SERVICE_SECRET` | 32+ characters; lets the web app act as the signed-in user. Anyone who has it can act as any user in Radicale (see [Security model](#security-model)). |
 
 ### Radicale
 
