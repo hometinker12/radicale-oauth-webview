@@ -49,6 +49,24 @@ All notable changes to this project are documented here. The format follows
   signed-in session, it refuses bodies over 64 KiB with a 413, and chunked bodies,
   which browsers don't send for forms, with a 411. Before, any anonymous client could
   make it read and parse a form of any size.
+- **Breaking:** the reference `compose.yaml` gives Radicale a fixed address,
+  `10.231.53.2`, on the internal `backend` network (subnet `10.231.53.0/28`), and the
+  web app reaches it there instead of by the name `radicale`. Any container on the
+  shared proxy network could answer to that name (for example a service called
+  `radicale` in another Compose project) and be sent the web app's per-user Radicale
+  credentials. If you changed `compose.yaml`, merge this in; if the subnet is taken on
+  your host, pick another subnet and change the `ip_range` and Radicale's address to
+  match, keeping the address outside the `ip_range` and the same in both places; if they
+  differ, the web app sends the credentials to whatever answers at that address. If
+  `docker compose up` fails with an error about the network or Radicale's IP address,
+  run `docker compose down` first. If another container had the name or alias `radicale`
+  on the proxy network, or you can't rule that out, move it off that network or rename
+  it, then change `RADICALE_APPPASS_SERVICE_SECRET` in `shared.env` to a new random
+  value (`scripts/init.sh` shows how to generate one) and recreate both containers with
+  `docker compose up -d` (a restart keeps the old value). Until then, the credentials it
+  was sent stay valid, and with them it could read and change those users' calendars and
+  contacts; check them against a backup. Changes those users saved in the web app
+  meanwhile may have gone to it and be missing.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

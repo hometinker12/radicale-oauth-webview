@@ -63,8 +63,10 @@ Month view on a phone:
   digests (a slow hash adds nothing at that entropy and would make every sync request
   expensive), bound to one username, revocable per device.
 - **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
-  computed per request, never stored or sent to a browser, valid only for that user.
-  Radicale's `owner_only` rights still apply.
+  computed per request, never stored or sent to a browser, valid only for that user. In
+  `compose.yaml` the web app sends it to Radicale's fixed address on the internal network,
+  not to a name that another container could answer to. Radicale's `owner_only` rights
+  still apply.
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST
   (a POST without a signed-in session is refused before its body is read); request bodies
@@ -110,6 +112,12 @@ and an OIDC provider.
    `RADICALE_URL`. See [Configuration](#configuration).
 5. **Network**: both containers join an external Docker network named `proxy` (override with
    `PROXY_NETWORK` in `.env`, see `.env.example`). It must be the network your proxy is on.
+   Every container on it must be trusted: any of them can take the `rowv-*` names your proxy
+   uses. The web app reaches Radicale over the internal `backend` network at a fixed
+   address, `10.231.53.2`, not by name; if `10.231.53.0/28` is taken on your host, change
+   the subnet, its `ip_range` and Radicale's address in `compose.yaml`. Keep Radicale's
+   address outside the `ip_range`, and the same in both places it appears: if they differ,
+   the web app sends users' Radicale credentials to whatever answers at that address.
 6. **Start**: `docker compose up -d --build`
 7. **Route** two hostnames through your proxy (below), open `https://calendar.example.com`,
    sign in, create a calendar in **Settings**, then an app password for each device.
@@ -186,7 +194,7 @@ If a client is given the web address instead, `/.well-known/caldav` there redire
 | `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
 | `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
 | `RADICALE_URL` | | Public DAV URL shown for device setup and used by the `/.well-known` redirect. |
-| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale (set in `compose.yaml`). |
+| `RADICALE_INTERNAL_URL` | `http://radicale:5232` | How the web app reaches Radicale. `compose.yaml` sets it to Radicale's fixed address on the internal network; any other value is only safe if no untrusted container shares a network with the web app. |
 | `DEFAULT_TIMEZONE` | `UTC` | Until a user picks one in Settings. |
 | `SITE_NAME` | `Radicale` | Header and tab title. |
 | `WEB_INSECURE_COOKIES` | `false` | Allow cookies over plain HTTP. Local testing only. |

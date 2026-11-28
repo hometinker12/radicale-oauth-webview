@@ -1,13 +1,17 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import io
+import ipaddress
 import re
 import sqlite3
 import time
 from datetime import date
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import requests
+import yaml
 from flask import Request
 from werkzeug.test import EnvironBuilder, run_wsgi_app
 
@@ -302,6 +306,60 @@ def test_chunked_post_is_refused(app):
     page = b"".join(app_iter)
     assert status.startswith("411") and b"in a way this site doesn&#39;t accept" in page
     assert app.test_store.list("alice") == []
+
+
+def test_compose_reaches_radicale_by_its_fixed_address():
+    # A name on the shared proxy network could be answered by another container,
+    # which would then receive the web app's per-user Radicale credentials.
+    compose = yaml.safe_load((Path(__file__).parent.parent / "compose.yaml").read_text(encoding="utf-8"))
+    web_service, radicale = compose["services"]["web"], compose["services"]["radicale"]
+    env = web_service["environment"]
+    if isinstance(env, list):
+        env = dict(item.partition("=")[::2] for item in env)
+    url = urlsplit(env["RADICALE_INTERNAL_URL"])
+    host = ipaddress.ip_address(url.hostname)  # an address, not a name
+    assert (url.scheme, url.port, url.username) == ("http", 5232, None)
+    backend = compose["networks"]["backend"]
+    # Compose creates this network for the project, internal, with this subnet, as a
+    # new bridge (driver_opts could attach it to an existing one) with IPv4 only.
+    assert backend["internal"] is True
+    assert set(backend) <= {"internal", "driver", "ipam", "labels"}
+    assert backend.get("driver", "bridge") == "bridge"
+    ipam = backend["ipam"]
+    assert ipam.get("driver", "default") == "default"  # it honours ip_range
+    assert set(ipam) <= {"driver", "config"}
+    [pool] = ipam["config"]
+    subnet = ipaddress.ip_network(pool["subnet"])
+    dynamic = ipaddress.ip_network(pool["ip_range"])
+    # No gateway or aux_addresses: stricter than needed (one on Radicale's address
+    # only stops it starting), but it keeps the gateway check below simple.
+    assert set(pool) == {"subnet", "ip_range"}
+    fixed = ipaddress.ip_address(radicale["networks"]["backend"]["ipv4_address"])
+    assert host == fixed and fixed in subnet and fixed not in dynamic
+    # Depending on the Docker version, the gateway takes the subnet's first host or
+    # the ip_range's first address (the ip_range check above excludes that one).
+    assert fixed not in (subnet.network_address, subnet.network_address + 1,
+                         subnet.broadcast_address)
+    assert dynamic.subnet_of(subnet)
+    assert "backend" in web_service["networks"]
+    # No other service in the file is given Radicale's address: none is pulled in
+    # from another file, shares another network namespace, or claims the address on
+    # any network. (What a container can do on the bridge with NET_ADMIN or NET_RAW
+    # is up to its capabilities, and compose.override.yaml or COMPOSE_FILE can add
+    # services; neither is checked here.)
+    assert "include" not in compose
+    for name, other in compose["services"].items():
+        if name == "radicale":
+            continue
+        assert "extends" not in other, name
+        assert other.get("network_mode", "bridge") in ("bridge", "default", "none"), name
+        networks = other.get("networks") or {}
+        for entry in (networks.values() if isinstance(networks, dict) else ()):
+            entry = entry or {}
+            for claimed in [entry.get("ipv4_address"), *entry.get("link_local_ips", [])]:
+                if claimed is not None:
+                    claimed = ipaddress.ip_address(claimed)
+                    assert fixed not in (claimed, getattr(claimed, "ipv4_mapped", None)), name
 
 
 def test_csrf_required_on_every_post(app):

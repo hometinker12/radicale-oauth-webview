@@ -27,6 +27,10 @@ services:
       - ./data/apppass:/var/lib/radicale/apppass
     networks:
       backend:
+        # A fixed address, so the web app never asks DNS for Radicale: any
+        # container on the shared proxy network could answer to a name and
+        # be sent the web app's per-user Radicale credentials.
+        ipv4_address: 10.231.53.2
       proxy:
         aliases: [rowv-radicale]
     # No "ports:" on purpose: only the reverse proxy should reach it.
@@ -40,7 +44,7 @@ services:
       dockerfile: docker/web.Dockerfile
     env_file: [shared.env, web.env]
     environment:
-      RADICALE_INTERNAL_URL: http://radicale:5232
+      RADICALE_INTERNAL_URL: http://10.231.53.2:5232  # = radicale's ipv4_address
     volumes:
       - ./data/apppass:/data
     depends_on: [radicale]
@@ -52,6 +56,15 @@ services:
 networks:
   backend:
     internal: true
+    # If this subnet is taken on your host, change the subnet and ip_range
+    # here, and Radicale's address above (its ipv4_address and the web app's
+    # RADICALE_INTERNAL_URL), keeping it outside ip_range. If the two differ,
+    # the web app sends users' Radicale credentials to whatever answers at
+    # that address.
+    ipam:
+      config:
+        - subnet: 10.231.53.0/28
+          ip_range: 10.231.53.8/29  # dynamic addresses stay clear of Radicale's
   proxy:
     # The network your reverse proxy (e.g. Traefik) is attached to.
     name: ${PROXY_NETWORK:-proxy}

@@ -12,7 +12,8 @@ Configuration (environment variables):
   OIDC_ALLOWED_GROUPS              comma-separated; if set, user must be in one
   OIDC_SCOPES                      default: "openid profile email"
   LOWERCASE_USERNAMES              default: true (pair with Radicale lc_username = True)
-  RADICALE_INTERNAL_URL            default: http://radicale:5232
+  RADICALE_INTERNAL_URL            default: http://radicale:5232 (compose.yaml sets
+                                   Radicale's fixed internal address)
   RADICALE_URL                     public DAV URL shown for DAVx5 setup
   DEFAULT_TIMEZONE                 default: UTC
   RADICALE_APPPASS_DB              SQLite path shared with the Radicale plugin

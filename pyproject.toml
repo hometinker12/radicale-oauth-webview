@@ -31,7 +31,7 @@ web = [
     "defusedxml>=0.7",
     "tzdata",
 ]
-test = ["pytest>=8", "radicale>=3.5", "radicale-oauth-webview[web]"]
+test = ["pytest>=8", "pyyaml>=6", "radicale>=3.5", "radicale-oauth-webview[web]"]
 
 [project.urls]
 Source = "https://github.com/hometinker12/radicale-oauth-webview"
