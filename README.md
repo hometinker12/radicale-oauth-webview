@@ -104,9 +104,13 @@ Month view on a phone:
   CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
-  at the end. Whoever holds that value at the
-  identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its
-  calendars and address books, and the right to create and revoke its app passwords.
+  at the end. `+` is allowed (as in `alice+work@example.com`) because Radicale's
+  default, `minimal`, for `validate_user_value` and `validate_path_value` in `[server]`
+  accepts it. Setting either to `strict` refuses `+`, and then a user whose name has
+  one can't use Radicale, from a device or through the web app. Whoever holds that
+  value at the identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the
+  account here: its calendars and address books, and the right to create and revoke
+  its app passwords.
   With `LOWERCASE_USERNAMES=true` (the default), values that differ only in case
   (`Alice`, `alice`) are the same account. So:
   - with the default `preferred_username`, don't let users change their own username at
