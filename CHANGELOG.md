@@ -28,6 +28,10 @@ All notable changes to this project are documented here. The format follows
   logins in your deployment.
 
 ### Fixed
+- An item's VTIMEZONE no longer decides what the same time zone name means in other
+  users' items, and the web app no longer keeps every time zone it has seen in memory.
+  icalendar cached the first definition of each TZID for the whole process; each item
+  is now parsed on its own.
 - The web image's access log records now carry only the fields the log format uses.
   Gunicorn passed every request header (the session Cookie, Authorization), the query
   string with the OIDC code and more as the record's arguments, and when a log handler

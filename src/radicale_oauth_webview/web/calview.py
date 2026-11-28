@@ -13,6 +13,7 @@ from typing import Iterable, Iterator, Optional, Union
 
 import dateutil.rrule
 import icalendar
+from icalendar.timezone import tzp
 import recurring_ical_events
 
 from radicale_oauth_webview.web.dav import Collection
@@ -100,8 +101,9 @@ def _guard_rrule() -> None:
     when they are built. Others may be inside a cached rule set: dateutil
     holds its lock while it extends the cache and doesn't release it if that
     raises, so raising there would hang the next use. icalendar builds such
-    rule sets for each VTIMEZONE it parses and keeps them for the whole
-    process, so work done by time zone rules is not bounded here.
+    rule sets for each VTIMEZONE it parses; they are rebuilt for every
+    parsed item and freed after it, but the work they do is still not
+    bounded here.
 
     Building rules is not checked: an item may have up to 20,000 RRULE lines
     (_check_rule_times), which takes about a second to build on a desktop.
@@ -196,9 +198,24 @@ def _local(value: When, tz: tzinfo) -> When:
     return value
 
 
+# icalendar caches each VTIMEZONE it parses by TZID, process-wide, and the first
+# definition of a name wins. Left alone, one user's item would decide what the
+# same TZID means in everyone else's items, and distinct TZIDs would grow the
+# cache without bound. So each item is parsed with an empty cache, which is
+# emptied again afterwards. The lock keeps two parses from clearing each
+# other's entries. use_default() also resets the provider to zoneinfo, so a
+# later tzp.use_pytz() elsewhere would be undone.
+_parse_lock = threading.Lock()
+
+
 def _parse(ics: str) -> Optional[icalendar.Calendar]:
     try:
-        return icalendar.Calendar.from_ical(ics)
+        with _parse_lock:
+            tzp.use_default()  # isolates this parse from earlier items
+            try:
+                return icalendar.Calendar.from_ical(ics)
+            finally:
+                tzp.use_default()  # frees this item's entries
     except Exception as e:  # malformed data from some client shouldn't break the page
         log.warning("skipping unparsable calendar item: %s", e)
         return None

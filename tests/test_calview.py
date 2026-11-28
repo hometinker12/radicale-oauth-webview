@@ -241,6 +241,34 @@ def test_custom_time_zone_is_used():
     assert e.start == datetime(2026, 11, 10, 6, 0, tzinfo=NY)  # 11:00 UTC
 
 
+def test_time_zone_definitions_are_not_shared_between_items():
+    def item(tzid, offset, extra=""):
+        tz = "\n".join(["BEGIN:VTIMEZONE", "TZID:" + tzid, "BEGIN:STANDARD",
+                        "DTSTART:19700101T000000", "TZOFFSETFROM:" + offset,
+                        "TZOFFSETTO:" + offset, "END:STANDARD", "END:VTIMEZONE"])
+        return ("tz.ics", ics(tz, vevent("t", "Zoned", f"DTSTART;TZID={tzid}:20261110T120000",
+                                                  extra=extra)))
+
+    def utc_hour(tzid, offset):
+        [e] = expand([item(tzid, offset)])
+        return e.start.astimezone(timezone.utc).hour
+
+    assert utc_hour("Shared Zone C", "+0300") == 9      # alice defines it first
+    assert utc_hour("Shared Zone C", "+0500") == 7      # bob's own definition applies
+    assert utc_hour("Europe/Berlin", "+0900") == 11     # IANA rules, not the item's
+    # A weekly series in the item's own zone expands, and shows in detail, with it.
+    weekly = item("Shared Zone C", "+0500", "RRULE:FREQ=WEEKLY")
+    events = expand([weekly])
+    assert len(events) > 3
+    assert {e.start.astimezone(timezone.utc).hour for e in events} == {7}
+    d = calview.event_detail(weekly[1], NY, events[1].start.isoformat())
+    assert d.recurring and d.start == events[1].start
+    # And an item that only names the zone does not get alice's definition.
+    named = ("n.ics", ics(vevent("n", "Named", "DTSTART;TZID=Shared Zone C:20261110T120000")))
+    [e] = expand([named])
+    assert e.start == datetime(2026, 11, 10, 12, 0, tzinfo=NY)  # unknown zone: shown as local
+
+
 def test_folded_rule_lines_count_towards_rule_times(caplog):
     # Counted on the parsed rules, so they are read the way icalendar reads them.
     folded_line = f"RRULE:FREQ=YEARLY;{ALL_TIMES}"
