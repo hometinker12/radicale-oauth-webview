@@ -375,6 +375,17 @@ def test_csrf_required_on_every_post(app):
     assert c.get("/calendar").status_code == 200
 
 
+# "tök" is a different token of the same length; "toké" is the session's token
+# "tok" plus a non-ASCII letter, so a comparison that drops non-ASCII characters
+# would wrongly accept it.
+@pytest.mark.parametrize("token", ["tök", "toké"])
+def test_non_ascii_csrf_token_is_refused_not_an_error(app, token):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"label": "Phone", "csrf": token})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
+
+
 # -- collections ------------------------------------------------------------
 
 def test_create_edit_delete_collections(app):

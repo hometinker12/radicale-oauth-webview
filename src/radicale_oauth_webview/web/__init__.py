@@ -261,7 +261,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             if "Transfer-Encoding" in request.headers:
                 abort(411)
             sent = request.form.get("csrf", "")
-            if not hmac.compare_digest(sent, expected):
+            # Compare bytes: compare_digest raises TypeError for a non-ASCII str.
+            if not hmac.compare_digest(sent.encode(), expected.encode()):
                 abort(400, "Your session expired. Go back, reload the page and try again.")
 
     @app.context_processor

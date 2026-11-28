@@ -92,6 +92,8 @@ All notable changes to this project are documented here. The format follows
   access to another user's data. App passwords created for such a name stop working;
   find their ids with `radicale-apppass list` and revoke them with
   `radicale-apppass revoke <id>`.
+- A form sent with a CSRF token containing non-ASCII characters now gets the usual
+  "session expired" page (400) instead of an internal server error.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in
