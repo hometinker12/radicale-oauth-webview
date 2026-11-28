@@ -42,6 +42,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
 # Basic auth user name), escapes all but printable ASCII
 # in every field, so a request can't write a newline into the access log, and
 # leaves the query out of gunicorn's error log messages that quote a request.
+# The access log record's arguments hold only the atoms the format names, so a
+# failing log handler can't print a header or the query from them.
 # (With a --logger-class, gunicorn no longer switches to its statsd logger by
 # itself when --statsd-host is set.)
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", \

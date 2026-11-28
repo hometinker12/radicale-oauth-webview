@@ -668,6 +668,59 @@ def test_web_image_access_log_has_no_basic_auth_user(web_image_logger, tmp_path,
 
 
 @gunicorn_only
+def test_web_image_access_log_record_args_hold_only_the_logged_atoms(web_image_logger):
+    # When a handler fails, logging prints the record's args to stderr.
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    web_image_logger.access_log.addHandler(Capture())
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/callback?code=s3cr3t&state=x",
+               "PATH_INFO": "/callback", "QUERY_STRING": "code=s3cr3t&state=x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
+               "HTTP_USER_AGENT": "curl/8.0", "HTTP_COOKIE": "session=s3ssi0n"}
+    req = SimpleNamespace(headers=[("Cookie", "session=s3ssi0n"),
+                                   ("Authorization", "Bearer t0k3n")])
+    resp = SimpleNamespace(status="200 OK", sent=5, headers=[("Set-Cookie", "x=s3t")])
+    web_image_logger.access(resp, req, environ, timedelta(seconds=0))
+    record, = records
+    assert set(record.args) == {"h", "l", "u", "t", "m", "U", "H", "s", "b", "f", "a"}
+    shown = repr(dict(record.args))
+    for secret in ("s3cr3t", "s3ssi0n", "t0k3n", "s3t"):
+        assert secret not in shown
+    assert record.getMessage().endswith(
+        '"GET /callback HTTP/1.1" 200 5 "-" "curl/8.0"')
+
+
+@gunicorn_only
+def test_access_log_record_args_follow_header_atoms_of_any_case(web_image_logger,
+                                                                tmp_path):
+    # %%({cookie}i)s is a literal, not an atom; header atoms match case-insensitively.
+    web_image_logger.cfg.set(
+        "access_log_format",
+        "%({X-Forwarded-For}i)s %({X-Request-Id}o)s %(U)s %%({cookie}i)s")
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    web_image_logger.access_log.addHandler(Capture())
+    environ = {"REQUEST_METHOD": "GET", "RAW_URI": "/x", "PATH_INFO": "/x",
+               "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1"}
+    req = SimpleNamespace(headers=[("X-FORWARDED-for", "192.0.2.7"),
+                                   ("Cookie", "session=s3ssi0n")])
+    resp = SimpleNamespace(status="200 OK", sent=0, headers=[("x-request-ID", "r-1")])
+    web_image_logger.access(resp, req, environ, timedelta(seconds=0))
+    record, = records
+    assert set(record.args) == {"{x-forwarded-for}i", "{x-request-id}o", "U"}
+    assert "s3ssi0n" not in repr(dict(record.args))
+    assert record.getMessage() == "192.0.2.7 r-1 /x %({cookie}i)s"
+
+
+@gunicorn_only
 @pytest.mark.parametrize("raw_uri, logged", [
     ("http://alice:s3cr3t@example.com/cb?code=x", "http://example.com/cb"),
     ("https://s3cr3t@example.com:8443/cb", "https://example.com:8443/cb"),

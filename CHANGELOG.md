@@ -25,6 +25,10 @@ All notable changes to this project are documented here. The format follows
   logins in your deployment.
 
 ### Fixed
+- The web image's access log records now carry only the fields the log format uses.
+  Gunicorn passed every request header (the session Cookie, Authorization), the query
+  string with the OIDC code and more as the record's arguments, and when a log handler
+  failed, Python's `logging` printed them to stderr.
 - The web image's access log no longer records a user name from an `Authorization:
   Basic` header. Gunicorn logged everything before the first colon of the decoded
   header, so a client that sent a secret there, with or without a colon, got it

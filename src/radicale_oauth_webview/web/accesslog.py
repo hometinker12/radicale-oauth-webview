@@ -11,6 +11,12 @@ any ``user:password@`` of an absolute-form target, and escapes every
 character of every atom that isn't printable ASCII, and the double quote and
 the backslash, so an escape can't be faked either.
 
+Gunicorn's atoms also hold every request header (the Cookie with the session,
+Authorization), response and environ value, the query string and the request
+line, and gunicorn passes them all as the log record's arguments. When a log
+handler fails, ``logging`` prints the record's arguments to stderr. So only the
+atoms the access log format names are kept.
+
 ``%(u)s`` is always ``-``. Gunicorn fills it from the part of a decoded
 ``Authorization: Basic`` header before its first colon, so a client that
 sends a secret there, with or without a colon, would have it logged. The web
@@ -56,6 +62,15 @@ def without_query(uri: str) -> str:
     return _USERINFO.sub("", uri.split("?", 1)[0])
 
 
+_FORMAT_KEY = re.compile(r"%\(([^)]*)\)")
+
+
+def _format_keys(fmt: str) -> set[str]:
+    """The atom names ``%(name)s`` in ``fmt`` (not an escaped ``%%(name)s``); ``{header}i`` names lowercased."""
+    return {key.lower() if key.startswith("{") else key
+            for key in _FORMAT_KEY.findall(fmt.replace("%%", ""))}
+
+
 _CUT_AT_QUERY = ("Error handling request", "Invalid request from ip=")
 _TEXT_ONLY = ("Ignored premature client disconnection",)
 
@@ -93,7 +108,8 @@ class AccessLogger(Logger):
         atoms = super().atoms(resp, req, environ, request_time)
         atoms["u"] = "-"
         atoms["U"] = without_query(environ.get("RAW_URI") or "-")
-        return atoms
+        used = _format_keys(self.cfg.access_log_format)
+        return {key: value for key, value in atoms.items() if key in used}
 
     # Every error log method, so the messages above are caught whichever one
     # a gunicorn version logs them with.
