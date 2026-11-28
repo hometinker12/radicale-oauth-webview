@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -854,15 +854,95 @@ def test_compose_reaches_radicale_by_its_fixed_address():
                     assert fixed not in (claimed, getattr(claimed, "ipv4_mapped", None)), name
 
 
-def test_csrf_required_on_every_post(app):
+def _csrf_state(app):
+    """Everything a POST route of the app can change, for user alice."""
+    store = app.test_store
+    return {
+        "passwords": store.list("alice", include_revoked=True),
+        "settings": store.get_settings("alice"),
+        "session_key": store.session_key("alice"),
+        "collections": [(x.id, x.name, x.color) for x in dav_for(app).list_collections()],
+    }
+
+
+# Every POST route: the form fields of a valid request, and the part of the
+# state that request changes.
+CSRF_ROUTES = {
+    "/logout": ({}, "session_key"),
+    "/settings/collections": ({"kind": "calendar", "name": "Work", "color": "#00ff00"},
+                              "collections"),
+    "/settings/collections/<collection_id>": ({"name": "Renamed", "color": "#0000ff"},
+                                              "collections"),
+    "/settings/collections/<collection_id>/delete": ({"confirm_name": "Home"}, "collections"),
+    "/settings/app-passwords": ({"label": "Phone"}, "passwords"),
+    "/settings/app-passwords/<entry_id>/revoke": ({}, "passwords"),
+    "/settings/preferences": ({"timezone": "Asia/Tokyo", "week_start": "0", "clock": "24"},
+                              "settings"),
+}
+
+
+# Besides GET, HEAD and OPTIONS, the only verbs the app routes are POST and
+# PROPFIND on the two /.well-known redirects.
+OTHER_METHODS = {"/.well-known/caldav": {"PROPFIND"}, "/.well-known/carddav": {"PROPFIND"}}
+
+
+def test_csrf_routes_cover_every_post_route(app):
+    rules = list(app.url_map.iter_rules())
+    assert {r.rule for r in rules if "POST" in r.methods} == set(CSRF_ROUTES)
+    for r in rules:
+        if "POST" in r.methods:
+            assert r.methods <= {"POST", "OPTIONS"}, r.rule
+        else:
+            # A GET, PUT, PATCH or DELETE route would skip the POST-only check.
+            extra = r.methods - {"GET", "HEAD", "OPTIONS"}
+            assert extra <= OTHER_METHODS.get(r.rule, set()), r.rule
+
+
+def _post_as(c, url, form, encoding):
+    if encoding == "multipart":
+        return c.post(url, data=form, content_type="multipart/form-data")
+    if encoding == "text":
+        return c.post(url, data=urlencode(form), content_type="text/plain")
+    return c.post(url, data=form)
+
+
+# "to" and "tokk" share a prefix with the session's token "tok"; "TOK" differs
+# by case only.
+@pytest.mark.parametrize("rule", sorted(CSRF_ROUTES))
+def test_csrf_required_on_every_post(app, rule):
+    data, changed = CSRF_ROUTES[rule]
     c = signed_in(app)
-    assert c.post("/settings/collections", data={"kind": "calendar", "name": "x"}).status_code == 400
-    assert c.post("/settings/app-passwords", data={"label": "x", "csrf": "bad"}).status_code == 400
-    key = app.test_store.session_key("alice")
-    assert c.post("/logout").status_code == 400
-    # A sign-out without the token ends no session.
-    assert app.test_store.session_key("alice") == key
-    assert c.get("/calendar").status_code == 200
+    make_calendar(c, "Home")
+    entry, _ = app.test_store.create("alice", "Laptop")
+    home = dav_for(app).list_collections()[0]
+    url = rule.replace("<collection_id>", home.id).replace("<entry_id>", entry.id)
+    before = _csrf_state(app)
+
+    # The token goes missing, wrong or near-miss, in every body encoding, or
+    # sits in the query string, where only a form field counts.
+    attempts = [(url, form, token) for form, token in
+                [(dict(data), "missing")] + [({**data, "csrf": t}, t)
+                                             for t in ("bad", "to", "tokk", "TOK")]]
+    attempts.append((url + "?csrf=tok", dict(data), "query"))
+    for target, form, label in attempts:
+        for encoding in ("urlencoded", "multipart", "text"):
+            if label == "query" and encoding == "text":
+                continue
+            r = _post_as(c, target, form, encoding)
+            assert r.status_code == 400 and b"Your session expired" in r.data, (label, encoding)
+            assert _csrf_state(app) == before, (label, encoding)
+    with c.session_transaction() as s:
+        assert s["user"] == "alice"  # the refused requests ended nothing
+
+    # Reading the page behind a route must not change anything either.
+    c.get(url)
+    assert _csrf_state(app) == before
+
+    # Control: the same request with the right token does change the state.
+    r = c.post(url, data={**data, "csrf": "tok"})
+    assert r.status_code == (200 if rule == "/settings/app-passwords" else 302)
+    after = _csrf_state(app)
+    assert after[changed] != before[changed]
 
 
 # "tök" is a different token of the same length; "toké" is the session's token
