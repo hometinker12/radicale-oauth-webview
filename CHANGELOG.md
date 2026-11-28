@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The Radicale image no longer keeps a copy of the plugin sources in an image layer,
+  which makes the image slightly smaller.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

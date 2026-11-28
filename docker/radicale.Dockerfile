@@ -1,5 +1,14 @@
 # Official Radicale image plus the app-password auth plugin.
 #   docker build -f docker/radicale.Dockerfile -t radicale-oauth-webview-radicale .
+# RUN --mount below needs BuildKit, the default builder of docker build (Docker 23.0
+# and later), Compose v2 and buildx.
+
+# Only the files the package build needs. The final stage mounts this stage for one
+# RUN instead of copying it, so no image layer contains the sources.
+FROM scratch AS pkgsrc
+COPY pyproject.toml README.md LICENSE.md /
+COPY src /src
+
 # The base image is pinned by tag and digest, so builds are reproducible and
 # Dependabot can update the pin. To use another Radicale release, edit this line.
 FROM ghcr.io/kozea/radicale:3.9.2@sha256:c74545ef669a3166646ec13438a31b5d0bfff198d8ba7ecd214c0a5f40f03fb4
@@ -16,10 +25,10 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
       org.opencontainers.image.created="${CREATED}"
 
 USER root
-COPY pyproject.toml README.md LICENSE.md /src/
-COPY src /src/src
-RUN /app/bin/python -m pip install --no-cache-dir /src \
-    && rm -rf /src
+# The mount is writable so pip can build in place; BuildKit discards what is
+# written to it when the RUN ends.
+RUN --mount=type=bind,from=pkgsrc,target=/src,rw \
+    /app/bin/python -m pip install --no-cache-dir /src
 USER radicale
 
 ENV RADICALE_APPPASS_DB=/var/lib/radicale/apppass/apppass.db

@@ -372,7 +372,9 @@ Two images are built from this repo:
 | `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
 | `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
 
-Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. Each Dockerfile
+Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
+Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`
+since Docker 23.0, of Compose v2 and of buildx. Each Dockerfile
 pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
 Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
 Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
