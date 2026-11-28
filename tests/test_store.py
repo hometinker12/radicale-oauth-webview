@@ -1,5 +1,7 @@
+import io
 import re
 import sqlite3
+import sys
 import threading
 
 import pytest
@@ -227,6 +229,23 @@ def test_cli_create_escapes_the_label_it_prints(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "label:    Ph\\u200bone \\\\x1b\n" in out
     assert Store(db).list("alice")[0].label == "Ph\u200bone \\x1b"  # stored as typed
+
+
+# cp1252: output redirected to a file or pipe on Windows; ascii: PYTHONIOENCODING=ascii.
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+def test_cli_create_prints_the_password_when_the_console_cannot_encode_the_label(
+        tmp_path, monkeypatch, encoding):
+    db = str(tmp_path / "cli.db")
+    raw = io.BytesIO()
+    console = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    monkeypatch.setattr(sys, "stdout", console)
+    assert cli_main(["--db", db, "create", "alice", "Phone \U0001f4f1 é"]) == 0
+    console.flush()
+    out = raw.getvalue().decode(encoding)
+    pw = re.search(r"password: (\S+)", out).group(1)
+    assert Store(db).verify("alice", pw)
+    assert "label:    Phone \\U0001f4f1 " in out
+    assert Store(db).list("alice")[0].label == "Phone \U0001f4f1 é"
 
 
 def test_cli_revoke_user(tmp_path, capsys):

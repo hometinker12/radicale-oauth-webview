@@ -25,6 +25,11 @@ All notable changes to this project are documented here. The format follows
   from the start, instead of after a short window with the default permissions, and
   makes `data/` mode 700 (owned by uid 1000) rather than world-readable. To tighten an
   existing install, re-run `sh scripts/init.sh` (it is safe to re-run).
+- `radicale-apppass` no longer fails with a `UnicodeEncodeError` when a label contains
+  characters the output encoding can't represent (an emoji when output is redirected to
+  a file or pipe on Windows, where it is cp1252, or with `PYTHONIOENCODING=ascii`).
+  Such characters are printed as backslash escapes. Before, `create` stored the
+  password and then crashed before printing it, and it is shown only once.
 - A calendar item whose recurrence rule expands without end (for example
   `FREQ=SECONDLY`, or a rule that never matches) no longer ties up the web app's month
   and agenda pages. Expanding an item's recurrences is stopped after 2 seconds, and a

@@ -25,6 +25,14 @@ def _shown(text: str) -> str:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # A label the output encoding can't represent (an emoji when output is redirected
+    # on Windows, where it is cp1252, or with PYTHONIOENCODING=ascii) is printed as a
+    # backslash escape instead of raising. Without this, `create` would store the
+    # password and then fail before printing it, and it is shown only once.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
     parser = argparse.ArgumentParser(prog="radicale-apppass")
     parser.add_argument("--db", help="database path (default: $RADICALE_APPPASS_DB)")
     sub = parser.add_subparsers(dest="cmd", required=True)
