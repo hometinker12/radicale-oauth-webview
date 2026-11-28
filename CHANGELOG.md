@@ -12,7 +12,10 @@ All notable changes to this project are documented here. The format follows
 - Web app with OIDC sign-in (authorization code + PKCE), month and agenda views,
   event details, task lists, and settings for collections, app passwords and display
   preferences.
-- Admin CLI (`radicale-apppass`) to create, list and revoke app passwords.
+- Admin CLI (`radicale-apppass`) to create, list and revoke app passwords, and
+  `revoke-user` to revoke all of a user's app passwords and sign out their web
+  sessions. The README's *Removing a user* section explains offboarding: removing
+  someone at the identity provider alone doesn't stop their devices.
 - Docker images for Radicale (with the plugin) and the web app, plus a hardened
   Compose file.
 - License: GNU General Public License v3 or later, the same as Radicale (`LICENSE.md`).

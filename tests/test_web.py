@@ -1,14 +1,18 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import re
+import sqlite3
 import time
 from datetime import date
 
 import pytest
+import requests
 
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
 from radicale_oauth_webview.web.dav import DavClient, clean_color
 from radicale_oauth_webview import service, web
+from radicale_oauth_webview.cli import main as cli_main
+from radicale_oauth_webview.store import Store
 
 BASE_CFG = {
     "SECRET_KEY": "test",
@@ -159,6 +163,50 @@ def test_sign_out_ends_only_the_signed_in_users_sessions(app):
     assert app.test_store.session_key("alice") == alices
     assert alice.get("/calendar").status_code == 200
     assert app.test_store.session_key("bob") != bobs  # bob's sessions did end
+
+
+def test_revoke_user_ends_web_sessions_and_device_sync(app):
+    r = app.radicale
+    _, pw = app.test_store.create("alice", "Phone")
+    _, bobs = app.test_store.create("bob", "Phone")
+    alice, bob = signed_in(app), signed_in(app, "bob")
+
+    def propfind(user, password):
+        return requests.request("PROPFIND", f"{r['url']}/{user}/", auth=(user, password),
+                                headers={"Depth": "0"}, timeout=10).status_code
+
+    assert propfind("alice", pw) == 207
+    assert alice.get("/calendar").status_code == 200
+    assert cli_main(["--db", r["db"], "revoke-user", "alice"]) == 0
+    assert propfind("alice", pw) == 401
+    resp = alice.get("/calendar")
+    assert resp.status_code == 302 and resp.headers["Location"] == "/"
+    # bob keeps both.
+    assert propfind("bob", bobs) == 207
+    assert bob.get("/calendar").status_code == 200
+
+
+@pytest.mark.parametrize("meanwhile", ["revoke-user", "key row deleted"])
+def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch, meanwhile):
+    # The user is signed out everywhere between the request's session check and
+    # its insert, so only the route's re-check can revoke the new password.
+    c = signed_in(app)
+    create = Store.create
+
+    def end_sessions_then_create(self, username, label):
+        if meanwhile == "revoke-user":
+            assert cli_main(["--db", app.radicale["db"], "revoke-user", username]) == 0
+        else:  # an operator cleaning up by hand
+            db = sqlite3.connect(app.radicale["db"])
+            with db:
+                db.execute("DELETE FROM web_sessions WHERE username = ?", (username,))
+            db.close()
+        return create(self, username, label)
+
+    monkeypatch.setattr(Store, "create", end_sessions_then_create)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
 
 
 def test_signing_in_again_keeps_other_sessions(app, monkeypatch):

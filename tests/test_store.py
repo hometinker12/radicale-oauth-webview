@@ -94,3 +94,86 @@ def test_cli_roundtrip(tmp_path, capsys):
     assert cli_main(["--db", db, "revoke", entry_id]) == 0
     assert not Store(db).verify("alice", pw)
     assert cli_main(["--db", db, "revoke", entry_id]) == 1
+
+
+def test_cli_revoke_user(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, phone = store.create("alice", "Phone")
+    _, laptop = store.create("alice", "Laptop")
+    _, bobs = store.create("bob", "Phone")
+    alice_key = store.session_key("alice", create=True)
+    bob_key = store.session_key("bob", create=True)
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 2 app passwords; web sessions signed out" in capsys.readouterr().out
+    assert not store.verify("alice", phone) and not store.verify("alice", laptop)
+    assert store.session_key("alice") != alice_key
+    # bob is untouched.
+    assert store.verify("bob", bobs) and store.session_key("bob") == bob_key
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords" in capsys.readouterr().out
+    assert cli_main(["--db", db, "revoke-user", "bob"]) == 0
+    assert "revoked 1 app password;" in capsys.readouterr().out
+    assert not store.verify("bob", bobs)
+
+
+@pytest.mark.parametrize("username,code", [("Alice", 1), ("alcie", 1), ("../x", 2)])
+def test_cli_revoke_user_refuses_unknown_or_invalid_names(tmp_path, capsys, username, code):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, pw = store.create("alice", "Phone")
+    key = store.session_key("alice", create=True)
+    assert cli_main(["--db", db, "revoke-user", username]) == code
+    assert "error:" in capsys.readouterr().err
+    assert store.verify("alice", pw)
+    assert store.session_key("alice") == key
+    assert store.session_key(username) is None  # nothing stored for the bad name
+
+
+def test_cli_revoke_user_ends_sessions_before_revoking(tmp_path, monkeypatch):
+    # The other order would let a request that inserts after the revoke still
+    # see the old session key when it checks again.
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    store.create("alice", "Phone")
+    key = store.session_key("alice", create=True)
+    seen = []
+    revoke_all = Store.revoke_all
+
+    def spy(self, username):
+        seen.append(Store(db).session_key(username) != key)
+        return revoke_all(self, username)
+
+    monkeypatch.setattr(Store, "revoke_all", spy)
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert seen == [True]
+
+
+def test_cli_revoke_user_revokes_a_user_who_never_signed_in(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _, pw = store.create("alice", "Phone")  # as the CLI would; never signed in to the web
+    assert store.session_key("alice") is None
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 1 app password;" in capsys.readouterr().out
+    assert not store.verify("alice", pw)
+
+
+def test_cli_revoke_user_accepts_a_user_with_only_revoked_passwords(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    entry, _ = store.create("alice", "Phone")  # never signed in to the web app
+    store.revoke(entry.id)
+    revoked_at = store.list("alice", include_revoked=True)[0].revoked_at
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords" in capsys.readouterr().out
+    assert store.list("alice", include_revoked=True)[0].revoked_at == revoked_at
+
+
+def test_cli_revoke_user_signs_out_a_user_without_app_passwords(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    key = store.session_key("alice", create=True)  # signed in once, no devices
+    assert cli_main(["--db", db, "revoke-user", "alice"]) == 0
+    assert "revoked 0 app passwords; web sessions signed out" in capsys.readouterr().out
+    assert store.session_key("alice") != key

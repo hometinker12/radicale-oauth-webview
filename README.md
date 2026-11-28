@@ -17,7 +17,9 @@ phones ──app password───► reverse proxy ──► radicale   dav.exa
 
 **Why:** CalDAV/CardDAV clients only speak HTTP Basic auth, so they can't do an OAuth
 redirect or MFA. This project keeps your identity provider (Authentik, Keycloak, Authelia, …)
-in charge of who gets in, and gives each device its own random, revocable password.
+in charge of who signs in to the web app, and gives each device its own random, revocable
+password. Device passwords don't go through the identity provider, so removing someone there
+doesn't stop their devices; see [Removing a user](#removing-a-user).
 
 ## Features
 
@@ -28,7 +30,8 @@ in charge of who gets in, and gives each device its own random, revocable passwo
   create and revoke app passwords with "last synced" times; timezone, week start, 12/24-hour clock.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
-- **Admin CLI** for creating and revoking app passwords without the web app.
+- **Admin CLI** for creating and revoking app passwords without the web app, and for
+  removing a user's access.
 
 Event and task editing happens in your calendar apps; the web view is read-only for now.
 
@@ -210,9 +213,25 @@ lc_username = True
 docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
 docker compose exec radicale /app/bin/radicale-apppass list
 docker compose exec radicale /app/bin/radicale-apppass revoke <id>
+docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
 ```
 
 Use it to bootstrap, or as a break-glass when the identity provider is unavailable.
+
+## Removing a user
+
+1. Remove or disable the user at the identity provider, or take them out of the groups in
+   `OIDC_ALLOWED_GROUPS`. This only stops new sign-ins to the web app.
+2. Then run `docker compose exec radicale /app/bin/radicale-apppass revoke-user alice`, with
+   the username as the web app shows it (lowercase by default). It signs out their web
+   sessions and revokes all of their app passwords, so their devices stop syncing at once.
+   Without it, their devices keep syncing, and a web session that is already open lasts up
+   to 12 hours. Run it after step 1, or the user can sign in again and create new ones.
+3. Their calendars and address books stay in `data/collections/collection-root/alice/`.
+   Delete that directory to remove them (the files belong to uid 1000, so this may need
+   `sudo`). Their display settings, a web session key, and the revoked app password entries
+   (device names, dates and password digests) stay in `data/apppass/apppass.db`; no
+   command removes them. Don't give the name to someone else; see [Security model](#security-model).
 
 ## Backups
 

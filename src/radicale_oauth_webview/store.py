@@ -167,6 +167,13 @@ class Store:
         with self._conn() as c:
             return c.execute(query, params).rowcount == 1
 
+    def revoke_all(self, username: str) -> int:
+        """Revoke every active app password of the user; returns how many."""
+        with self._conn() as c:
+            return c.execute("UPDATE app_passwords SET revoked_at = ?"
+                             " WHERE username = ? AND revoked_at IS NULL",
+                             (int(time.time()), username)).rowcount
+
     def get_settings(self, username: str) -> UserSettings:
         with self._conn() as c:
             row = c.execute("SELECT * FROM user_settings WHERE username = ?",

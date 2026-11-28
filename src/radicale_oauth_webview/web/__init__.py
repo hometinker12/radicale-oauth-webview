@@ -520,6 +520,12 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             entry, password = store.create(user(), request.form.get("label", ""))
         except ValueError as e:
             abort(400, str(e))
+        current = store.session_key(user())
+        if current is None or not hmac.compare_digest(current.encode(), session["key"].encode()):
+            # Signed out everywhere (sign-out elsewhere, revoke-user, or the
+            # key removed) while this request ran.
+            store.revoke(entry.id)
+            abort(400, "Your session expired. Go back, reload the page and try again.")
         return render_template("created.html", nav="settings", entry=entry, password=password,
                                radicale_url=app.config["RADICALE_URL"])
 

@@ -1,11 +1,11 @@
-"""Admin CLI: radicale-apppass {create,list,revoke}."""
+"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user}."""
 
 import argparse
 import sys
 from datetime import datetime, timezone
 from typing import Optional
 
-from radicale_oauth_webview.store import Store
+from radicale_oauth_webview.store import Store, valid_username
 
 
 def _ts(value: Optional[int]) -> str:
@@ -29,6 +29,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p = sub.add_parser("revoke", help="revoke an app password by id")
     p.add_argument("id")
+
+    p = sub.add_parser("revoke-user", help="revoke all of a user's app passwords"
+                                           " and sign out their web sessions")
+    p.add_argument("username")
 
     args = parser.parse_args(argv)
     store = Store(args.db)
@@ -54,6 +58,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("error: no active app password with that id", file=sys.stderr)
             return 1
         print("revoked")
+    elif args.cmd == "revoke-user":
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        known = (store.list(args.username, include_revoked=True)
+                 or store.session_key(args.username) is not None)
+        if not known:
+            # Usernames are stored as signed in, lowercased by default.
+            print(f"error: {args.username} has no app passwords and has never signed in"
+                  " (check the spelling and case)", file=sys.stderr)
+            return 1
+        # Sessions first: a request that adds an app password checks the key
+        # again afterwards and revokes its own password if it changed.
+        store.end_sessions(args.username)
+        count = store.revoke_all(args.username)
+        print(f"revoked {count} app password{'' if count == 1 else 's'};"
+              " web sessions signed out")
     return 0
 
 
