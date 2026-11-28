@@ -42,6 +42,7 @@ from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
 MAX_COLLECTION_NAME = 80
+SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 _MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
@@ -50,6 +51,11 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def time_now() -> int:
+    """Seconds since the epoch; a function so tests can move the clock."""
+    return int(datetime.now(timezone.utc).timestamp())
 
 
 def _required(name: str) -> str:
@@ -160,7 +166,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_NAME="cal_session",
-        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        PERMANENT_SESSION_LIFETIME=SESSION_MAX_AGE,
     )
     # Trust one proxy hop (Traefik) for scheme/host so redirect URIs are https.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
@@ -214,6 +220,22 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         if coll is None:
             abort(404)
         return coll
+
+    @app.before_request
+    def end_old_sessions():
+        # Flask renews a permanent session's cookie on every request, so
+        # PERMANENT_SESSION_LIFETIME alone never ends an active session. End it
+        # SESSION_MAX_AGE after sign-in, so a user removed at the identity
+        # provider loses the web app within that time.
+        if "user" not in session:
+            return
+        since = session.get("since")
+        age = time_now() - since if isinstance(since, int) else None
+        if age is None or not 0 <= age < SESSION_MAX_AGE.total_seconds():
+            # Keep only Authlib's state, so a sign-in already under way
+            # can finish. Everything else, flashed messages too, goes.
+            for key in [k for k in session if not k.startswith("_state_")]:
+                del session[key]
 
     @app.before_request
     def csrf_protect():
@@ -317,6 +339,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         session.clear()
         session.permanent = True
         session["user"] = username
+        session["since"] = time_now()
         session["csrf"] = secrets.token_urlsafe(32)
         return redirect(url_for("calendar"))
 

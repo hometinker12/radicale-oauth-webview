@@ -64,7 +64,8 @@ Month view on a phone:
   Radicale's `owner_only` rights still apply.
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST;
-  `Secure`/`HttpOnly`/`SameSite=Lax` session cookie; strict CSP with no scripts;
+  `Secure`/`HttpOnly`/`SameSite=Lax` session cookie, signed out 12 hours after sign-in
+  however active (sign in again to continue); strict CSP with no scripts;
   `no-store` caching. Deleting a collection requires typing its name.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit. Whoever holds that value at the

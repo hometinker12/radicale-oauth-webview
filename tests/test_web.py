@@ -8,7 +8,7 @@ import pytest
 
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
 from radicale_oauth_webview.web.dav import DavClient, clean_color
-from radicale_oauth_webview import service
+from radicale_oauth_webview import service, web
 
 BASE_CFG = {
     "SECRET_KEY": "test",
@@ -43,6 +43,7 @@ def signed_in(app, user="alice"):
     c = app.test_client()
     with c.session_transaction() as s:
         s["user"] = user
+        s["since"] = int(time.time())
         s["csrf"] = "tok"
     return c
 
@@ -74,7 +75,57 @@ def test_callback_sets_session_and_lands_on_calendar(app, monkeypatch):
     assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
     with c.session_transaction() as s:
         assert s["user"] == "alice" and len(s["csrf"]) > 20
+        assert abs(s["since"] - time.time()) < 60
     assert c.get("/calendar").status_code == 200
+
+
+def test_session_ends_twelve_hours_after_sign_in_however_active(app, monkeypatch):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        start = s["since"]
+    for hours in (0, 4, 8, 11.9):  # every request renews the cookie...
+        monkeypatch.setattr(web, "time_now", lambda h=hours: start + int(h * 3600))
+        assert c.get("/calendar").status_code == 200
+    with c.session_transaction() as s:
+        s["_flashes"] = [("message", "Deleted Work.")]  # from the last request before
+    monkeypatch.setattr(web, "time_now", lambda: start + 12 * 3600)
+    r = c.get("/calendar")  # ...but not the time since sign-in
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
+    body = c.get("/").data
+    assert b"Sign in" in body and b"Deleted Work." not in body
+
+
+def test_first_request_after_session_end_can_be_a_post(app, monkeypatch):
+    # The ended session still holds a valid CSRF token; the POST must not run.
+    c = signed_in(app)
+    state = {"data": {"nonce": "n"}, "exp": time.time() + 3600}
+    with c.session_transaction() as s:
+        s["_state_oidc_abc"] = state  # Authlib's, for a sign-in already under way
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()) + 12 * 3600)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert app.test_store.list("alice") == []
+    with c.session_transaction() as s:
+        assert dict(s) == {"_state_oidc_abc": state}
+
+
+@pytest.mark.parametrize("since", ["missing", "a string", "a float", "in the future"])
+def test_session_without_a_valid_sign_in_time_is_ended(app, since):
+    c = signed_in(app)
+    with c.session_transaction() as s:
+        now = int(time.time())
+        if since == "missing":
+            del s["since"]
+        else:
+            # A recent float would pass the age check; only the type check ends it.
+            s["since"] = {"a string": str(now), "a float": now - 10.0,
+                          "in the future": now + 3600}.get(since, since)
+    r = c.get("/calendar")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with c.session_transaction() as s:
+        assert dict(s) == {}
 
 
 def test_callback_denies_unmapped_user(app, monkeypatch):

@@ -37,3 +37,8 @@ All notable changes to this project are documented here. The format follows
 - A username claim containing the Kelvin sign (U+212A), which lowercases to an ASCII
   `k`, is now refused at sign-in. With `LOWERCASE_USERNAMES=true` (the default) it was
   lowercased into an ASCII name, which could be another user's.
+- A web app session now ends 12 hours after sign-in. Before, each request renewed it,
+  so a session in regular use never ended, and a user removed at the identity
+  provider kept using the web app; now they lose it at most 12 hours after signing in
+  (their app passwords keep working). Sessions from before this change end at once, so
+  everyone signs in again after upgrading.
