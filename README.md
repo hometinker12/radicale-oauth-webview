@@ -66,6 +66,22 @@ Month view on a phone:
   names and unverified emails; optional group allow-list; CSRF token on every POST;
   `Secure`/`HttpOnly`/`SameSite=Lax` session cookie; strict CSP with no scripts;
   `no-store` caching. Deleting a collection requires typing its name.
+- **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
+  digits and `._@+-`, starting with a letter or digit. Whoever holds that value at the
+  identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its
+  calendars and address books, and the right to create and revoke its app passwords.
+  With `LOWERCASE_USERNAMES=true` (the default), values that differ only in case
+  (`Alice`, `alice`) are the same account. So:
+  - with the default `preferred_username`, don't let users change their own username at
+    the identity provider, also not indirectly (as with Keycloak's "Email as username"),
+    and don't allow two usernames that differ only in case;
+  - with `email` (the only claim checked against `email_verified`), make sure the identity provider keeps addresses unique (also ignoring
+    case) and sends `email_verified` as the boolean `true` only for an address the user
+    has proven they control, including after they change it;
+  - with any claim, make sure nobody else can get a name that is in use here, such as a
+    former user's or one created only with `radicale-apppass`. Don't reassign it
+    yourself, and make sure self-registration or a linked upstream provider can't claim
+    it. The new holder would get that account's data.
 - **Containers**: non-root, read-only root filesystem, all capabilities dropped,
   `no-new-privileges`, no published ports. Radicale's built-in web UI is disabled.
 - **If the identity provider is down**, phones keep syncing; only the web app is unavailable.
@@ -158,7 +174,7 @@ If a client is given the web address instead, `/.well-known/caldav` there redire
 | `OIDC_CLIENT_ID` | *required* | OIDC client ID. |
 | `OIDC_CLIENT_SECRET` | | Client secret (confidential clients). |
 | `OIDC_SCOPES` | `openid profile email` | Requested scopes. |
-| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username (`email` requires `email_verified`). |
+| `OIDC_USERNAME_CLAIM` | `preferred_username` | Claim used as the Radicale username (`email` requires `email_verified`). See [Security model](#security-model). |
 | `OIDC_ALLOWED_GROUPS` | | Comma-separated; if set, the user must be in one of them. |
 | `OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names. |
 | `LOWERCASE_USERNAMES` | `true` | Lowercase usernames (pair with Radicale `lc_username = True`). |
