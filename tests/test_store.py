@@ -72,7 +72,8 @@ def test_last_used_throttled(store, monkeypatch):
     assert store.list("alice")[0].last_used_at == now[0]
 
 
-@pytest.mark.parametrize("username", ["", "../etc", "a/b", "a b", ".hidden", "x" * 200])
+@pytest.mark.parametrize("username", ["", "../etc", "a/b", "a b", ".hidden", "x" * 200,
+                                      "alice\n", "alice\r\n", "\nalice"])
 def test_rejects_bad_usernames(store, username):
     with pytest.raises(ValueError):
         store.create(username, "Phone")

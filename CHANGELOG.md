@@ -85,6 +85,13 @@ All notable changes to this project are documented here. The format follows
   zone (for example 23:00 UTC on 31 December 9999, seen from a zone east of UTC) no
   longer makes the task list fail with an error; that task is skipped with a warning in
   the log.
+- A username ending in a newline (from the identity provider or the admin CLI) is now
+  refused like any other invalid name. Before, it passed the check. Radicale 3.7.2 and
+  later refuse such a login by default, so the web app showed an error page; older
+  Radicale, or `validate_user_value = strict`, served it as a separate user. It gave no
+  access to another user's data. App passwords created for such a name stop working;
+  find their ids with `radicale-apppass list` and revoke them with
+  `radicale-apppass revoke <id>`.
 - Signing out of the web app now ends the user's sessions in every browser. Before,
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in

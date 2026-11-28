@@ -674,6 +674,7 @@ def test_security_headers(app):
     # The Kelvin sign lowercases to an ASCII k.
     ({"preferred_username": "\u212aate"}, {}, None),
     ({"preferred_username": "Kate"}, {}, "kate"),
+    ({"preferred_username": "alice\n"}, {}, None),
 ])
 def test_username_from_claims(claims, cfg, expected):
     assert username_from_claims(claims, {**BASE_CFG, **cfg}) == expected

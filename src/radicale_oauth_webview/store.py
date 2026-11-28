@@ -30,7 +30,7 @@ GROUP_LEN = 4  # 24 symbols * log2(31) ~= 119 bits of entropy
 # Only write last_used_at when it is older than this (CalDAV sync is chatty).
 LAST_USED_RESOLUTION = 300
 
-USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 MAX_LABEL_LEN = 64
 
 SCHEMA = """
@@ -78,7 +78,8 @@ def generate_password() -> str:
 
 
 def valid_username(username: str) -> bool:
-    return bool(USERNAME_RE.match(username))
+    # fullmatch: with match() and "$", a trailing newline would pass.
+    return USERNAME_RE.fullmatch(username) is not None
 
 
 @dataclass(frozen=True)

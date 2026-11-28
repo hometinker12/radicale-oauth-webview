@@ -1,4 +1,4 @@
-"""The plugin running inside a real Radicale, over HTTP."""
+"""The plugin inside a real Radicale over HTTP, and its _login check called directly."""
 
 import requests
 
@@ -81,3 +81,18 @@ def test_dav_prefix_behind_proxy_and_plain_internally(radicale_server, tmp_path,
 def test_service_credential_disabled_without_secret(radicale_server, monkeypatch):
     # verify() with no secret configured must never succeed
     assert not service.verify(None, "alice", service.service_password("s" * 40, "alice"))
+
+
+def test_plugin_refuses_invalid_username_itself(radicale_server):
+    # Radicale 3.7.2+ refuses a login with control characters before the plugin
+    # runs by default, but older versions, and validate_user_value = strict for
+    # a trailing newline, pass it through, so the plugin must check too. The
+    # fixture provides the environment the plugin reads.
+    from radicale import config
+
+    from radicale_oauth_webview.auth import Auth
+
+    secret = radicale_server["secret"]
+    auth = Auth(config.load())
+    assert auth._login("alice", service.service_password(secret, "alice")) == "alice"
+    assert auth._login("alice\n", service.service_password(secret, "alice\n")) == ""
