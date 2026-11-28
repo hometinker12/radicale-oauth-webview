@@ -47,7 +47,7 @@ MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
-_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -425,7 +425,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def calendar():
         zone = tz()
         today = datetime.now(zone).date()
-        m = _MONTH_RE.match(request.args.get("month", ""))
+        m = _MONTH_RE.fullmatch(request.args.get("month", ""))
         year, month = (int(m.group(1)), int(m.group(2))) if m else (today.year, today.month)
         if not (1 <= month <= 12 and 1900 <= year <= 2200):
             year, month = today.year, today.month

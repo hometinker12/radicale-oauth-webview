@@ -827,6 +827,16 @@ def test_month_agenda_and_event_views(app):
     assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
 
 
+@pytest.mark.parametrize("month", ["2026-05\n", "\uff12\uff10\uff12\uff16-\uff10\uff15"])
+def test_calendar_month_param_must_match_exactly(app, month):
+    c = signed_in(app)
+    expected = c.get("/calendar?month=garbage").data
+    resp = c.get("/calendar", query_string={"month": month})
+    assert resp.status_code == 200
+    assert re.search(rb"<h1>([^<]*)</h1>", resp.data).group(1) == \
+        re.search(rb"<h1>([^<]*)</h1>", expected).group(1)
+
+
 @pytest.mark.parametrize("start", ["9999-12-01", "0001-01-01", "1899-12-31", "2201-01-01"])
 def test_agenda_start_outside_supported_years_shows_today(app, start):
     c = signed_in(app)
