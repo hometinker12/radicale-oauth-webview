@@ -16,6 +16,11 @@ All notable changes to this project are documented here. The format follows
 - Log lines about skipped calendar items and calendar server errors escape control
   characters in item names and error text, and cut error text at 200 characters, so a
   client can't forge or garble log lines or make them huge.
+- The agenda's `start` and the event page's `start` and `rid` links now accept only
+  the forms the app writes (`YYYY-MM-DD` with ASCII digits, and ISO date-times for
+  occurrences). Newer Pythons also read `20261127`, `2026-W48-5`, a `Z` suffix or
+  `T24:00:00` there while 3.10 did not; anything else now shows today or the event
+  itself, the same on Python 3.10 through 3.14.
 
 ## [0.1.0] - 2026-11-28
 

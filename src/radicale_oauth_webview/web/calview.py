@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar as pycal
 import logging
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -474,7 +475,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         # Show the clicked occurrence, keeping the event's duration. The value
         # comes from the URL; one that can't be shown falls back to the event.
         try:
-            occ = datetime.fromisoformat(occurrence)
+            occ = parse_link_time(occurrence)
             occ_start = occ.date() if all_day else _local(occ, tz)
             occ_end = occ_start + (end - start)
         except (ValueError, OverflowError):
@@ -490,7 +491,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
             occ_rid = None
             if rid:
                 try:
-                    r = datetime.fromisoformat(rid)
+                    r = parse_link_time(rid)
                     occ_rid = r.date() if all_day else _local(r, tz)
                 except (ValueError, OverflowError):
                     pass
@@ -535,6 +536,24 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
         location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
         recurring=recurring, url=_text(master, "URL"))
+
+
+# What isoformat() writes for a date or a datetime (naive ones too, which older links
+# carry), which is all the app puts in links. fromisoformat() reads more than that
+# and differs by version: 20261127, 2026-W48-5 and a "Z" suffix from 3.11, T24:00:00
+# and fractions of a second in the offset from 3.14. A value is checked against this
+# first, so 3.10 through 3.14 accept the same ones.
+_LINK_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{6})?"
+    r"([+-]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?)?)?")
+
+
+def parse_link_time(text: str) -> datetime:
+    """Read a date or datetime in the form isoformat() writes; ValueError otherwise."""
+    if not _LINK_TIME_RE.fullmatch(text):
+        raise ValueError(f"not a date or time the app writes: {text!r}")
+    return datetime.fromisoformat(text)
 
 
 def _rid_text(comp, tz: tzinfo) -> str:
