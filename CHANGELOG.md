@@ -108,3 +108,8 @@ All notable changes to this project are documented here. The format follows
   the session lived only in the cookie, so a copy of it kept working after sign-out.
   A browser whose own session has already ended can't sign out the others; sign in
   there again first.
+- When the ID token lacks the username claim, or the groups claim with
+  `OIDC_ALLOWED_GROUPS` set, and the web app asks the identity provider's UserInfo
+  endpoint for it, it now checks that the answer is about the same subject (`sub`) as
+  the ID token, as OpenID Connect requires, and refuses the sign-in otherwise. Before,
+  the UserInfo claims were merged in without checking the subject.

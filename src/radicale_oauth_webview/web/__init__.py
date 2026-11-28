@@ -367,11 +367,22 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         except MismatchingStateError:
             app.logger.warning("sign-in callback without a matching sign-in state")
             abort(400, "Sign-in didn't complete. Go back and sign in again.")
+        # Authlib puts the ID token's claims here once it has verified them, which
+        # it does when an ID token came back for an "openid" scope. (Without an ID
+        # token, a "userinfo" member of the token response passes through as is.)
         claims = dict(token.get("userinfo") or {})
         needs_more = (app.config["USERNAME_CLAIM"] not in claims or
                       (app.config["ALLOWED_GROUPS"] and app.config["GROUPS_CLAIM"] not in claims))
         if needs_more:
-            claims.update(oidc().userinfo(token=token))
+            info = oidc().userinfo(token=token)
+            # OIDC Core 5.3.2: a UserInfo response about anyone other than the
+            # ID token's subject must not be used.
+            if "userinfo" in token and (claims.get("sub") is None
+                                        or info.get("sub") != claims["sub"]):
+                app.logger.warning("UserInfo subject doesn't match the ID token's; sign-in refused")
+                abort(403, "Your sign-in couldn't be verified. Sign in again, and ask the "
+                           "administrator if it keeps happening.")
+            claims.update(info)
         username = username_from_claims(claims, app.config)
         if not username:
             abort(403, "Your account isn't allowed to use this calendar.")

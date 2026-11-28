@@ -300,6 +300,56 @@ def test_session_without_the_users_session_key_is_ended(app, key):
         assert dict(s) == {}
 
 
+@pytest.mark.parametrize("id_token, info, user", [
+    # The ID token lacks the username claim, so the UserInfo endpoint is asked.
+    ({"sub": "s-1"}, {"sub": "s-1", "preferred_username": "alice"}, "alice"),
+    ({"sub": "s-1"}, {"sub": "s-2", "preferred_username": "bob"}, None),  # someone else
+    ({"sub": "s-1"}, {"preferred_username": "bob"}, None),  # no subject
+    ({"sub": "s-1"}, {"sub": "S-1", "preferred_username": "bob"}, None),  # exact match only
+    ({}, {"preferred_username": "bob"}, None),  # no subject; Authlib refuses this today
+    ({}, {"sub": "s-1", "preferred_username": "bob"}, None),  # nor can UserInfo supply one
+    (None, {"preferred_username": "alice"}, "alice"),  # no ID token to check against
+])
+def test_callback_checks_userinfo_subject(app, monkeypatch, caplog, id_token, info, user):
+    token = {"access_token": "at"} if id_token is None else {"access_token": "at",
+                                                             "userinfo": id_token}
+    client = app.extensions["oidc_client"]
+    monkeypatch.setattr(client, "authorize_access_token", lambda: dict(token))
+    monkeypatch.setattr(client, "userinfo", lambda token: dict(info))
+    c = app.test_client()
+    r = c.get("/callback")
+    with c.session_transaction() as s:
+        assert s.get("user") == user
+    if user:
+        assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    else:
+        assert r.status_code == 403 and b"couldn&#39;t be verified" in r.data
+        assert "UserInfo subject doesn't match the ID token's" in caplog.text
+        assert app.test_store.session_key("bob") is None
+
+
+@pytest.mark.parametrize("sub, user", [("s-1", "alice"), ("s-2", None)])
+def test_callback_checks_userinfo_subject_when_asking_for_groups(app, monkeypatch, caplog,
+                                                                 sub, user):
+    # The ID token names the user but not their groups, so UserInfo is asked.
+    monkeypatch.setitem(app.config, "ALLOWED_GROUPS", {"cal"})
+    client = app.extensions["oidc_client"]
+    monkeypatch.setattr(client, "authorize_access_token", lambda: {
+        "access_token": "at", "userinfo": {"sub": "s-1", "preferred_username": "alice"}})
+    monkeypatch.setattr(client, "userinfo", lambda token: {
+        "sub": sub, "preferred_username": user or "bob", "groups": ["cal"]})
+    c = app.test_client()
+    r = c.get("/callback")
+    with c.session_transaction() as s:
+        assert s.get("user") == user
+    if user:
+        assert r.status_code == 302 and r.headers["Location"].endswith("/calendar")
+    else:
+        assert r.status_code == 403 and b"couldn&#39;t be verified" in r.data
+        assert "UserInfo subject doesn't match the ID token's" in caplog.text
+        assert app.test_store.session_key("bob") is None
+
+
 def test_callback_denies_unmapped_user(app, monkeypatch):
     monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
                         lambda: {"userinfo": {"preferred_username": "../evil"}})
