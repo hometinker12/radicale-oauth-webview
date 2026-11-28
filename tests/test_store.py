@@ -79,10 +79,55 @@ def test_rejects_bad_usernames(store, username):
         store.create(username, "Phone")
 
 
-@pytest.mark.parametrize("label", ["", "   ", "x" * 65])
+@pytest.mark.parametrize("label", ["", "   ", "x" * 65, "\x1b\x07", "\u202e"])
 def test_rejects_bad_labels(store, label):
     with pytest.raises(ValueError):
         store.create("alice", label)
+    assert store.list("alice") == []
+
+
+@pytest.mark.parametrize("label, stored", [
+    ("  Work\t laptop\n", "Work laptop"),  # whitespace collapses, as before
+    ("Work\tlaptop", "Work laptop"),  # a tab or newline still separates words
+    ("Work\nlaptop", "Work laptop"),
+    ("Phone\x1b]0;owned\x07", "Phone]0;owned"),  # terminal escape sequence
+    ("Pho\x00ne\x7f", "Phone"),  # NUL and DEL
+    ("Tablet \x9b31m", "Tablet 31m"),  # C1 control (one-byte CSI)
+    ("T\u00e9l\u00e9phone \U0001f4f1", "T\u00e9l\u00e9phone \U0001f4f1"),  # kept
+    ("\U0001f469\u200d\U0001f4bb", "\U0001f469\u200d\U0001f4bb"),  # ZWJ emoji kept
+    ("a \x1b b", "a b"),  # no double space where a control was
+    ("\x1b Phone", "Phone"),  # nor a leading one
+    ("x" * 64 + "\x1b", "x" * 64),  # the length limit applies after cleaning
+    ("  " + "x" * 64 + "  ", "x" * 64),
+])
+def test_label_control_characters_are_dropped(store, label, stored):
+    entry, _ = store.create("alice", label)
+    assert entry.label == stored
+    assert [e.label for e in store.list("alice")] == [stored]
+
+
+# Every C0 and C1 control and DEL, listed by code point rather than taken from
+# unicodedata so the test doesn't share the code's view of them. The whitespace
+# ones separate words; the rest are dropped.
+_WHITESPACE_CONTROLS = "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f\x85"
+
+
+@pytest.mark.parametrize("control", [chr(c) for c in [*range(0x20), *range(0x7f, 0xa0)]])
+def test_label_every_control_character_is_handled(store, control):
+    entry, _ = store.create("alice", f"Ph{control}one")
+    stored = "Ph one" if control in _WHITESPACE_CONTROLS else "Phone"
+    assert entry.label == stored
+    assert [e.label for e in store.list("alice")] == [stored]
+
+
+# Every bidi control (UAX #9), which changes how the text around it is shown,
+# listed here rather than taken from the store so that one missing there fails.
+@pytest.mark.parametrize("control", "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                                    "\u2066\u2067\u2068\u2069")
+def test_label_bidi_controls_are_dropped(store, control):
+    entry, _ = store.create("alice", f"Ph{control}one")
+    assert entry.label == "Phone"
+    assert [e.label for e in store.list("alice")] == ["Phone"]
 
 
 def test_cli_roundtrip(tmp_path, capsys):

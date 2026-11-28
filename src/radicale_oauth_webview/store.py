@@ -15,6 +15,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -32,6 +33,10 @@ LAST_USED_RESOLUTION = 300
 
 USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 MAX_LABEL_LEN = 64
+# Bidi controls change how the text around them is shown, so one label could pass
+# for another.
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                           "\u2066\u2067\u2068\u2069")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_passwords (
@@ -75,6 +80,15 @@ def generate_password() -> str:
     chars = [secrets.choice(ALPHABET) for _ in range(GROUPS * GROUP_LEN)]
     return "-".join("".join(chars[i:i + GROUP_LEN])
                     for i in range(0, len(chars), GROUP_LEN))
+
+
+def clean_label(label: str) -> str:
+    """Collapse whitespace and drop control characters, which a terminal running
+    the CLI would act on (escape sequences), and bidi controls, which can disguise
+    a label."""
+    kept = "".join(ch for ch in " ".join(label.split())
+                   if unicodedata.category(ch) != "Cc" and ch not in _BIDI_CONTROLS)
+    return " ".join(kept.split())
 
 
 def valid_username(username: str) -> bool:
@@ -130,7 +144,7 @@ class Store:
     def create(self, username: str, label: str) -> tuple[AppPassword, str]:
         if not valid_username(username):
             raise ValueError("invalid username")
-        label = " ".join(label.split())
+        label = clean_label(label)
         if not label or len(label) > MAX_LABEL_LEN:
             raise ValueError(f"label must be 1-{MAX_LABEL_LEN} characters")
         password = generate_password()

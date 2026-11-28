@@ -127,3 +127,9 @@ All notable changes to this project are documented here. The format follows
   failed. App passwords and the service credential are too long to guess, so the pause
   protected nothing. Existing installs with their own copy of the file can make the
   same change.
+- Device labels for app passwords no longer keep control characters or bidirectional
+  text controls. A label with a terminal escape sequence could act on the terminal of an
+  admin running `radicale-apppass list`, and a right-to-left override could make one
+  label read like another. These characters are dropped when an app password is
+  created, and a label that holds nothing else is refused as empty; labels already
+  stored are not changed.
