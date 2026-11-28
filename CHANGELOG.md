@@ -6,9 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
 ### Changed
 - The Radicale image no longer keeps a copy of the plugin sources in an image layer,
-  which makes the image slightly smaller.
+  which makes the image slightly smaller. Building it now needs BuildKit, the default
+  builder of `docker build` since Docker 23.0, of Compose v2 and of buildx.
 
 ### Fixed
 - Opening an event whose item doesn't exist in your own collection now shows the
@@ -232,5 +235,6 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hometinker12/radicale-oauth-webview/releases/tag/v0.1.0
