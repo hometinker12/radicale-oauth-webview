@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The plugin pads each failed login to the slowest failed login so far, within
+  `[auth] failed_auth_delay_min` and `failed_auth_delay_max`, because Radicale versions
+  newer than 3.9.2 no longer do this for third-party backends. On Radicale 3.9.2, which
+  has no such options, a failed app password login now takes at least 0.5 seconds and is
+  padded to at most 3 seconds by the plugin.
+
 ## [0.1.1] - 2026-11-28
 
 ### Changed

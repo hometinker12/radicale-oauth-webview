@@ -273,6 +273,24 @@ seconds. About `max_connections` / `delay` failing requests a second (10 with 20
 connections and a delay of 2, within the Traefik example's rate limit) leave no connection
 for anyone else.
 
+The plugin pads each failed login it checks to the slowest failed login so far, between
+`[auth] failed_auth_delay_min` and `failed_auth_delay_max` (0.5 and 3 seconds by
+default), so how long a failure takes says little about why it failed. A failure slower
+than the maximum raises the padding to the maximum, unless
+`failed_auth_delay_learn_from_outliers = False`. Radicale versions newer than 3.9.2 have
+these options and leave the padding to third-party backends such as this one; the plugin
+reads them there. Radicale 3.9.2 and older reject them, so the plugin always uses the
+defaults and they can't be changed or turned off; Radicale itself also pads failed logins
+there, to the slowest one since it started, with no maximum.
+
+Like `delay`, each padded request holds one of `[server] max_connections` while it waits.
+With 20 connections, 40 failing requests a second fill them all at the 0.5 second
+minimum. One check slower than the maximum, such as an SQLite lock wait of up to 10
+seconds, raises the padding to 3 seconds until Radicale restarts, and then about 7 a
+second are enough, well within the Traefik example's rate limit. On Radicale newer than
+3.9.2, `failed_auth_delay_min = 0` and a low `failed_auth_delay_max` (or
+`failed_auth_delay_learn_from_outliers = False`) keep failed logins short.
+
 ## Admin CLI
 
 ```sh
