@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
 ### Changed
 - The plugin pads each failed login to the slowest failed login so far, within
   `[auth] failed_auth_delay_min` and `failed_auth_delay_max`, because Radicale versions
@@ -242,6 +244,7 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hometinker12/radicale-oauth-webview/releases/tag/v0.1.0
