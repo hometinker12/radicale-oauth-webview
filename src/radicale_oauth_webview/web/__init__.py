@@ -41,7 +41,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
 from radicale_oauth_webview.web import calview
-from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError
+from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError, DavNotFound
 from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
@@ -51,6 +51,7 @@ MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
 IDP_TIMEOUT = 10  # seconds, for each request to the identity provider
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
+_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # the one form fromisoformat() reads on 3.10 too
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -328,7 +329,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
 
     @app.errorhandler(DavError)
     def dav_error(e: DavError):
-        app.logger.error("calendar server error: %s", e)
+        app.logger.error("calendar server error: %s", log_safe(str(e), 200))
         return render_template("error.html", title="Calendar server unavailable",
                                message="The calendar server didn't respond correctly. "
                                        "Try again in a moment."), 502
@@ -481,7 +482,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         zone = tz()
         today = datetime.now(zone).date()
         try:
-            first = date.fromisoformat(request.args.get("start", ""))
+            if not _DAY_RE.fullmatch(request.args.get("start", "")):
+                raise ValueError("start is not YYYY-MM-DD")
+            first = date.fromisoformat(request.args["start"])
         except ValueError:
             first = today
         if not 1900 <= first.year <= 2200:  # the years the month view allows
@@ -504,7 +507,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         coll = collection_or_404(client, request.args.get("c", ""))
         try:
             ics = client.get_item(coll, request.args.get("i", ""))
-        except ValueError:
+        except (ValueError, DavNotFound):
             abort(404)
         detail = calview.event_detail(ics, tz(), request.args.get("start"),
                                       request.args.get("rid"))

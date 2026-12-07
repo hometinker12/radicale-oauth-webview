@@ -104,9 +104,13 @@ Month view on a phone:
   CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
-  at the end. Whoever holds that value at the
-  identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the account here: its
-  calendars and address books, and the right to create and revoke its app passwords.
+  at the end. `+` is allowed (as in `alice+work@example.com`) because Radicale's
+  default, `minimal`, for `validate_user_value` and `validate_path_value` in `[server]`
+  accepts it. Setting either to `strict` refuses `+`, and then a user whose name has
+  one can't use Radicale, from a device or through the web app. Whoever holds that
+  value at the identity provider (and is in `OIDC_ALLOWED_GROUPS`, if set) owns the
+  account here: its calendars and address books, and the right to create and revoke
+  its app passwords.
   With `LOWERCASE_USERNAMES=true` (the default), values that differ only in case
   (`Alice`, `alice`) are the same account. So:
   - with the default `preferred_username`, don't let users change their own username at
@@ -269,6 +273,24 @@ seconds. About `max_connections` / `delay` failing requests a second (10 with 20
 connections and a delay of 2, within the Traefik example's rate limit) leave no connection
 for anyone else.
 
+The plugin pads each failed login it checks to the slowest failed login so far, between
+`[auth] failed_auth_delay_min` and `failed_auth_delay_max` (0.5 and 3 seconds by
+default), so how long a failure takes says little about why it failed. A failure slower
+than the maximum raises the padding to the maximum, unless
+`failed_auth_delay_learn_from_outliers = False`. Radicale versions newer than 3.9.2 have
+these options and leave the padding to third-party backends such as this one; the plugin
+reads them there. Radicale 3.9.2 and older reject them, so the plugin always uses the
+defaults and they can't be changed or turned off; Radicale itself also pads failed logins
+there, to the slowest one since it started, with no maximum.
+
+Like `delay`, each padded request holds one of `[server] max_connections` while it waits.
+With 20 connections, 40 failing requests a second fill them all at the 0.5 second
+minimum. One check slower than the maximum, such as an SQLite lock wait of up to 10
+seconds, raises the padding to 3 seconds until Radicale restarts, and then about 7 a
+second are enough, well within the Traefik example's rate limit. On Radicale newer than
+3.9.2, `failed_auth_delay_min = 0` and a low `failed_auth_delay_max` (or
+`failed_auth_delay_learn_from_outliers = False`) keep failed logins short.
+
 ## Admin CLI
 
 ```sh
@@ -372,15 +394,19 @@ Two images are built from this repo:
 | `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
 | `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
 
-Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. Each Dockerfile
+Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
+Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`
+since Docker 23.0, of Compose v2 and of buildx. Each Dockerfile
 pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
 Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
 Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
 The web image installs its Python dependencies, and its build backend (setuptools), from
 the hashed pins in `docker/requirements-web.txt` and `docker/requirements-build.txt`.
-Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set
-and CI does not build the image. After merging one, regenerate both files from the
-repository root and build the image to check that the set still installs:
+Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set.
+Once its tests pass, CI builds the image for each pull request, so a bump that conflicts
+with another pin, or needs a dependency the set lacks, fails there. A pin the new
+version no longer needs installs without complaint. After merging one, regenerate both
+files from the repository root and build the image to check that the set still installs:
 
 ```sh
 docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '

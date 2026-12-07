@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar as pycal
 import logging
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from icalendar.timezone import tzp
 import recurring_ical_events
 
 from radicale_oauth_webview.web.dav import Collection
+from radicale_oauth_webview.web.logsafe import log_safe
 
 log = logging.getLogger(__name__)
 When = Union[date, datetime]
@@ -208,6 +210,12 @@ def _local(value: When, tz: tzinfo) -> When:
 _parse_lock = threading.Lock()
 
 
+def _err(e: Exception) -> str:
+    """An exception's text for a log line: escaped and cut short, because icalendar
+    quotes the whole bad content line."""
+    return log_safe(str(e), 200)
+
+
 def _parse(ics: str) -> Optional[icalendar.Calendar]:
     try:
         with _parse_lock:
@@ -217,7 +225,7 @@ def _parse(ics: str) -> Optional[icalendar.Calendar]:
             finally:
                 tzp.use_default()  # frees this item's entries
     except Exception as e:  # malformed data from some client shouldn't break the page
-        log.warning("skipping unparsable calendar item: %s", e)
+        log.warning("skipping unparsable calendar item: %s", _err(e))
         return None
 
 
@@ -324,7 +332,7 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
     for n, (item, ics) in enumerate(items):
         if deadline is not None and monotonic() > deadline:  # don't even parse the rest
             log.warning("page took too long to expand, skipping %d items from %s",
-                        len(items) - n, item)
+                        len(items) - n, log_safe(item))
             break
         cal = _parse(ics)
         if cal is None:
@@ -333,10 +341,11 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
             with _item_deadline(deadline):
                 comps = _occurrences(cal, range_start, range_end)
         except ExpansionLimit as e:
-            log.warning("skipping item %s: %s", item, e)
+            log.warning("skipping item %s: %s", log_safe(item), _err(e))
             continue
         except Exception as e:
-            log.warning("skipping item %s, recurrence expansion failed: %s", item, e)
+            log.warning("skipping item %s, recurrence expansion failed: %s",
+                        log_safe(item), _err(e))
             continue
         recurring = any(c.get("RRULE") or c.get("RDATE") for c in cal.walk("VEVENT"))
         # Occurrences share their property values: convert each one once, and
@@ -456,7 +465,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
     try:  # a time near year 1 or 9999 can't be shown in every time zone
         times = event_times(master, tz)
     except OverflowError as e:
-        log.warning("can't show event, date out of range: %s", e)
+        log.warning("can't show event, date out of range: %s", _err(e))
         return None
     if times is None:
         return None
@@ -466,7 +475,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         # Show the clicked occurrence, keeping the event's duration. The value
         # comes from the URL; one that can't be shown falls back to the event.
         try:
-            occ = datetime.fromisoformat(occurrence)
+            occ = parse_link_time(occurrence)
             occ_start = occ.date() if all_day else _local(occ, tz)
             occ_end = occ_start + (end - start)
         except (ValueError, OverflowError):
@@ -482,7 +491,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
             occ_rid = None
             if rid:
                 try:
-                    r = datetime.fromisoformat(rid)
+                    r = parse_link_time(rid)
                     occ_rid = r.date() if all_day else _local(r, tz)
                 except (ValueError, OverflowError):
                     pass
@@ -494,9 +503,10 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
                         continue
                     found.append((comp, cid.dt, event_times(comp, tz)))
                 except OverflowError as e:
-                    log.warning("can't show changed occurrence, date out of range: %s", e)
+                    log.warning("can't show changed occurrence, date out of range: %s",
+                                _err(e))
                 except Exception as e:
-                    log.warning("skipping changed occurrence, can't read it: %s", e)
+                    log.warning("skipping changed occurrence, can't read it: %s", _err(e))
             override = o_times = None
             for comp, cid, comp_times in found:
                 try:
@@ -526,6 +536,24 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
         location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
         recurring=recurring, url=_text(master, "URL"))
+
+
+# What isoformat() writes for a date or a datetime (naive ones too, which older links
+# carry), which is all the app puts in links. fromisoformat() reads more than that
+# and differs by version: 20261127, 2026-W48-5 and a "Z" suffix from 3.11, T24:00:00
+# and fractions of a second in the offset from 3.14. A value is checked against this
+# first, so 3.10 through 3.14 accept the same ones.
+_LINK_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{6})?"
+    r"([+-]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?)?)?")
+
+
+def parse_link_time(text: str) -> datetime:
+    """Read a date or datetime in the form isoformat() writes; ValueError otherwise."""
+    if not _LINK_TIME_RE.fullmatch(text):
+        raise ValueError(f"not a date or time the app writes: {text!r}")
+    return datetime.fromisoformat(text)
 
 
 def _rid_text(comp, tz: tzinfo) -> str:
@@ -591,14 +619,15 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
                 due = _task_when(comp, "DUE")
                 completed_at = _task_when(comp, "COMPLETED")
             except ValueError as e:
-                log.warning("skipping task in %s: %s", item, e)
+                log.warning("skipping task in %s: %s", log_safe(item), _err(e))
                 continue
             completed = status == "COMPLETED" or completed_at is not None
             try:  # a time near year 1 or 9999 can't be shown in every time zone
                 due = _local(due, tz) if due is not None else None
                 completed_at = _local(completed_at, tz) if completed_at is not None else None
             except OverflowError as e:
-                log.warning("skipping task in %s, date out of range: %s", item, e)
+                log.warning("skipping task in %s, date out of range: %s",
+                            log_safe(item), _err(e))
                 continue
             if due is None:
                 overdue = False

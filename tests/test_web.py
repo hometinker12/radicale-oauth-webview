@@ -1198,13 +1198,13 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
         # Raw URL: %2F reaches the app as "/", where the item name is refused.
         r = alice.get(f"/event?c={mine.id}&i={item}")
         assert r.status_code == 404, item
-    # These pass the app's item-name check, so they reach Radicale, which refuses the
-    # path or has no such item. The status is not asserted: a missing item currently
-    # shows the 502 page (a known bug, to be fixed separately). What matters here is
-    # that none of bob's data comes back and, below, that it is unchanged.
+    # These pass the app's item-name check, so they reach Radicale, which has no item
+    # at that path and answers 404, so the app shows its 404 page. None of bob's data
+    # comes back and, below, it is unchanged.
     for item in (f"..%5Cbob%5C{cal.id}%5Ce1.ics",  # backslashes
                  f"..%252Fbob%252F{cal.id}%252Fe1.ics"):
         r = alice.get(f"/event?c={mine.id}&i={item}")
+        assert r.status_code == 404, item
         assert b"Bobs-private" not in r.data, item
     # Her own event is still served, so the 404s above are not just a broken route.
     assert alice.get("/event", query_string={"c": mine.id, "i": "own.ics"}).status_code == 200
@@ -1434,6 +1434,25 @@ def test_agenda_start_outside_supported_years_shows_today(app, start):
     assert any(f"start={s}".encode() in r.data for s in starts)
 
 
+@pytest.mark.parametrize("start", [
+    "20261120", "2026-W47-5", "2026-11-20%0a", "%0a2026-11-20", "٢٠٢٦-11-20",
+    "2026-11-20T00:00:00", "2026-1-20", ""])
+def test_agenda_start_accepts_only_yyyy_mm_dd(app, start):
+    c = signed_in(app)
+    r = c.get(f"/agenda?start={start}")
+    assert r.status_code == 200
+    today = datetime.now(ZoneInfo(BASE_CFG["DEFAULT_TIMEZONE"])).date()
+    days = (today, today - timedelta(days=1))  # in case midnight passed
+    starts = {(d - timedelta(days=60)).isoformat() for d in days}
+    assert any(f"start={s}".encode() in r.data for s in starts)
+    assert b"start=2026-09-21" not in r.data  # what 2026-11-20 would give
+
+
+def test_agenda_start_in_yyyy_mm_dd_is_used(app):
+    r = signed_in(app).get("/agenda?start=2026-11-20")
+    assert r.status_code == 200 and b"start=2026-09-21" in r.data
+
+
 @pytest.mark.parametrize("start, prev", [("1900-01-01", "1899-11-02"), ("2200-12-31", "2200-11-01")])
 def test_agenda_start_on_first_and_last_supported_day_is_kept(app, start, prev):
     r = signed_in(app).get(f"/agenda?start={start}")
@@ -1468,6 +1487,30 @@ def test_event_page_tells_moved_occurrence_from_plain_one_at_the_same_start(app)
     assert all(b"Fri, Dec 11, 2026" in p for p in pages)
 
 
+def test_event_page_ignores_a_rid_the_app_does_not_write(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    master = EVENT.replace("UID:e1", "UID:m").replace("Dentist <b>", "Standup").replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261127T160000\r\nRRULE:FREQ=WEEKLY;COUNT=3")
+    moved = (
+        "BEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Moved\r\n"
+        "RECURRENCE-ID;TZID=America/New_York:20261204T150000\r\n"
+        "DTSTART;TZID=America/New_York:20261211T150000\r\n"
+        "DTEND;TZID=America/New_York:20261211T160000\r\nEND:VEVENT\r\n")
+    client.put_item(cal, "m.ics", master.replace("END:VCALENDAR", moved + "END:VCALENDAR"))
+    query = {"c": cal.id, "i": "m.ics", "start": "2026-12-11T15:00:00-05:00"}
+    # A rid the app writes, naming the plain occurrence: it stays itself.
+    r = c.get("/event", query_string={**query, "rid": "2026-12-11T15:00:00-05:00"})
+    assert b"Standup" in r.data and b"Moved" not in r.data
+    # One it doesn't write (read by fromisoformat on 3.11+) is unusable: matched by start.
+    for rid in ("20261211T150000-0500", "2026-12-11T20:00:00Z"):
+        r = c.get("/event", query_string={**query, "rid": rid})
+        assert b"Moved" in r.data and b"Standup" not in r.data, rid
+
+
 def test_event_page_with_dates_that_cannot_be_shown(app):
     c = signed_in(app)  # the default zone is America/New_York
     make_calendar(c, "Home")
@@ -1482,6 +1525,13 @@ def test_event_page_with_dates_that_cannot_be_shown(app):
     # An occurrence from the link that can't be shown falls back to the event itself.
     r = c.get("/event", query_string={"c": cal.id, "i": "w.ics", "start": "0001-01-01T01:00:00+00:00"})
     assert r.status_code == 200 and b"Bring card" in r.data and b"Fri, Nov 27, 2026" in r.data
+    # Forms the app doesn't write (read by fromisoformat on 3.11+ only) fall back too.
+    for value in ("20261204T150000", "2026-12-04T15:00:00Z", "2026-W49-5", "20261204",
+                  "2026-12-04T15:00:00-05:00\n", "2026-12-04T24:00:00+00:00"):
+        r = c.get("/event", query_string={"c": cal.id, "i": "w.ics", "start": value})
+        assert r.status_code == 200 and b"Fri, Nov 27, 2026" in r.data, value
+    r = c.get("/event", query_string={"c": cal.id, "i": "w.ics", "start": "2026-12-04T15:00:00-05:00"})
+    assert r.status_code == 200 and b"Fri, Dec 4, 2026" in r.data
     # An event that can't be shown at all is not found, rather than an error.
     assert c.get("/event", query_string={"c": cal.id, "i": "far.ics"}).status_code == 404
 
@@ -1590,6 +1640,44 @@ def test_radicale_down_shows_friendly_error(app):
     app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:1"
     r = signed_in(app).get("/calendar")
     assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+def test_event_for_a_missing_item_is_404_not_502(app):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+    r = c.get("/event", query_string={"c": mine.id, "i": "missing.ics"})
+    assert r.status_code == 404 and b"Not found" in r.data
+
+
+def test_event_other_radicale_failure_is_still_502(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+
+    class Resp:
+        status_code = 500
+        text = ""
+
+    real = requests.Session.request
+
+    def request(self, method, *a, **k):
+        return Resp() if method == "GET" else real(self, method, *a, **k)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = c.get("/event", query_string={"c": mine.id, "i": "x.ics"})
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+def test_dav_error_log_is_escaped_and_bounded(app, monkeypatch, caplog):
+    def boom(self):
+        raise DavError("bad href /alice/a\nFAKE\x1b[2J" + "x" * 5000)
+    monkeypatch.setattr(DavClient, "list_collections", boom)
+    r = signed_in(app).get("/calendar")
+    assert r.status_code == 502
+    [msg] = [x.getMessage() for x in caplog.records if "calendar server error" in x.getMessage()]
+    assert "/alice/a\\x0aFAKE\\x1b[2J" in msg
+    assert "\n" not in msg and "\x1b" not in msg and len(msg) < 400
 
 
 # -- app passwords ------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 import re
 
+import pytest
 import requests
 
 from radicale_oauth_webview import service
@@ -173,8 +174,8 @@ def test_username_with_misplaced_at_sign_is_refused_by_plugin_and_radicale(radic
     assert auth._login(name, svc) == name
 
 
-def test_reference_config_answers_failed_logins_at_once(radicale_server, tmp_path):
-    """A failed login mustn't hold one of Radicale's few connections for seconds."""
+def test_reference_config_pads_failed_logins_only_to_the_minimum(radicale_server, tmp_path):
+    """A failed login is padded to failed_auth_delay_min, with no `delay` on top."""
     import base64
     import io
     import time
@@ -206,11 +207,100 @@ def test_reference_config_answers_failed_logins_at_once(radicale_server, tmp_pat
         return status["code"], time.monotonic() - start
 
     _, pw = radicale_server["store"].create("alice", "Phone")
-    # A new Application starts with no constant-time padding, so this sees only `delay`.
+    # No credentials never reach the plugin, so nothing pads the answer.
+    code, seconds = request(None)
+    assert code == 401
+    assert seconds < 0.4
+    # A wrong password is padded to the default failed_auth_delay_min of 0.5 seconds.
     wrong = "Basic " + base64.b64encode(b"alice:wrong-password").decode()
-    for authorization in (wrong, None):  # a wrong password, and no credentials at all
-        code, seconds = request(authorization)
-        assert code == 401
-        assert seconds < 0.5
+    code, seconds = request(wrong)
+    assert code == 401
+    assert 0.45 <= seconds < 1.0
     right = "Basic " + base64.b64encode(f"alice:{pw}".encode()).decode()
     assert request(right)[0] == 207  # the shipped config still signs devices in
+
+
+def padded_auth(**options):
+    """The plugin with the given [auth] failed_auth_delay_* options, on any Radicale."""
+    from radicale import config
+
+    from radicale_oauth_webview import auth as plugin
+
+    configuration = config.load()
+    if "failed_auth_delay_min" in config.DEFAULT_CONFIG_SCHEMA["auth"]:
+        configuration.update({"auth": {k: str(v) for k, v in options.items()}}, "test")
+        auth = plugin.Auth(configuration)
+    else:
+        defaults = dict(plugin.FAILED_DELAY_DEFAULTS)
+        plugin.FAILED_DELAY_DEFAULTS.update(options)
+        try:
+            auth = plugin.Auth(configuration)
+        finally:
+            plugin.FAILED_DELAY_DEFAULTS.clear()
+            plugin.FAILED_DELAY_DEFAULTS.update(defaults)
+    # Open the database once, untimed, so the first timed check isn't slow for that.
+    auth._check("alice", "warm-up")
+    return auth
+
+
+def timed_login(auth, login, password):
+    import time
+
+    start = time.monotonic()
+    user = auth._login(login, password)
+    return user, time.monotonic() - start
+
+
+def slow_once(auth, seconds):
+    """Make the next app password check take `seconds` longer, like one lock wait."""
+    import time
+
+    verify, calls = auth._store.verify, []
+
+    def stalled(login, password):
+        if not calls:
+            calls.append(login)
+            time.sleep(seconds)
+        return verify(login, password)
+
+    auth._store.verify = stalled
+
+
+def test_failed_logins_are_padded_and_successful_ones_are_not(radicale_server):
+    _, pw = radicale_server["store"].create("alice", "Phone")
+    auth = padded_auth(failed_auth_delay_min=0.3, failed_auth_delay_max=1.0)
+    secret = radicale_server["secret"]
+    for login, password in (("alice", "wrong"), ("bob", pw), ("alice\n", pw),
+                            ("alice", service.service_password("x" * 40, "alice"))):
+        user, seconds = timed_login(auth, login, password)
+        assert user == ""
+        assert 0.28 <= seconds < 0.6
+    for password in (pw, service.service_password(secret, "alice")):
+        user, seconds = timed_login(auth, "alice", password)
+        assert user == "alice"
+        assert seconds < 0.25
+
+
+def test_slow_failure_raises_padding_for_later_ones(radicale_server):
+    auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=1.0)
+    assert timed_login(auth, "bob", "wrong")[1] < 0.2
+    slow_once(auth, 0.3)
+    assert timed_login(auth, "alice", "wrong")[1] >= 0.28
+    assert 0.28 <= timed_login(auth, "bob", "wrong")[1] < 0.6
+
+
+@pytest.mark.parametrize("learn, padded", [(True, 0.3), (False, 0)])
+def test_failure_slower_than_the_cap(radicale_server, learn, padded):
+    auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=0.3,
+                       failed_auth_delay_learn_from_outliers=learn)
+    slow_once(auth, 0.6)
+    assert timed_login(auth, "alice", "wrong")[1] >= 0.58
+    seconds = timed_login(auth, "bob", "wrong")[1]
+    assert padded - 0.02 <= seconds < padded + 0.2
+
+
+def test_zero_bounds_turn_padding_off(radicale_server):
+    auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=0)
+    slow_once(auth, 0.3)
+    timed_login(auth, "alice", "wrong")
+    assert timed_login(auth, "bob", "wrong")[1] < 0.2
