@@ -1,0 +1,108 @@
+name: Release
+
+# Runs after CI succeeds for a push to main (that is, after a pull request is merged).
+# Creates a GitHub release for the version in src/radicale_oauth_webview/__init__.py
+# unless that release already exists, then builds both images and pushes them to
+# Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
+#
+# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      created: ${{ steps.version.outputs.created }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Read version and check for an existing release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c "import re,pathlib; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/radicale_oauth_webview/__init__.py').read_text()).group(1))")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "Release v$version already exists; nothing to do."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Extract release notes from CHANGELOG.md
+        if: steps.version.outputs.created == 'true'
+        run: |
+          awk -v v="${{ steps.version.outputs.version }}" '
+            /^## \[/ { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "No CHANGELOG.md section for ${{ steps.version.outputs.version }}; generating notes." >&2
+            rm -f notes.md
+          fi
+      - name: Create release
+        if: steps.version.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -f notes.md ]; then
+            gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --notes-file notes.md
+          else
+            gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --generate-notes
+          fi
+
+  docker:
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [radicale, web]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build date
+        id: date
+        run: echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/${{ matrix.image }}.Dockerfile
+          push: true
+          # Same names as compose.yaml: ${IMAGE_PREFIX}-radicale / -web.
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:${{ needs.release.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:latest
+          build-args: |
+            VERSION=${{ needs.release.outputs.version }}
+            REVISION=${{ github.event.workflow_run.head_sha }}
+            CREATED=${{ steps.date.outputs.created }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}

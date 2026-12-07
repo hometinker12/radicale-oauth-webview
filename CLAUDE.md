@@ -171,8 +171,11 @@ the change waits for the person to decide.
 
 - Radicale rejects unknown options in its config file, so plugin settings come from
   environment variables (`RADICALE_APPPASS_*`), not `[auth]` options.
-- `BaseAuth.login()` applies `lc_username`, `strip_domain` and the failed-login delay
-  before calling `_login()`. Do not reimplement those in the plugin.
+- `BaseAuth.login()` applies `lc_username` and `strip_domain` before calling `_login()`.
+  Do not reimplement those in the plugin.
+- Radicale versions newer than 3.9.2 do not pad failed logins for third-party backends,
+  so the plugin's `_login()` pads them itself with Radicale's `[auth]
+  failed_auth_delay_*` options, and falls back to their defaults on older Radicale.
 - Radicale's `script_name` only applies to proxied requests. The web app calls Radicale
   directly on the internal network with plain paths. Keep both cases working.
 

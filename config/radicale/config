@@ -15,8 +15,9 @@ lc_username = True
 # App passwords and the service credential (from a random secret) are too long to
 # guess, so slowing guesses gains nothing. A non-zero delay holds one of the
 # max_connections above for about delay seconds per such request, so about
-# max_connections / delay of them a second fill them all. (Radicale still pads each
-# failed login the plugin checks to the slowest one since it started.)
+# max_connections / delay of them a second fill them all. The plugin still pads each
+# failed login it checks to at least 0.5 seconds, which holds connections the same way;
+# see "Radicale" in README.md.
 delay = 0
 
 [rights]

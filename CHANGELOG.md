@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The plugin pads each failed login to the slowest failed login so far, within
+  `[auth] failed_auth_delay_min` and `failed_auth_delay_max`, because Radicale versions
+  newer than 3.9.2 no longer do this for third-party backends. On Radicale 3.9.2, which
+  has no such options, a failed app password login now takes at least 0.5 seconds and is
+  padded to at most 3 seconds by the plugin.
+
+## [0.1.1] - 2026-11-28
+
+### Changed
+- The Radicale image no longer keeps a copy of the plugin sources in an image layer,
+  which makes the image slightly smaller. Building it now needs BuildKit, the default
+  builder of `docker build` since Docker 23.0, of Compose v2 and of buildx.
+
+### Fixed
+- Opening an event whose item doesn't exist in your own collection now shows the
+  "Not found" page instead of the "Calendar server unavailable" error.
+- Log lines about skipped calendar items and calendar server errors escape control
+  characters in item names and error text, and cut error text at 200 characters, so a
+  client can't forge or garble log lines or make them huge.
+- The agenda's `start` and the event page's `start` and `rid` links now accept only
+  the forms the app writes (`YYYY-MM-DD` with ASCII digits, and ISO date-times for
+  occurrences). Newer Pythons also read `20261127`, `2026-W48-5`, a `Z` suffix or
+  `T24:00:00` there while 3.10 did not; anything else now shows today or the event
+  itself, the same on Python 3.10 through 3.14.
+- `radicale-apppass` reports a label, id or `list` username that isn't valid in the
+  command line's encoding (decoded to lone surrogates) as an error with exit status 2
+  instead of a traceback, and stores nothing.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
@@ -213,5 +242,6 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hometinker12/radicale-oauth-webview/releases/tag/v0.1.0

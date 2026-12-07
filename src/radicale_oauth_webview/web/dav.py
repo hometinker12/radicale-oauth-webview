@@ -31,6 +31,10 @@ class DavError(Exception):
     pass
 
 
+class DavNotFound(DavError):
+    """The server answered 404 for an item that was asked for by name."""
+
+
 def clean_color(value: Optional[str]) -> str:
     """Return a safe #rrggbb color (drops alpha, rejects anything else)."""
     m = _COLOR_RE.match((value or "").strip())
@@ -245,7 +249,11 @@ class DavClient:
     def get_item(self, coll: Collection, item: str) -> str:
         if not item or "/" in item or item in (".", ".."):
             raise ValueError("invalid item name")
-        return self._request("GET", coll.href + quote(item), ok=(200,)).text
+        href = coll.href + quote(item)
+        resp = self._request("GET", href, ok=(200, 404))
+        if resp.status_code == 404:
+            raise DavNotFound(f"GET {href} failed: HTTP 404")
+        return resp.text
 
     def put_item(self, coll: Collection, item: str, ics: str) -> None:
         """Used by tests and future editing features."""

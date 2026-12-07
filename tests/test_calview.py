@@ -680,3 +680,74 @@ def test_event_detail_of_event_that_cannot_be_shown_is_none(caplog):
     item = ics(vevent("f", "Far", "DTSTART:99991231T230000Z", "DTEND:99991231T233000Z"))
     assert calview.event_detail(item, ZoneInfo("Asia/Tokyo")) is None
     assert "can't show event, date out of range" in caplog.text
+
+
+def _messages(caplog):
+    return "".join(r.getMessage() for r in caplog.records)
+
+
+def _assert_escaped(text, *escaped):
+    for e in escaped:
+        assert e in text
+    assert "\n" not in text and "\x1b" not in text and "\x85" not in text
+
+
+def _todo(extra):
+    return ics(f"BEGIN:VTODO\nUID:t\nDTSTAMP:20260101T000000Z\nSUMMARY:T\n{extra}\nEND:VTODO")
+
+
+TZ_TOKYO = ZoneInfo("Asia/Tokyo")
+NOW = datetime(2026, 11, 27, tzinfo=TZ_TOKYO)
+
+
+def test_deadline_log_escapes_the_item_name(caplog):
+    item = ics(vevent("e", "E", "DTSTART:20261127T150000Z"))
+    expand_args = (COLL, datetime(2026, 11, 1, tzinfo=NY), datetime(2026, 12, 1, tzinfo=NY), NY)
+    calview.expand_events([("b\nFAKE\x1b.ics", item)] * 2, *expand_args, deadline=0.0)
+    _assert_escaped(_messages(caplog), "b\\x0aFAKE\\x1b.ics")
+
+
+def test_too_many_occurrences_log_escapes_the_item_name(caplog):
+    many = ics(vevent("m", "M", "DTSTART:20261110T000000Z",
+                      extra=f"RRULE:FREQ=MINUTELY;COUNT={calview.MAX_OCCURRENCES + 1}"))
+    assert expand([("c\nFAKE\x1b.ics", many)]) == []
+    _assert_escaped(_messages(caplog), "c\\x0aFAKE\\x1b.ics: more than")
+
+
+def test_expansion_failure_log_escapes_the_item_name_and_error(caplog):
+    bad = ics(vevent("b", "B", "DTSTART:20261110T000000Z", extra="RRULE:FREQ=DAILY;BYDAY=X\x1bY"))
+    assert expand([("c\nFAKE.ics", bad)]) == []
+    _assert_escaped(_messages(caplog), "c\\x0aFAKE.ics, recurrence expansion failed", "\\x1b")
+
+
+def test_changed_occurrence_log_escapes_the_error(caplog):
+    item = ics(vevent("r", "R", "DTSTART:20261102T110000Z", extra="RRULE:FREQ=WEEKLY"),
+               vevent("r", "R2", "DTSTART:2026\x1b1109T110000Z",
+                      extra="RECURRENCE-ID:20261109T110000Z"))
+    assert calview.event_detail(item, NY, "2026-11-02T06:00:00-05:00") is not None
+    _assert_escaped(_messages(caplog), "can't read it", "\\x1b")
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ("DUE:P1D", "skipping task in t\\x0aFAKE\\x1b.ics: DUE is not a date"),
+    ("DUE:20261201T000000Z\nDUE:20261202T000000Z", "skipping task in t\\x0aFAKE\\x1b.ics: DUE given more"),
+    ("DUE:99991231T230000Z", "skipping task in t\\x0aFAKE\\x1b.ics, date out of range"),
+])
+def test_task_log_escapes_the_item_name(extra, expected, caplog):
+    assert calview.parse_tasks([("t\nFAKE\x1b.ics", _todo(extra))], TZ_TOKYO, NOW) == []
+    _assert_escaped(_messages(caplog), expected)
+
+
+def test_log_line_escapes_controls_in_an_unparsable_content_line(caplog):
+    assert calview._parse("BEGIN:VCALENDAR\r\nnot a line\x1b[2J\x85\r\nEND:VCALENDAR\r\n") is None
+    text = _messages(caplog)
+    assert "unparsable calendar item" in text
+    _assert_escaped(text, "\\x1b[2J", "\\x85")
+
+
+def test_log_line_for_a_huge_bad_content_line_is_bounded(caplog):
+    bad = "BEGIN:VCALENDAR\r\n" + "x" * 100_000 + "\x1b\r\nEND:VCALENDAR\r\n"
+    assert calview._parse(bad) is None
+    [record] = caplog.records
+    assert len(record.getMessage()) < 400
+    assert record.getMessage().endswith("...")

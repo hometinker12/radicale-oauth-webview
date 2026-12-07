@@ -60,6 +60,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="delete rows revoked more than DAYS days ago (at least 1)")
 
     args = parser.parse_args(argv)
+    # Command-line bytes that aren't valid in the filesystem encoding reach us as lone
+    # surrogates (surrogateescape on POSIX, usually bytes that aren't UTF-8; an
+    # unpaired UTF-16 surrogate on Windows). sqlite3 can't bind those, so a label or id
+    # would fail with a traceback, and a listed username matches nothing. Refuse them
+    # before opening the store. --db is a path and may keep them: it round-trips.
+    for name in ("username", "label", "id"):
+        value = getattr(args, name, None)
+        if value is not None and any("\ud800" <= ch <= "\udfff" for ch in value):
+            enc = sys.getfilesystemencoding()
+            print(f"error: the {name} is not valid {enc} text (check the encoding"
+                  " of your terminal or script)", file=sys.stderr)
+            return 2
     store = Store(args.db)
 
     if args.cmd == "create":
