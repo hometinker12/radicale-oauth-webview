@@ -32,7 +32,7 @@ jobs:
       created: ${{ steps.version.outputs.created }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - name: Read version and check for an existing release
@@ -80,7 +80,7 @@ jobs:
       matrix:
         image: [radicale, web]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - uses: docker/setup-buildx-action@v3
