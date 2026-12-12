@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `compose.yaml` and `.env.example` now use the images published on Docker Hub,
+  `hometinker12/radicale-oauth-webview-radicale` and `-web` (`linux/amd64`), so without
+  an `.env` `docker compose up -d` pulls them instead of building from your checkout.
+  Keep the checkout on the release tag that matches the images (`v0.1.2` for `0.1.2`).
+  To keep building locally, set `IMAGE_PREFIX=radicale-oauth-webview` in `.env` and run
+  `docker compose up -d --build`. An `.env` copied from the old `.env.example` already
+  sets that prefix, so it keeps building locally; remove the line to switch to the
+  published images.
+
 ## [0.1.2] - 2026-12-07
 
 ### Changed
