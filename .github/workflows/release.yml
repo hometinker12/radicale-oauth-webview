@@ -96,7 +96,8 @@ jobs:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
           push: true
-          # Same names as compose.yaml: ${IMAGE_PREFIX}-radicale / -web.
+          # Same names as compose.yaml's default ${IMAGE_PREFIX}-radicale / -web,
+          # as long as DOCKERHUB_USERNAME is the namespace compose.yaml names.
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:${{ needs.release.outputs.version }}
             ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:latest

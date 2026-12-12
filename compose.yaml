@@ -1,6 +1,11 @@
-# Builds locally by default. To use published images instead, set IMAGE_PREFIX
-# (e.g. ghcr.io/<owner>/radicale-oauth-webview) and IMAGE_TAG in .env, then
+# Uses the images published on Docker Hub by default
+# (hometinker12/radicale-oauth-webview-radicale and -web, linux/amd64).
+# `docker compose up -d` pulls them when they are missing. Set IMAGE_TAG in .env
+# (see .env.example) to choose a release, and keep this checkout on the matching
+# v<version> tag. To update, change both, then run
 # `docker compose pull && docker compose up -d`.
+# To build from this checkout instead, set IMAGE_PREFIX=radicale-oauth-webview in
+# .env and run `docker compose up -d --build`.
 name: radicale-oauth-webview
 
 x-hardening: &hardening
@@ -16,7 +21,7 @@ services:
   # CalDAV/CardDAV server for DAVx5 and other apps (app passwords only).
   radicale:
     <<: *hardening
-    image: ${IMAGE_PREFIX:-radicale-oauth-webview}-radicale:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-hometinker12/radicale-oauth-webview}-radicale:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: docker/radicale.Dockerfile
@@ -38,7 +43,7 @@ services:
   # Web calendar: OIDC sign-in, calendar/task views, settings.
   web:
     <<: *hardening
-    image: ${IMAGE_PREFIX:-radicale-oauth-webview}-web:${IMAGE_TAG:-latest}
+    image: ${IMAGE_PREFIX:-hometinker12/radicale-oauth-webview}-web:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: docker/web.Dockerfile
