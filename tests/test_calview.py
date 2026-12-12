@@ -149,8 +149,8 @@ def test_rules_with_too_many_times_are_refused_before_they_are_built(caplog):
 
 def test_rules_built_under_a_deadline_are_not_cached():
     # A cached rule replays its dates without new passes, where the deadline
-    # is checked; recurring_ical_events 3.8.2 walks the master rule again for
-    # some overrides.
+    # is checked; recurring_ical_events (3.8.2 through 3.10.3 at
+    # least) walks the master rule again for some overrides.
     with calview._item_deadline(None):
         assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache is None
     assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache == []
@@ -467,7 +467,7 @@ def _link_details(item):
     occurrence's start and RECURRENCE-ID, as web.event_url() puts them in the
     URL. Returned in the order of the pages' occurrences."""
     return [calview.event_detail(item, NY, e.start.isoformat(), e.rid or None)
-            for e in sorted(expand([("r.ics", item)]), key=lambda e: e.start)]
+            for e in sorted(expand([("r.ics", item)]), key=lambda e: e.sort_key)]
 
 
 def test_event_detail_shows_occurrence_moved_in_time_and_to_another_day():
@@ -529,6 +529,106 @@ def test_event_detail_rid_without_override_shows_master_at_clicked_start():
     # A rid that isn't a date is ignored, and the link is read by its start.
     d = calview.event_detail(item, NY, "2026-11-16T09:00:00-05:00", "junk")
     assert d.summary == "Moved"
+
+
+@pytest.mark.parametrize("range_param", ["THISANDFUTURE", "thisandfuture"])
+def test_event_detail_shows_this_and_future_override_on_later_occurrences(range_param):
+    # "Changed" moves the 4 Nov occurrence and every later one from 10:00Z to
+    # 14:00Z for an hour; "Again", listed first, renames them once more from
+    # 6 Nov. Each occurrence's page shows what the month and agenda views show.
+    item = ics(
+        vevent("r", "Master", "DTSTART:20261102T100000Z", "DTEND:20261102T103000Z",
+               "RRULE:FREQ=DAILY;COUNT=7"),
+        vevent("r", "Again", "DTSTART:20261106T140000Z", "DTEND:20261106T150000Z",
+               f"RECURRENCE-ID;RANGE={range_param}:20261106T100000Z"),
+        vevent("r", "Changed", "DTSTART:20261104T140000Z", "DTEND:20261104T150000Z",
+               f"RECURRENCE-ID;RANGE={range_param}:20261104T100000Z\nLOCATION:Room 2"))
+    shown = sorted(expand([("r.ics", item)]), key=lambda e: e.start)
+    got = [(d.summary, d.location, d.start, d.end) for d in _link_details(item)]
+    assert got == [(e.summary, e.location, e.start, e.end) for e in shown]
+    assert [(s, loc, start.day, start.hour, end - start) for s, loc, start, end in got] == [
+        ("Master", "", 2, 5, timedelta(minutes=30)),
+        ("Master", "", 3, 5, timedelta(minutes=30)),
+        ("Changed", "Room 2", 4, 9, timedelta(hours=1)),
+        ("Changed", "Room 2", 5, 9, timedelta(hours=1)),
+        ("Again", "", 6, 9, timedelta(hours=1)),
+        ("Again", "", 7, 9, timedelta(hours=1)),
+        ("Again", "", 8, 9, timedelta(hours=1)),
+    ]
+
+
+@pytest.mark.parametrize("master, override", [
+    (("DTSTART:20261102T100000Z", "DTEND:20261102T103000Z"),
+     ("DTSTART;VALUE=DATE:20261104", "DTEND;VALUE=DATE:20261105",
+      "RECURRENCE-ID;RANGE=THISANDFUTURE:20261104T100000Z")),
+    (("DTSTART;VALUE=DATE:20261102", "DTEND;VALUE=DATE:20261103"),
+     ("DTSTART:20261104T140000Z", "DTEND:20261104T150000Z",
+      "RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20261104")),
+    (("DTSTART;VALUE=DATE:20261102", "DTEND;VALUE=DATE:20261103"),
+     ("DTSTART:20261104T140000Z", "DTEND:20261106T150000Z",
+      "RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20261104")),
+])
+def test_event_detail_keeps_the_series_kind_after_a_this_and_future_override(master, override):
+    # The views show the occurrences after an override that is all-day where
+    # the series is timed, or the other way round, in the series' kind, with
+    # the override's length (in whole days for an all-day series). Only the
+    # four after the override's own occurrence (originally 5 to 8 Nov) are
+    # compared; the timed ones moved to the evening before.
+    all_day = "DATE" in master[0]
+    item = ics(vevent("r", "Master", *master, "RRULE:FREQ=DAILY;COUNT=7"),
+               vevent("r", "Changed", *override))
+    shown = sorted(expand([("r.ics", item)]), key=lambda e: e.sort_key)
+    pairs = [(e, d) for e, d in zip(shown, _link_details(item))
+             if e.all_day == all_day and e.summary == "Changed"
+             and e.rid[:10] > "2026-11-04"]
+    assert [e.rid[:10] for e, _ in pairs] == [
+        "2026-11-05", "2026-11-06", "2026-11-07", "2026-11-08"]
+    for e, d in pairs:
+        assert (d.summary, d.all_day, d.start, d.end) == ("Changed", all_day, e.start, e.end)
+
+
+@pytest.mark.parametrize("rid", [
+    "RECURRENCE-ID;RANGE=THISANDFUTURE:P1D",
+    "RECURRENCE-ID;RANGE=THISANDFUTURE:-P1D",
+    "RECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=TIME:100000",
+    "RECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=PERIOD:20261104T100000Z/PT1H",
+])
+def test_event_detail_ignores_this_and_future_override_whose_id_is_not_a_date(rid):
+    item = ics(vevent("r", "Master", "DTSTART;VALUE=DATE:20261102", "DTEND;VALUE=DATE:20261103",
+                      "RRULE:FREQ=DAILY;COUNT=7"),
+               vevent("r", "Changed", "DTSTART;VALUE=DATE:20261103", "DTEND;VALUE=DATE:20261104",
+                      "RECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20261103"),
+               vevent("r", "Odd", "DTSTART;VALUE=DATE:20261104", extra=rid))
+    d = calview.event_detail(item, NY, "2026-11-05", "2026-11-05")
+    assert (d.summary, d.start) == ("Changed", date(2026, 11, 5))
+
+
+def test_event_detail_skips_this_and_future_override_that_cannot_be_shown():
+    # 9999-12-31 23:00Z is past year 9999 in Tokyo: that override is passed
+    # over and the one before it applies.
+    tokyo = ZoneInfo("Asia/Tokyo")
+    item = ics(vevent("r", "Master", "DTSTART:20261102T100000Z", "DTEND:20261102T103000Z",
+                      "RRULE:FREQ=DAILY"),
+               vevent("r", "Changed", "DTSTART:20261104T100000Z", "DTEND:20261104T110000Z",
+                      "RECURRENCE-ID;RANGE=THISANDFUTURE:20261104T100000Z"),
+               vevent("r", "Far", "DTSTART:20261106T100000Z",
+                      extra="RECURRENCE-ID;RANGE=THISANDFUTURE:99991231T230000Z"))
+    d = calview.event_detail(item, tokyo, "2026-11-05T19:00:00+09:00", "2026-11-05T19:00:00+09:00")
+    assert (d.summary, d.start, d.end - d.start) == (
+        "Changed", datetime(2026, 11, 5, 19, 0, tzinfo=tokyo), timedelta(hours=1))
+
+
+def test_event_detail_falls_back_to_the_override_when_its_end_cannot_be_shown():
+    # A link to the last moment of year 9999 with a ten-hour override: its end
+    # can't be shown at the linked start, so the override's own times are.
+    item = ics(vevent("r", "Master", "DTSTART:20261102T100000Z", "DTEND:20261102T103000Z",
+                      "RRULE:FREQ=DAILY"),
+               vevent("r", "Long", "DTSTART:20261104T100000Z", "DTEND:20261104T200000Z",
+                      "RECURRENCE-ID;RANGE=THISANDFUTURE:20261104T100000Z"))
+    at = "9999-12-31T18:00:00-05:00"
+    d = calview.event_detail(item, NY, at, at)
+    assert (d.summary, d.start, d.end) == (
+        "Long", datetime(2026, 11, 4, 5, 0, tzinfo=NY), datetime(2026, 11, 4, 15, 0, tzinfo=NY))
 
 
 @pytest.mark.parametrize("bad", [

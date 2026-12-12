@@ -432,7 +432,7 @@ version no longer needs installs without complaint. After merging one, regenerat
 files from the repository root and build the image to check that the set still installs:
 
 ```sh
-docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '
+docker run --rm -v "$PWD:/w" -w /w python:3.15-alpine sh -c '
   pip install pip-tools &&
   pip-compile --extra web --generate-hashes --strip-extras --no-emit-index-url \
     --output-file docker/requirements-web.txt pyproject.toml &&
