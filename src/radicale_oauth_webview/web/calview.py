@@ -94,10 +94,11 @@ def _guard_rrule() -> None:
     second.
 
     A cached rule replays the dates it has already built without new passes,
-    and recurring_ical_events 3.8.2 walks the master rule again for each
-    override that has its own RRULE and a lower SEQUENCE, so rules built
-    while a deadline is set are not cached. That makes a series with such
-    overrides slower, and long-running ones can reach the limit.
+    and recurring_ical_events (3.8.2 through 3.10.3 at least) walks the
+    master rule again for each override that has its own RRULE and a lower
+    SEQUENCE, so rules built while a deadline is set are not cached. That
+    makes a series with such overrides slower, and long-running ones can
+    reach the limit.
 
     Only rules built while a deadline is set are checked; they are marked
     when they are built. Others may be inside a cached rule set: dateutil

@@ -149,8 +149,8 @@ def test_rules_with_too_many_times_are_refused_before_they_are_built(caplog):
 
 def test_rules_built_under_a_deadline_are_not_cached():
     # A cached rule replays its dates without new passes, where the deadline
-    # is checked; recurring_ical_events 3.8.2 walks the master rule again for
-    # some overrides.
+    # is checked; recurring_ical_events (3.8.2 through 3.10.3 at
+    # least) walks the master rule again for some overrides.
     with calview._item_deadline(None):
         assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache is None
     assert rrulestr("FREQ=DAILY", dtstart=datetime(2026, 1, 1), cache=True)._cache == []

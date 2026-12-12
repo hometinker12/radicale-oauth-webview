@@ -15,6 +15,10 @@ All notable changes to this project are documented here. The format follows
   `docker compose up -d --build`. An `.env` copied from the old `.env.example` already
   sets that prefix, so it keeps building locally; remove the line to switch to the
   published images.
+- The web image updates recurring-ical-events to 3.10.3 and x-wr-timezone to 3.0.0.
+  An item whose calendar names an unknown time zone in `X-WR-TIMEZONE` is now shown
+  instead of skipped, and a lowercase `RANGE=thisandfuture` on a changed occurrence
+  now applies to the occurrences after it, as the uppercase form already did.
 
 ## [0.1.2] - 2026-12-07
 
