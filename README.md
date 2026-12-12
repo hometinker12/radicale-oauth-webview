@@ -135,7 +135,9 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 Requires Docker with Compose, a reverse proxy that terminates TLS (examples use Traefik),
 and an OIDC provider.
 
-1. **Clone** this repo on the Docker host.
+1. **Clone** this repo on the Docker host and check out the release you run, for example
+   `git checkout v0.1.2`. It holds `compose.yaml`, the Radicale config and the init
+   script; the images come from Docker Hub (see [Container images](#container-images)).
 2. **Create an OIDC client** at your identity provider: confidential client, redirect URI
    `https://calendar.example.com/callback`, scopes `openid profile email` (plus a groups
    claim if you use `OIDC_ALLOWED_GROUPS`).
@@ -151,7 +153,8 @@ and an OIDC provider.
    the subnet, its `ip_range` and Radicale's address in `compose.yaml`. Keep Radicale's
    address outside the `ip_range`, and the same in both places it appears: if they differ,
    the web app sends users' Radicale credentials to whatever answers at that address.
-6. **Start**: `docker compose up -d --build`
+6. **Start**: `docker compose up -d` pulls the published images and starts both containers.
+   To build them from your checkout instead, see [Container images](#container-images).
 7. **Route** two hostnames through your proxy (below), open `https://calendar.example.com`,
    sign in, create a calendar in **Settings**, then an app password for each device.
 
@@ -387,12 +390,32 @@ the password digests and the web session key.
 
 ## Container images
 
-Two images are built from this repo:
+Two images are built from this repo and published on Docker Hub for `linux/amd64`:
 
 | Image | Dockerfile | Contents |
 | --- | --- | --- |
-| `…-radicale` | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
-| `…-web` | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
+| [`hometinker12/radicale-oauth-webview-radicale`](https://hub.docker.com/r/hometinker12/radicale-oauth-webview-radicale) | `docker/radicale.Dockerfile` | Official Radicale image + plugin |
+| [`hometinker12/radicale-oauth-webview-web`](https://hub.docker.com/r/hometinker12/radicale-oauth-webview-web) | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
+
+Each release is tagged with its version (for example `0.1.2`) and `latest`. `compose.yaml`
+uses these images by default (`IMAGE_PREFIX` and `IMAGE_TAG`, see `.env.example`). The
+images run with `compose.yaml`, `config/radicale/config` and `scripts/init.sh` from your
+checkout, so keep the checkout on the release tag that matches the images (`v0.1.2` for
+`0.1.2`). To stay on one release, set `IMAGE_TAG` to its version in `.env`. To update,
+check out the new tag, set `IMAGE_TAG` to it, and run
+`docker compose pull && docker compose up -d`. Only the latest release gets security
+fixes (see [SECURITY.md](SECURITY.md)), so watch the repository's releases. A version tag
+on Docker Hub can be pushed again, so it is not a content pin; each image's
+`org.opencontainers.image.revision` label (`docker image inspect`) names the commit it
+was built from.
+
+To run images built from your checkout instead, set `IMAGE_PREFIX=radicale-oauth-webview`
+in `.env` and run `docker compose up -d --build`. With the default prefix, a local build
+is tagged with the Docker Hub name, and the next `docker compose pull` replaces it with
+the published image. If an `.env` copied from an older `.env.example` already sets that
+prefix, `docker compose up -d` without `--build` keeps running your last local build. On
+hosts that aren't `linux/amd64` the pull fails and Compose builds from the checkout under
+the Docker Hub name; set the prefix there too.
 
 Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
 Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`
@@ -418,7 +441,8 @@ docker run --rm -v "$PWD:/w" -w /w python:3.13-alpine sh -c '
 docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
 ```
 
-`compose.yaml` builds locally unless `IMAGE_PREFIX`/`IMAGE_TAG` point at published images.
+To use the result with Compose, set `IMAGE_PREFIX=radicale-oauth-webview` in `.env` as
+described above.
 
 ## Development
 
