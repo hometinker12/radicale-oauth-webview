@@ -542,7 +542,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
 # carry), which is all the app puts in links. fromisoformat() reads more than that
 # and differs by version: 20261127, 2026-W48-5 and a "Z" suffix from 3.11, T24:00:00
 # and fractions of a second in the offset from 3.14. A value is checked against this
-# first, so 3.10 through 3.14 accept the same ones.
+# first, so every supported version (3.10 and later) accepts the same ones.
 _LINK_TIME_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
     r"(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{6})?"
