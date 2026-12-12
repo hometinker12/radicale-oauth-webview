@@ -2,7 +2,7 @@
 #   docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
 # Both stages pin the base image by tag and digest, so builds are reproducible and
 # Dependabot can update the pins. Keep the two FROM lines identical.
-FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd AS build
+FROM python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732 AS build
 RUN python -m venv /venv
 # Dependencies and the build backend (setuptools) come from hashed pins; see the README
 # for how to regenerate them. The package itself is installed without resolving or
@@ -14,7 +14,7 @@ COPY src /src/src
 RUN /venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation /src \
     && /venv/bin/pip uninstall -y setuptools
 
-FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+FROM python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG CREATED=unknown

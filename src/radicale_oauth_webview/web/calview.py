@@ -94,10 +94,11 @@ def _guard_rrule() -> None:
     second.
 
     A cached rule replays the dates it has already built without new passes,
-    and recurring_ical_events 3.8.2 walks the master rule again for each
-    override that has its own RRULE and a lower SEQUENCE, so rules built
-    while a deadline is set are not cached. That makes a series with such
-    overrides slower, and long-running ones can reach the limit.
+    and recurring_ical_events (3.8.2 through 3.10.3 at least) walks the
+    master rule again for each override that has its own RRULE and a lower
+    SEQUENCE, so rules built while a deadline is set are not cached. That
+    makes a series with such overrides slower, and long-running ones can
+    reach the limit.
 
     Only rules built while a deadline is set are checked; they are marked
     when they are built. Others may be inside a cached rule set: dateutil
@@ -528,9 +529,38 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
                     if hit:
                         override, o_times = comp, comp_times
                         break
+            later = False
+            if override is None and occ_rid is not None:
+                # An occurrence after a RANGE=THISANDFUTURE override takes its
+                # details from the latest such override at or before it.
+                latest = None
+                for comp, cid, comp_times in found:
+                    try:
+                        if (_this_and_future(comp) and _not_after(cid, occ_rid, tz)
+                                and (latest is None or _not_after(latest[1], cid, tz))):
+                            latest = (comp, cid, comp_times)
+                    except OverflowError:
+                        continue
+                if latest is not None:
+                    override, _, o_times = latest
+                    later = True
             if override is not None:
                 master = override
-                if o_times:
+                if o_times and later:
+                    # The pages place each later occurrence where the override
+                    # moved the series, as all-day or timed like the series,
+                    # and the link carries that start: keep it, with the
+                    # override's duration (in whole days, at least one, for an
+                    # all-day series).
+                    o_start, o_end, _ = o_times
+                    length = o_end - o_start
+                    if all_day:
+                        length = timedelta(days=max(1, length.days))
+                    try:
+                        end = start + length
+                    except OverflowError:
+                        start, end, all_day = o_times
+                elif o_times:
                     start, end, all_day = o_times
     return EventDetail(
         summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
@@ -542,7 +572,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
 # carry), which is all the app puts in links. fromisoformat() reads more than that
 # and differs by version: 20261127, 2026-W48-5 and a "Z" suffix from 3.11, T24:00:00
 # and fractions of a second in the offset from 3.14. A value is checked against this
-# first, so 3.10 through 3.14 accept the same ones.
+# first, so every supported version (3.10 and later) accepts the same ones.
 _LINK_TIME_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
     r"(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{6})?"
@@ -563,6 +593,23 @@ def _rid_text(comp, tz: tzinfo) -> str:
         return value.isoformat()
     except Exception:  # none, or one that can't be shown: link by start only
         return ""
+
+
+def _this_and_future(comp) -> bool:
+    """Whether a changed occurrence also changes the occurrences after it."""
+    rid = comp.get("RECURRENCE-ID")
+    return str(rid.params.get("RANGE", "")).upper() == "THISANDFUTURE"
+
+
+def _not_after(rid, other, tz: tzinfo) -> bool:
+    """rid <= other, for two dates or two datetimes; False for anything else,
+    such as dates of different kinds or a RECURRENCE-ID that is a duration."""
+    if isinstance(rid, datetime) and isinstance(other, datetime):
+        return _local(rid, tz) <= _local(other, tz)
+    if (isinstance(rid, date) and isinstance(other, date)
+            and not isinstance(rid, datetime) and not isinstance(other, datetime)):
+        return rid <= other
+    return False
 
 
 def _same_instance(rid: When, start: When, tz: tzinfo) -> bool:

@@ -6,15 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-12
+
 ### Changed
 - `compose.yaml` and `.env.example` now use the images published on Docker Hub,
   `hometinker12/radicale-oauth-webview-radicale` and `-web` (`linux/amd64`), so without
   an `.env` `docker compose up -d` pulls them instead of building from your checkout.
-  Keep the checkout on the release tag that matches the images (`v0.1.2` for `0.1.2`).
+  Keep the checkout on the release tag that matches the images (`v0.1.3` for `0.1.3`).
   To keep building locally, set `IMAGE_PREFIX=radicale-oauth-webview` in `.env` and run
   `docker compose up -d --build`. An `.env` copied from the old `.env.example` already
   sets that prefix, so it keeps building locally; remove the line to switch to the
   published images.
+- The web image updates recurring-ical-events to 3.10.3 and x-wr-timezone to 3.0.0.
+  An item whose calendar names an unknown time zone in `X-WR-TIMEZONE` is now shown
+  instead of skipped, and a lowercase `RANGE=thisandfuture` on a changed occurrence
+  now applies to the occurrences after it, as the uppercase form already did.
+
+### Fixed
+- The event page of an occurrence after a changed occurrence with
+  `RANGE=THISANDFUTURE` shows that change, as the month and agenda views do: its
+  title, location, description and length, at the time that was clicked. It used to
+  show the original event, or the changed occurrence's own day. The package now needs
+  recurring-ical-events 3.10 or later, which gives each such occurrence its own
+  `RECURRENCE-ID`; pip installs it on upgrade.
 
 ## [0.1.2] - 2026-12-07
 
@@ -254,7 +268,8 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hometinker12/radicale-oauth-webview/releases/tag/v0.1.0

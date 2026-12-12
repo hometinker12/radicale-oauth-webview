@@ -26,7 +26,7 @@ web = [
     "requests>=2.31",
     "gunicorn>=22",
     "icalendar>=6.0",
-    "recurring-ical-events>=3.3",
+    "recurring-ical-events>=3.10",
     "python-dateutil>=2.8.1",
     "defusedxml>=0.7",
     "tzdata",
