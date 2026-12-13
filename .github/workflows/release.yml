@@ -5,9 +5,26 @@ name: Release
 # unless that release already exists, then builds both images and pushes them to
 # Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, the Docker Hub account (or, for an
-# organization access token, the organization) that DOCKERHUB_TOKEN belongs to, and
-# DOCKERHUB_TOKEN, which must be able to push to the IMAGE_PREFIX repositories below.
+# Keep DOCKERHUB_USERNAME and DOCKERHUB_TOKEN in the "dockerhub" environment, limited
+# to the main branch, and protect main too (a ruleset that requires a pull request and
+# blocks force-push and deletion); a branch policy doesn't stop anyone who can push to
+# main. DOCKERHUB_USERNAME is the Docker Hub account (or, for an organization access
+# token, the organization) that DOCKERHUB_TOKEN belongs to. Until they are moved, the
+# docker job reads the repository secrets of the same names, which a workflow on any
+# branch can read. To move them:
+#   1. Create the environment (Settings > Environments > dockerhub). Under deployment
+#      branches choose "Selected branches and tags" with one branch rule, main, and
+#      no tag rules. Don't choose "Protected branches only": no branch is protected
+#      by default, so the docker job would fail.
+#   2. Add the two secrets, then check the names with
+#      gh api repos/<owner>/<repo>/environments/dockerhub/secrets (names only).
+#   3. Delete the repository secrets right away. A successful release proves nothing:
+#      a mistyped environment secret silently falls back to the repository one.
+# Runs started by fork pull requests are stopped by the release job's
+# workflow_run.event == 'push' condition, not by the environment (a fork branch named
+# main also matches branches: [main] below).
+#
+# DOCKERHUB_TOKEN must be able to push to the IMAGE_PREFIX repositories below.
 # The images always go to IMAGE_PREFIX, whichever account logs in; a token that can't
 # push there fails the docker job after the GitHub release has been created (fix the
 # secret, then use "Re-run failed jobs"; re-running all jobs finds the release and
@@ -96,6 +113,9 @@ jobs:
     needs: release
     if: needs.release.outputs.created == 'true'
     runs-on: ubuntu-latest
+    # Don't switch to "deployment: false"; GitHub's docs don't say branch policies
+    # still apply without a deployment.
+    environment: dockerhub
     strategy:
       matrix:
         image: [radicale, web]

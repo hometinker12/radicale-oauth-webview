@@ -902,6 +902,26 @@ def test_release_workflow_builds_without_the_shared_cache():
     assert buildx["with"]["cache-binary"] is False
 
 
+def test_release_workflow_keeps_docker_hub_secrets_in_the_push_job():
+    # Only the docker job of release.yml mentions DOCKERHUB_ and it runs in the
+    # dockerhub environment; no workflow-level env, other job or ci.yml mentions it.
+    # The docker job needs the release job, which only runs for push events.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    docker = workflow["jobs"]["docker"]
+    assert docker["environment"] == "dockerhub"
+    assert "secrets.DOCKERHUB_TOKEN" in yaml.safe_dump(docker)
+    assert "DOCKERHUB_" not in yaml.safe_dump(workflow.get("env", {}))
+    for name, job in workflow["jobs"].items():
+        if name != "docker":
+            assert "environment" not in job, name
+            assert "DOCKERHUB_" not in yaml.safe_dump(job), name
+    assert "DOCKERHUB_" not in (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "github.event.workflow_run.event == 'push'" in workflow["jobs"]["release"]["if"]
+    assert "release" in docker["needs"]
+    assert "needs.release.outputs.created" in docker["if"]
+
+
 def _csrf_state(app):
     """Everything a POST route of the app can change, for user alice."""
     store = app.test_store
