@@ -281,6 +281,34 @@ def test_failed_logins_are_padded_and_successful_ones_are_not(radicale_server):
         assert seconds < 0.25
 
 
+def test_password_with_a_lone_surrogate_is_padded_like_a_wrong_one(radicale_server):
+    _, pw = radicale_server["store"].create("alice", "Phone")
+    auth = padded_auth(failed_auth_delay_min=0.3, failed_auth_delay_max=1.0)
+    for password in ("\ud800", pw + "\udc80", service.PREFIX + "\ud800"):
+        user, seconds = timed_login(auth, "alice", password)
+        assert user == ""
+        assert 0.28 <= seconds < 0.6
+
+
+def test_password_with_a_lone_surrogate_gets_401_not_500(radicale_server):
+    import base64
+
+    _, pw = radicale_server["store"].create("alice", "Phone")
+
+    def propfind_unicode_escape(credentials):
+        # Radicale decodes the credentials with the charset the client names, so
+        # unicode_escape turns the text \ud800 into a lone surrogate.
+        return requests.request(
+            "PROPFIND", radicale_server["url"] + "/alice/",
+            headers={"Depth": "0", "Content-Type": "text/xml; charset=unicode_escape",
+                     "Authorization": "Basic " + base64.b64encode(credentials).decode()},
+            timeout=10)
+
+    assert propfind_unicode_escape(b"alice:\\ud800").status_code == 401
+    assert propfind_unicode_escape(b"alice:svc1:\\udc80").status_code == 401
+    assert propfind_unicode_escape(b"alice:" + pw.encode()).status_code == 207
+
+
 def test_slow_failure_raises_padding_for_later_ones(radicale_server):
     auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=1.0)
     assert timed_login(auth, "bob", "wrong")[1] < 0.2

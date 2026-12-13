@@ -44,6 +44,18 @@ def _auth_option(configuration, name):
         return FAILED_DELAY_DEFAULTS[name]
 
 
+def _encodes_as_utf8(text):
+    """Whether `text` encodes as UTF-8, which hashing it in store.digest and
+    service.verify needs. Radicale decodes the credentials with the charset the
+    client names in Content-Type, so one such as unicode_escape can put a lone
+    surrogate in them."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 class Auth(auth.BaseAuth):
     def __init__(self, configuration) -> None:
         super().__init__(configuration)
@@ -82,7 +94,7 @@ class Auth(auth.BaseAuth):
             time.sleep(target - elapsed)
 
     def _check(self, login: str, password: str) -> str:
-        if not valid_username(login):
+        if not valid_username(login) or not _encodes_as_utf8(password):
             return ""
         if password.startswith(service.PREFIX):
             return login if service.verify(self._service_secret, login, password) else ""

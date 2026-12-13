@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A login whose password Radicale decoded to text that cannot be encoded as UTF-8 (a
+  lone surrogate) now fails like a wrong password, with 401 after the failed-login
+  padding. A client could cause this by naming a charset such as `unicode_escape` or
+  `utf-7` in the request's `Content-Type`; Radicale used to answer 500 at once, without
+  the padding.
+
 ## [0.1.3] - 2026-12-12
 
 ### Changed
