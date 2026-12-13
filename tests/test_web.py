@@ -859,6 +859,34 @@ def test_compose_reaches_radicale_by_its_fixed_address():
                     assert fixed not in (claimed, getattr(claimed, "ipv4_mapped", None)), name
 
 
+def test_release_workflow_pushes_the_images_compose_pulls():
+    # The release must push to the namespace compose.yaml and .env.example pull from,
+    # not to one derived from a secret that could name another account.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    compose = yaml.safe_load((root / "compose.yaml").read_text(encoding="utf-8"))
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    prefix = workflow["env"]["IMAGE_PREFIX"]
+    assert "${{" not in prefix
+    for name in ("radicale", "web"):
+        expr = f"${{IMAGE_PREFIX:-{prefix}}}-{name}:${{IMAGE_TAG:-latest}}"
+        image = compose["services"][name]["image"]
+        # Either the whole value or nested as ${VAR:-<expr>}.
+        assert re.search(rf"(^|:-){re.escape(expr)}(\}}|$)", image), image
+    assert re.findall(r"^IMAGE_PREFIX=(.*)$", env_example, re.M) == [prefix]
+    docker = workflow["jobs"]["docker"]
+    assert docker["strategy"]["matrix"]["image"] == ["radicale", "web"]
+    [push] = [step for step in docker["steps"]
+              if str(step.get("uses", "")).startswith("docker/build-push-action@")]
+    # A job or step env would shadow the top-level IMAGE_PREFIX.
+    for env in (docker.get("env"), push.get("env"), workflow["jobs"]["release"].get("env")):
+        assert "IMAGE_PREFIX" not in (env or {})
+    assert push["with"]["tags"].splitlines() == [
+        "${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:${{ needs.release.outputs.version }}",
+        "${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:latest",
+    ]
+
+
 def _csrf_state(app):
     """Everything a POST route of the app can change, for user alice."""
     store = app.test_store

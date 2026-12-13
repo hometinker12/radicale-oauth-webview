@@ -5,7 +5,12 @@ name: Release
 # unless that release already exists, then builds both images and pushes them to
 # Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
+# Required repository secrets: DOCKERHUB_USERNAME, the Docker Hub account that
+# DOCKERHUB_TOKEN belongs to, and DOCKERHUB_TOKEN, which must be able to push to the
+# IMAGE_PREFIX repositories below. The images always go to IMAGE_PREFIX, whichever
+# account logs in; a token that can't push there fails the docker job after the GitHub
+# release has been created (fix the secret, then use "Re-run failed jobs"; re-running
+# all jobs finds the release and skips the push).
 
 on:
   workflow_run:
@@ -19,6 +24,11 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # The default IMAGE_PREFIX of compose.yaml and .env.example; change them together
+  # (tests/test_web.py checks that they match).
+  IMAGE_PREFIX: hometinker12/radicale-oauth-webview
 
 jobs:
   release:
@@ -96,11 +106,10 @@ jobs:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
           push: true
-          # Same names as compose.yaml's default ${IMAGE_PREFIX}-radicale / -web,
-          # as long as DOCKERHUB_USERNAME is the namespace compose.yaml names.
+          # The names compose.yaml pulls by default: ${IMAGE_PREFIX}-radicale and -web.
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:${{ needs.release.outputs.version }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:latest
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:${{ needs.release.outputs.version }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:latest
           build-args: |
             VERSION=${{ needs.release.outputs.version }}
             REVISION=${{ github.event.workflow_run.head_sha }}
