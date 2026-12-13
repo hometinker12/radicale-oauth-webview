@@ -887,6 +887,21 @@ def test_release_workflow_pushes_the_images_compose_pulls():
     ]
 
 
+def test_release_workflow_builds_without_the_shared_cache():
+    # CI writes the Actions cache and its code is not trusted like the release job,
+    # which holds the Docker Hub token; the release must not read or write it.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    [push] = [step for step in workflow["jobs"]["docker"]["steps"]
+              if str(step.get("uses", "")).startswith("docker/build-push-action@")]
+    assert "cache-from" not in push["with"]
+    assert "cache-to" not in push["with"]
+    assert push["with"]["no-cache"] is True
+    [buildx] = [step for step in workflow["jobs"]["docker"]["steps"]
+                if str(step.get("uses", "")).startswith("docker/setup-buildx-action@")]
+    assert buildx["with"]["cache-binary"] is False
+
+
 def _csrf_state(app):
     """Everything a POST route of the app can change, for user alice."""
     store = app.test_store

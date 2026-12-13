@@ -95,6 +95,8 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
+          # Do not restore or save the buildx binary through the shared Actions cache.
+          cache-binary: false
           # The builder pushes with the Docker Hub credentials, so pin it by digest
           # instead of the mutable buildx-stable-1 tag. Dependabot does not update
           # this. To bump it, take the latest release from moby/buildkit's GitHub
@@ -123,5 +125,7 @@ jobs:
             VERSION=${{ needs.release.outputs.version }}
             REVISION=${{ github.event.workflow_run.head_sha }}
             CREATED=${{ steps.date.outputs.created }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # No cache-from/cache-to: the Actions cache CI writes is not a trust boundary,
+          # so a poisoned layer there must not reach the pushed images. no-cache also
+          # skips any local cache.
+          no-cache: true
