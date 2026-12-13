@@ -5,12 +5,22 @@ name: Release
 # unless that release already exists, then builds both images and pushes them to
 # Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, the Docker Hub account that
-# DOCKERHUB_TOKEN belongs to, and DOCKERHUB_TOKEN, which must be able to push to the
-# IMAGE_PREFIX repositories below. The images always go to IMAGE_PREFIX, whichever
-# account logs in; a token that can't push there fails the docker job after the GitHub
-# release has been created (fix the secret, then use "Re-run failed jobs"; re-running
-# all jobs finds the release and skips the push).
+# Required repository secrets: DOCKERHUB_USERNAME, the Docker Hub account (or, for an
+# organization access token, the organization) that DOCKERHUB_TOKEN belongs to, and
+# DOCKERHUB_TOKEN, which must be able to push to the IMAGE_PREFIX repositories below.
+# The images always go to IMAGE_PREFIX, whichever account logs in; a token that can't
+# push there fails the docker job after the GitHub release has been created (fix the
+# secret, then use "Re-run failed jobs"; re-running all jobs finds the release and
+# skips the push).
+#
+# Make DOCKERHUB_TOKEN a Docker Hub personal access token with the "Repo Read & Write"
+# permission: it can push to any repository the account manages, but cannot delete
+# images or manage repositories. Don't use the account password or a token that can
+# delete. A personal access token can't be limited to particular repositories. When
+# IMAGE_PREFIX is an organization's namespace on a Docker Team or Business plan, an
+# organization access token with the Image Push scope on just these two repositories
+# is narrower. Give the token an expiration date and replace the secret before it
+# expires.
 
 on:
   workflow_run:
