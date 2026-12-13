@@ -398,7 +398,8 @@ Two images are built from this repo and published on Docker Hub for `linux/amd64
 | [`hometinker12/radicale-oauth-webview-web`](https://hub.docker.com/r/hometinker12/radicale-oauth-webview-web) | `docker/web.Dockerfile` | Web app (gunicorn, non-root, uid 1000) |
 
 Each release is tagged with its version (for example `0.1.3`) and `latest`. `compose.yaml`
-uses these images by default (`IMAGE_PREFIX` and `IMAGE_TAG`, see `.env.example`). The
+uses these images by default (`IMAGE_PREFIX` and `IMAGE_TAG`, or `RADICALE_IMAGE` and
+`WEB_IMAGE` to name each image in full; see `.env.example`). The
 images run with `compose.yaml`, `config/radicale/config` and `scripts/init.sh` from your
 checkout, so keep the checkout on the release tag that matches the images (`v0.1.3` for
 `0.1.3`). To stay on one release, set `IMAGE_TAG` to its version in `.env`. To update,
@@ -408,6 +409,35 @@ fixes (see [SECURITY.md](SECURITY.md)), so watch the repository's releases. A ve
 on Docker Hub can be pushed again, so it is not a content pin; each image's
 `org.opencontainers.image.revision` label (`docker image inspect`) names the commit it
 was built from.
+
+To pin the images by digest, whose content, unlike a tag's, a later push can't change,
+set both `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` to `<image>:<version>@sha256:<digest>`,
+for the same release, and set `IMAGE_TAG` to that version too, so that an override you
+leave out doesn't fall back to `latest`. Each override replaces `IMAGE_PREFIX` and
+`IMAGE_TAG` for its image. Find a release's digest with
+`docker buildx imagetools inspect <image>:<version> --format '{{.Manifest.Digest}}'`,
+which asks Docker Hub, or, for an image you have pulled from it, with
+`docker image inspect --format '{{index .RepoDigests 0}}' <image>:<version>` (it prints
+`<repo>@sha256:...` without the tag, so copy the `sha256:` part; it fails for an image
+you built locally). Docker pulls by digest and ignores the tag, so copy the digest of the
+tag you mean. The digest pins what Docker Hub served when you looked it up; it doesn't
+prove who pushed it. Run `docker compose pull` before the first `docker compose up -d`,
+so that a digest that can't be pulled (a typo, or a host that isn't `linux/amd64`) fails
+there, and then check that each image is the release you checked out:
+`docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' <image>@sha256:<digest>`
+must print that version. To update, check out the new tag, replace the version and both
+digests, and run `docker compose pull && docker compose up -d`. A pinned digest gets no
+security fixes until you change it.
+
+Observed with Docker Compose v5.7.0: `docker compose build` and `--build` fail with
+"build tag cannot contain a digest" while an override has a digest, and plain
+`docker compose up` reports the same error when the digest can't be pulled. To build one
+image and pin the other, set `IMAGE_PREFIX=radicale-oauth-webview` too, run
+`docker compose build <built service>`, then `docker compose up -d` without `--build`.
+To update, run `docker compose pull <pinned service>`, `docker compose build <built service>`
+and `docker compose up -d`; a plain `docker compose pull` fails on the locally built
+image. Don't use `docker compose pull --ignore-buildable`: both services have a build
+section, so it skips both images.
 
 To run images built from your checkout instead, set `IMAGE_PREFIX=radicale-oauth-webview`
 in `.env` and run `docker compose up -d --build`. With the default prefix, a local build

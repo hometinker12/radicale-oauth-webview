@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` set the full reference of each Compose
+  image, so you can pin the images by digest (`...@sha256:...`) rather than by a tag that
+  can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the
+  images as before. Compose can't build an image named by digest, so leave them unset
+  when you use `--build`; see README.md.
+
 ### Fixed
 - A login whose password Radicale decoded to text that cannot be encoded as UTF-8 (a
   lone surrogate) now fails like a wrong password, with 401 after the failed-login

@@ -6,9 +6,12 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import re
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -920,6 +923,53 @@ def test_release_workflow_keeps_docker_hub_secrets_in_the_push_job():
     assert "github.event.workflow_run.event == 'push'" in workflow["jobs"]["release"]["if"]
     assert "release" in docker["needs"]
     assert "needs.release.outputs.created" in docker["if"]
+
+
+DEFAULT_RADICALE = "hometinker12/radicale-oauth-webview-radicale"
+DEFAULT_WEB = "hometinker12/radicale-oauth-webview-web"
+
+
+@pytest.mark.parametrize("env, radicale, web", [
+    ({}, f"{DEFAULT_RADICALE}:latest", f"{DEFAULT_WEB}:latest"),
+    ({"IMAGE_PREFIX": "radicale-oauth-webview", "IMAGE_TAG": "9.9.9"},
+     "radicale-oauth-webview-radicale:9.9.9", "radicale-oauth-webview-web:9.9.9"),
+    ({"RADICALE_IMAGE": "example.com/r@sha256:" + "a" * 64, "IMAGE_TAG": "9.9.9"},
+     "example.com/r@sha256:" + "a" * 64, f"{DEFAULT_WEB}:9.9.9"),
+    ({"WEB_IMAGE": "example.com/w:1.0@sha256:" + "b" * 64},
+     f"{DEFAULT_RADICALE}:latest", "example.com/w:1.0@sha256:" + "b" * 64),
+    ({"RADICALE_IMAGE": "", "WEB_IMAGE": ""}, f"{DEFAULT_RADICALE}:latest", f"{DEFAULT_WEB}:latest"),
+], ids=["defaults", "prefix-and-tag", "radicale-digest", "web-digest", "empty-override"])
+def test_compose_image_overrides(tmp_path, env, radicale, web):
+    # RADICALE_IMAGE and WEB_IMAGE replace IMAGE_PREFIX and IMAGE_TAG for one image;
+    # unset or empty, the prefix and tag still choose it.
+    def unavailable(reason):
+        # The CI test job has Compose, so it must not skip this silently.
+        (pytest.fail if os.environ.get("CI", "").lower() in ("1", "true") else pytest.skip)(reason)
+
+    if shutil.which("docker") is None:
+        unavailable("the docker CLI is not installed")
+    try:
+        version = subprocess.run(["docker", "compose", "version"], capture_output=True,
+                                 timeout=60)
+    except subprocess.TimeoutExpired:
+        unavailable("docker compose version timed out")
+    if version.returncode != 0:
+        unavailable("the docker compose plugin is not installed")
+    shutil.copy(Path(__file__).parent.parent / "compose.yaml", tmp_path / "compose.yaml")
+    (tmp_path / "shared.env").write_text("", encoding="utf-8")
+    (tmp_path / "web.env").write_text("", encoding="utf-8")
+    drop = {"IMAGE_PREFIX", "IMAGE_TAG", "RADICALE_IMAGE", "WEB_IMAGE", "PROXY_NETWORK"}
+    proc_env = {k: v for k, v in os.environ.items()
+                if k not in drop and not k.startswith("COMPOSE_")}
+    proc_env.update(env)
+    result = subprocess.run(
+        ["docker", "compose", "--project-directory", str(tmp_path),
+         "-f", str(tmp_path / "compose.yaml"), "config", "--format", "json"],
+        capture_output=True, text=True, env=proc_env, timeout=60)
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    assert services["radicale"]["image"] == radicale
+    assert services["web"]["image"] == web
 
 
 def _csrf_state(app):
