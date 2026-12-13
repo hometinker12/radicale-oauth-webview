@@ -94,6 +94,15 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The builder pushes with the Docker Hub credentials, so pin it by digest
+          # instead of the mutable buildx-stable-1 tag. Dependabot does not update
+          # this. To bump it, take the latest release from moby/buildkit's GitHub
+          # releases (check its security advisories), run
+          # `docker buildx imagetools inspect moby/buildkit:<tag>` and copy the
+          # top-level index Digest. Change the tag and the digest together, here and
+          # in ci.yml; the digest decides what runs.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
