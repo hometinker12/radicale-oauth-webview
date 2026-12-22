@@ -163,7 +163,8 @@ def _guard_rrule() -> None:
     if getattr(info.ddayset, "_deadline_guard", False):
         return
     for name in ("ydayset", "mdayset", "wdayset", "ddayset"):
-        def dayset(self, *args, _original=getattr(info, name)):
+        # A default on purpose: each wrapper keeps the original of its own name.
+        def dayset(self, *args, _original=getattr(info, name)):  # noqa: B008
             checked = (getattr(_limit, "deadline", None) is not None
                        and getattr(self.rrule, "_guarded", False))
             if checked:
@@ -401,13 +402,14 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
         # keep the value referenced so that its id() is not reused.
         texts: dict[int, tuple[object, str]] = {}
 
+        # Called only within this iteration, so it sees this item's texts.
         def text(comp, name: str, default: str = "") -> str:
             value = comp.get(name)
             if value is None:
                 return default
-            if id(value) not in texts:
-                texts[id(value)] = (value, str(value).strip()[:MAX_LIST_TEXT])
-            return texts[id(value)][1]
+            if id(value) not in texts:  # noqa: B023
+                texts[id(value)] = (value, str(value).strip()[:MAX_LIST_TEXT])  # noqa: B023
+            return texts[id(value)][1]  # noqa: B023
 
         unusable = False  # an occurrence without a start
         for comp in comps:

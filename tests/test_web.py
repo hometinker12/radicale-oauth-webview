@@ -682,7 +682,7 @@ def web_image_logger(tmp_path):
     saved = [(log.propagate, log.level) for log in logs]
     logger = cfg.logger_class(cfg)
     yield logger
-    for log, (propagate, level) in zip(logs, saved):
+    for log, (propagate, level) in zip(logs, saved, strict=True):
         for handler in log.handlers[:]:
             handler.close()
             log.removeHandler(handler)
@@ -694,7 +694,6 @@ def test_web_image_access_log_line_has_no_code_and_no_forged_line(web_image_logg
                                                                   tmp_path):
     forged = '192.0.2.9 - - [x] "GET /admin HTTP/1.1" 200'
     raw = "/x%0a" + forged.replace(" ", "%20").replace('"', "%22")
-    user = b"alice\n" + forged.encode() + "\u2028".encode() + b":pw"
     environ = {"REQUEST_METHOD": "GET", "RAW_URI": raw + "?code=s3cr3t&state=x",
                "PATH_INFO": "/x\n" + forged, "QUERY_STRING": "code=s3cr3t&state=x",
                "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "192.0.2.1",
@@ -1077,6 +1076,42 @@ def test_ci_runs_the_suite_on_windows():
     [install] = [step for step in job["steps"] if step.get("name") == "Install"]
     assert install["shell"] == "bash"
     assert workflow["jobs"]["docker-build"]["needs"] == "test"
+
+
+def test_ci_checks_the_code_with_ruff():
+    # A CI job runs `ruff check .` with the one ruff version that the lint extra pins,
+    # as a local run does. Ruff's settings are the line length and the small rule set,
+    # and no other config file replaces them for src/ or tests/.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["lint"]
+    # Nothing may skip the job or a step, ignore its failure or run it elsewhere.
+    # With `needs`, a failure in the other job would skip this one.
+    for item in [job, *job["steps"]]:
+        assert "if" not in item and "continue-on-error" not in item
+        assert "shell" not in item and "working-directory" not in item
+    assert "needs" not in job
+    assert "defaults" not in workflow and "defaults" not in job
+    runs = [step["run"] for step in job["steps"] if "run" in step]
+    assert runs == ['pip install -e ".[lint]"', "ruff check ."]
+    # Read as text: Python 3.10 has no tomllib.
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    lines = [line.strip() for line in pyproject.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    # No other line names ruff, so no other table or dotted key adds a setting.
+    pin, *tables = [line for line in lines if "ruff" in line]
+    assert re.fullmatch(r'lint = \["ruff==[0-9]+\.[0-9]+\.[0-9]+"\]', pin)
+    assert tables == ["[tool.ruff]", "[tool.ruff.lint]"]
+    start = lines.index("[tool.ruff]")
+    end = next((i for i in range(start, len(lines))
+                if lines[i].startswith("[") and "ruff" not in lines[i]), len(lines))
+    assert lines[start:end] == ["[tool.ruff]", "line-length = 115",
+                                "[tool.ruff.lint]", 'select = ["E", "F", "B"]']
+    # Ruff takes the config file nearest to the code, and ruff.toml before pyproject.toml.
+    names = ["ruff.toml", ".ruff.toml"]
+    assert not [name for name in names if (root / name).exists()]
+    assert not [path for top in ("src", "tests") for name in [*names, "pyproject.toml"]
+                for path in (root / top).rglob(name)]
 
 
 def test_image_scan_ignore_entries_have_a_reason_and_an_expiry():

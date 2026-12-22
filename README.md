@@ -553,7 +553,8 @@ described above.
 ```sh
 python -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -e ".[test]"
+pip install -e ".[test,lint]"
+ruff check .
 pytest
 ```
 

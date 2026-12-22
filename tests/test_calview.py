@@ -23,7 +23,7 @@ def ics(*events: str) -> str:
 
 
 def vevent(uid, summary, start, end=None, extra=""):
-    lines = [f"BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20260101T000000Z", f"SUMMARY:{summary}", start]
+    lines = ["BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20260101T000000Z", f"SUMMARY:{summary}", start]
     if end:
         lines.append(end)
     if extra:
@@ -639,7 +639,7 @@ def test_event_detail_keeps_the_series_kind_after_a_this_and_future_override(mas
     item = ics(vevent("r", "Master", *master, "RRULE:FREQ=DAILY;COUNT=7"),
                vevent("r", "Changed", *override))
     shown = sorted(expand([("r.ics", item)]), key=lambda e: e.sort_key)
-    pairs = [(e, d) for e, d in zip(shown, _link_details(item))
+    pairs = [(e, d) for e, d in zip(shown, _link_details(item), strict=True)
              if e.all_day == all_day and e.summary == "Changed"
              and e.rid[:10] > "2026-11-04"]
     assert [e.rid[:10] for e, _ in pairs] == [

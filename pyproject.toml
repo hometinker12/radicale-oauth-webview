@@ -35,6 +35,8 @@ web = [
     "tzdata",
 ]
 test = ["pytest>=8", "pyyaml>=6", "radicale>=3.5", "radicale-oauth-webview[web]"]
+# Pinned, so that local and CI runs report the same findings.
+lint = ["ruff==0.17.8"]
 
 [project.urls]
 Source = "https://github.com/hometinker12/radicale-oauth-webview"
@@ -51,6 +53,14 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "radicale_oauth_webview.web" = ["templates/*.html", "static/*.css"]
+
+[tool.ruff]
+# Above the longest existing line: the code is not reformatted.
+line-length = 115
+
+[tool.ruff.lint]
+# pycodestyle errors, pyflakes and bugbear.
+select = ["E", "F", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
