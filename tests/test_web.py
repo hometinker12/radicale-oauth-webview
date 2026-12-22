@@ -451,7 +451,7 @@ def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch,
     c = signed_in(app)
     create = Store.create
 
-    def end_sessions_then_create(self, username, label):
+    def end_sessions_then_create(self, username, label, expires_days):
         if meanwhile == "revoke-user":
             assert cli_main(["--db", app.radicale["db"], "revoke-user", username]) == 0
         else:  # an operator cleaning up by hand
@@ -459,13 +459,87 @@ def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch,
             with db:
                 db.execute("DELETE FROM web_sessions WHERE username = ?", (username,))
             db.close()
-        return create(self, username, label)
+        return create(self, username, label, expires_days)
 
     monkeypatch.setattr(Store, "create", end_sessions_then_create)
     r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
     assert r.status_code == 400 and b"Your session expired" in r.data
     assert app.test_store.list("alice") == []
     assert _audit(caplog) == []  # revoked again, so no creation to record
+
+
+def _store_clock(monkeypatch, when):
+    """Freeze the clock of the store only, so that sessions don't age."""
+    now = int(datetime.fromisoformat(when).timestamp())
+    monkeypatch.setattr(store_mod, "time", SimpleNamespace(
+        time=lambda: now, monotonic=time.monotonic, sleep=time.sleep))
+    return now
+
+
+@pytest.mark.parametrize("choice, days, shown", [
+    ("", None, "Never"),
+    ("30", 30, "Tue, Mar 31, 2026 11:30am"),
+    ("90", 90, "Sat, May 30, 2026 11:30am"),
+    ("365", 365, "Mon, Mar 1, 2027 10:30am"),
+])
+def test_app_password_expiry_choice_is_stored_and_shown(app, monkeypatch, caplog,
+                                                        choice, days, shown):
+    now = _store_clock(monkeypatch, "2026-03-01T15:30:00+00:00")
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords",
+               data={"csrf": "tok", "label": "Guest", "expires": choice})
+    assert r.status_code == 200
+    [entry] = app.test_store.list("alice")
+    assert entry.expires_at == (None if days is None else now + days * 86400)
+    assert f"<dt>Expires</dt><dd>{shown}</dd>" in r.get_data(as_text=True)
+    assert _audit(caplog) == [
+        f'audit action=app-password-create user="alice" id="{entry.id}" label="Guest"'
+        f' expires_days="{days or "never"}"']
+    password = re.search(rb'class="secret">([a-z0-9-]+)<', r.data).group(1).decode()
+    assert _propfind_status(app, password) == 207
+
+
+@pytest.mark.parametrize("choice", ["0", "1", "31", "-30", "030", "30 ", "3650", "never", "None"])
+def test_app_password_with_another_expiry_is_refused(app, caplog, choice):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords",
+               data={"csrf": "tok", "label": "Phone", "expires": choice})
+    assert r.status_code == 400 and b"Unknown expiry choice." in r.data
+    assert app.test_store.list("alice", include_revoked=True) == []
+    assert _audit(caplog) == []
+
+
+def test_settings_offers_expiry_choices_and_shows_each_expiry(app):
+    c = signed_in(app)
+    entries = {label: app.test_store.create("alice", label, days)[0]
+               for label, days in (("Forever", None), ("Later", 30), ("Gone", 30))}
+    db = sqlite3.connect(app.radicale["db"])
+    with db:
+        for label, when in (("Later", "2099-06-15T16:00:00+00:00"),
+                            ("Gone", "2026-01-02T16:00:00+00:00")):
+            db.execute("UPDATE app_passwords SET expires_at = ? WHERE id = ?",
+                       (int(datetime.fromisoformat(when).timestamp()), entries[label].id))
+    db.close()
+    page = c.get("/settings").get_data(as_text=True)
+    select = page.split('<select name="expires">', 1)[1].split("</select>", 1)[0]
+    assert re.findall(r'<option value="([^"]*)">([^<]*)</option>', select) == [
+        ("", "Never"), ("30", "After 30 days"), ("90", "After 90 days"),
+        ("365", "After 365 days")]
+    assert "<th>Last synced</th><th>Expires</th>" in page
+    for label, shown in (("Forever", "Never"), ("Later", "Mon, Jun 15, 2099 12pm"),
+                         ("Gone", "Expired")):
+        row = page.split(f"<td>{label}</td>", 1)[1].split("</tr>", 1)[0]
+        # Created, last synced, expires.
+        assert re.findall(r'<td class="muted">([^<]*)</td>', row)[2] == shown, label
+        url = f"/settings/app-passwords/{entries[label].id}/revoke"
+        confirm = c.get(url).get_data(as_text=True)
+        assert f"<dt>Expires</dt><dd>{shown}</dd>" in confirm, label
+        assert ("This password has expired" in confirm) == (label == "Gone")
+        assert ("will stop syncing" in confirm) == (label != "Gone")
+    # An expired one can still be revoked.
+    assert c.post(f"/settings/app-passwords/{entries['Gone'].id}/revoke",
+                  data={"csrf": "tok"}).status_code == 302
+    assert sorted(e.label for e in app.test_store.list("alice")) == ["Forever", "Later"]
 
 
 def test_signing_in_again_keeps_other_sessions(app, monkeypatch):
@@ -3040,7 +3114,8 @@ def test_audit_lines_for_app_passwords(app, caplog):
         assert r.status_code == 302
     assert app.test_store.verify("bob", password)
     assert _audit(caplog) == [
-        f'audit action=app-password-create user="alice" id="{entry.id}" label="a b user=bob"',
+        f'audit action=app-password-create user="alice" id="{entry.id}" label="a b user=bob"'
+        ' expires_days="never"',
         f'audit action=app-password-revoke user="alice" id="{entry.id}"']
 
 

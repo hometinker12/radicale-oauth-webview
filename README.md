@@ -28,7 +28,8 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   (a recurring task shows its next open occurrence).
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
-  create and revoke app passwords with "last synced" times; timezone, week start, 12/24-hour clock.
+  create and revoke app passwords, optionally expiring, with "last synced" times; timezone,
+  week start, 12/24-hour clock.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
@@ -62,7 +63,9 @@ Month view on a phone:
 
 - **App passwords**: 24 random characters (~119 bits), shown once, stored as SHA-256
   digests (a slow hash adds nothing at that entropy and would make every sync request
-  expensive), bound to one username, revocable per device; no more can be created once a user has 50 active.
+  expensive), bound to one username, revocable per device, optionally expiring (an expired one
+  is refused like a wrong one); no more can be created once a user has 50 that are neither
+  revoked nor expired.
 - **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
   computed per request, never stored or sent to a browser; each credential is valid only
   for its one user. In `compose.yaml` the web app sends it to Radicale's fixed address on
@@ -316,6 +319,7 @@ a second are enough, well within the Traefik example's rate limit. On Radicale n
 
 ```sh
 docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
+docker compose exec radicale /app/bin/radicale-apppass create alice "Guest tablet" --expires-days 30
 docker compose exec radicale /app/bin/radicale-apppass list
 docker compose exec radicale /app/bin/radicale-apppass revoke <id>
 docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
@@ -331,18 +335,26 @@ Radicale lowercases every login, so a password stored for `Alice` could never ma
 logins in your deployment (`lc_username = False`), pass `--keep-case` to store the name
 as given.
 
-Revoked app passwords stay in the database, and `list --all` shows them, so you can see
-what was revoked and when it was last used. `prune --older-than DAYS` (DAYS is at least 1)
-deletes the ones revoked more than DAYS days ago and prints how many it removed. It never
-touches active app passwords, and the limit on active app passwords per user is unaffected.
+`create --expires-days N` (N from 1 to 36500) makes a password that is refused from N days
+after it was created; without it, a password never expires. In Settings the choices are
+never, 30, 90 or 365 days. Expiry follows the host's clock. `list` shows when each password
+expires, in UTC, and marks the ones past that as `expired`. An expired password no longer
+counts toward the limit per user, and stays listed until it is revoked or pruned.
+
+Revoked and expired app passwords stay in the database (`list` shows the expired ones, and
+`list --all` the revoked ones too), so you can see what stopped working and when it was
+last used. `prune --older-than DAYS` (DAYS is at least 1) deletes the ones revoked or
+expired more than DAYS days ago and prints how many it removed. It never touches app
+passwords that still work, and the limit per user is unaffected.
 Pruned rows are gone from `list --all`, so keep the age as long as you want that history.
 A backup restores the rows as they were when it was taken, so pruned rows come back, and
 restoring one from before a revocation makes that password work again (revoke it again
 after restoring).
 
 `delete-user USERNAME --yes` is for a user who has left. It deletes all of their rows in
-the app password database (`data/apppass/apppass.db`): app password entries, active and
-revoked (so their history is gone from `list --all`), display settings and web session key.
+the app password database (`data/apppass/apppass.db`): app password entries, revoked and
+expired ones included (so their history is gone from `list --all`), display settings and web
+session key.
 Their devices stop syncing and their web sessions end. Without `--yes` it deletes nothing,
 shows how many rows there are and exits with status 2. Calendars and address books are not
 touched; see [Removing a user](#removing-a-user).
@@ -355,7 +367,7 @@ module name, they read:
 
 ```
 audit action=sign-in user="alice"
-audit action=app-password-create user="alice" id="0123456789abcdef0123456789abcdef" label="Laptop"
+audit action=app-password-create user="alice" id="0123456789abcdef0123456789abcdef" label="Laptop" expires_days="never"
 ```
 
 A real audit line has `audit action=` directly after `[time] INFO in __init__: ` at the
@@ -368,7 +380,7 @@ search or filter to the start of the line.
 | `sign-in` | a user signs in | none |
 | `sign-in-refused` | the username or group rules refuse a sign-in | none |
 | `sign-out` | a user signs out | none |
-| `app-password-create` | an app password is created | `id`, `label` |
+| `app-password-create` | an app password is created | `id`, `label`, `expires_days` (`never` without an expiry) |
 | `app-password-revoke` | an app password is revoked | `id` |
 | `collection-create` | a calendar, task list or address book is created | `id`, `kind`, `name` |
 | `collection-rename` | one is renamed | `id`, `name` (the new one) |
@@ -457,7 +469,9 @@ a leftover `-wal` from the newer database can corrupt the older file or replay l
 writes. For a backup made by copying while stopped, restore the `.db`, `-wal` and `-shm`
 files together instead. A restored database from an older version is migrated at the next
 start. An older image still works with a database that a newer one has migrated, because
-migrations only add to it.
+migrations only add to it. A Radicale image from before app passwords could expire refuses
+every password that has an expiry, even one still in date, so those devices can't sync until
+it is updated again.
 A backup holds the app passwords as they were when it was taken. If one was
 revoked after that, restoring makes it work again, so after a restore revoke it again with
 `radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. A restore

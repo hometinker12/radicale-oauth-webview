@@ -52,6 +52,8 @@ MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
 IDP_TIMEOUT = 10  # seconds, for each request to the identity provider
+# The expiry choices for a new app password: form value to days, None for never.
+EXPIRY_CHOICES = {"": None, "30": 30, "90": 90, "365": 365}
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
 _DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # the one form fromisoformat() reads on 3.10 too
@@ -381,6 +383,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return fmt_range(e.start, e.end, e.all_day, prefs().clock24)
 
     @app.template_global()
+    def expiry(entry) -> str:
+        """When an app password stops working, as the pages show it."""
+        if entry.expires_at is None:
+            return "Never"
+        return "Expired" if entry.expired else ts(entry.expires_at)
+
+    @app.template_global()
     def event_url(e, origin: str, at: str) -> str:
         """The event's page, with the view and position to go back to."""
         start = e.start.isoformat()
@@ -706,8 +715,12 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     @app.post("/settings/app-passwords")
     @login_required
     def create_app_password():
+        expires = request.form.get("expires", "")
+        if expires not in EXPIRY_CHOICES:
+            abort(400, "Unknown expiry choice.")
+        days = EXPIRY_CHOICES[expires]
         try:
-            entry, password = store.create(user(), request.form.get("label", ""))
+            entry, password = store.create(user(), request.form.get("label", ""), days)
         except ValueError as e:
             abort(400, str(e))
         current = store.session_key(user())
@@ -716,7 +729,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             # key removed) while this request ran.
             store.revoke(entry.id)
             abort(400, "Your session expired. Go back, reload the page and try again.")
-        audit("app-password-create", user(), id=entry.id, label=entry.label)
+        audit("app-password-create", user(), id=entry.id, label=entry.label,
+              expires_days="never" if days is None else str(days))
         return render_template("created.html", nav="settings", entry=entry, password=password,
                                **_setup_vars(app.config["RADICALE_URL"]))
 

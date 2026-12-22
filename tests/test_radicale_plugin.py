@@ -51,6 +51,17 @@ def test_wrong_or_revoked_password_denied(radicale_server):
     assert propfind(radicale_server, "/alice/", "alice", pw) == 401
 
 
+def test_expired_password_is_denied(radicale_server):
+    store = radicale_server["store"]
+    entry, pw = store.create("alice", "Guest", 1)
+    assert propfind(radicale_server, "/alice/", "alice", pw) == 207
+    with closing(sqlite3.connect(radicale_server["db"])) as db, db:
+        db.execute("UPDATE app_passwords SET expires_at = ?, last_used_at = NULL"
+                   " WHERE id = ?", (int(time.time()) - 1, entry.id))
+    assert propfind(radicale_server, "/alice/", "alice", pw) == 401
+    assert store.list("alice")[0].last_used_at is None  # not recorded as a use
+
+
 def test_login_survives_a_locked_database(radicale_server, caplog):
     store = radicale_server["store"]
     _, pw = store.create("alice", "Phone")

@@ -46,13 +46,14 @@
   <p class="muted">Each phone or computer gets its own password. Revoke one and only that device stops syncing.</p>
   {% if entries %}
   <table class="list">
-    <thead><tr><th>Device</th><th>Created</th><th>Last synced</th><th></th></tr></thead>
+    <thead><tr><th>Device</th><th>Created</th><th>Last synced</th><th>Expires</th><th></th></tr></thead>
     <tbody>
     {% for e in entries %}
       <tr>
         <td>{{ e.label }}</td>
         <td class="muted">{{ e.created_at | ts }}</td>
         <td class="muted">{{ e.last_used_at | ts }}</td>
+        <td class="muted">{{ expiry(e) }}</td>
         <td class="actions">
           <a class="danger" href="{{ url_for('confirm_revoke_app_password', entry_id=e.id) }}">Revoke</a>
         </td>
@@ -64,6 +65,14 @@
   <form method="post" action="{{ url_for('create_app_password') }}" class="grid-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Device name <input name="label" required maxlength="{{ label_max }}" placeholder="e.g. Pixel 9 (DAVx⁵)"></label>
+    <label>Expires
+      <select name="expires">
+        <option value="">Never</option>
+        <option value="30">After 30 days</option>
+        <option value="90">After 90 days</option>
+        <option value="365">After 365 days</option>
+      </select>
+    </label>
     <button type="submit">Create password</button>
   </form>
   {% include "_client_setup.html" %}

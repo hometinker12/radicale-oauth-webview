@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -221,6 +222,96 @@ def test_app_password_cap_holds_for_concurrent_creates(tmp_path, monkeypatch):
     assert len(hashed) == 1
 
 
+def _clock(monkeypatch, now=1_800_000_000):
+    """Freeze the store's clock; change the item to move it."""
+    clock = [now]
+    monkeypatch.setattr(store_mod.time, "time", lambda: clock[0])
+    return clock
+
+
+def test_expiring_password_works_until_its_expiry(store, monkeypatch):
+    clock = _clock(monkeypatch)
+    guest, pw = store.create("alice", "Guest", 30)
+    phone, forever = store.create("alice", "Phone")
+    assert guest.expires_at == clock[0] + 30 * 86400
+    assert phone.expires_at is None
+    assert {e.label: e.expires_at for e in store.list("alice")} == {
+        "Guest": guest.expires_at, "Phone": None}
+    clock[0] = guest.expires_at - 1
+    assert store.verify("alice", pw) == guest.id
+    assert store.verify("alice", pw.replace("-", "").upper()) == guest.id
+    assert store.verify("bob", pw) is None
+    assert {e.label: e.expired for e in store.list("alice")} == {"Guest": False, "Phone": False}
+    for now in (guest.expires_at, guest.expires_at + 1):
+        clock[0] = now
+        assert store.verify("alice", pw) is None
+        assert store.verify("alice", forever) == phone.id
+        # Still listed, so that it can be revoked.
+        assert {e.label: e.expired for e in store.list("alice")} == {
+            "Guest": True, "Phone": False}
+    clock[0] += 100 * 365 * 86400
+    assert store.verify("alice", forever) == phone.id
+
+
+@pytest.mark.parametrize("days", [1, 36500])
+def test_accepts_the_shortest_and_longest_expiry(store, monkeypatch, days):
+    clock = _clock(monkeypatch)
+    entry, pw = store.create("alice", "Phone", days)
+    assert store.list("alice")[0].expires_at == clock[0] + days * 86400
+    assert store.verify("alice", pw) == entry.id
+
+
+@pytest.mark.parametrize("days", [0, -1, 36501, 10 ** 30])
+def test_rejects_an_expiry_out_of_range(store, days):
+    with pytest.raises(ValueError, match="expiry must be 1-36500 days"):
+        store.create("alice", "Phone", days)
+    assert store.list("alice", include_revoked=True) == []
+
+
+def test_expired_passwords_do_not_count_towards_the_cap(store, monkeypatch):
+    clock = _clock(monkeypatch)
+    limit = store_mod.MAX_APP_PASSWORDS
+    for n in range(limit):
+        store.create("alice", f"Guest {n}", 1)
+    with pytest.raises(ValueError, match="revoke one"):
+        store.create("alice", "One too many")
+    clock[0] += 86400  # all of them expire
+    store.create("alice", "Phone")
+    for n in range(limit - 1):
+        store.create("alice", f"Later {n}", 1)  # not yet expired, so they count
+    with pytest.raises(ValueError, match="revoke one"):
+        store.create("alice", "One too many")
+    assert len(store.list("alice")) == 2 * limit  # expired ones are still listed
+
+
+def test_revoke_all_includes_expired_passwords(store, monkeypatch):
+    clock = _clock(monkeypatch)
+    store.create("alice", "Guest", 1)
+    store.create("alice", "Phone")
+    clock[0] += 2 * 86400
+    assert store.revoke_all("alice") == 2
+    assert store.list("alice") == []
+
+
+def test_expiring_password_is_refused_by_the_lookup_from_before_expiry(store, tmp_path):
+    # An image from before expiry runs this against a database a newer one wrote.
+    _, pw = store.create("alice", "Guest", 30)
+    _, forever = store.create("alice", "Phone")
+    with closing(sqlite3.connect(tmp_path / "apppass.db")) as c:
+        phone_hash, = c.execute("SELECT hash FROM app_passwords"
+                                " WHERE label = 'Phone'").fetchone()
+
+        def old_lookup(typed):
+            return c.execute("SELECT label FROM app_passwords"
+                             " WHERE hash = ? AND revoked_at IS NULL",
+                             (store_mod.digest(typed),)).fetchone()
+
+        for typed in (pw, pw.upper(), "EXP:" + pw, "exp:" + pw):
+            assert old_lookup(typed) is None
+        assert old_lookup(forever) == ("Phone",)  # one without an expiry still works there
+    assert phone_hash == store_mod.digest(forever)
+
+
 def test_opening_waits_while_another_process_writes_a_database_not_yet_in_wal_mode(tmp_path):
     path = str(tmp_path / "apppass.db")
     other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
@@ -337,6 +428,24 @@ def test_unversioned_database_keeps_its_rows(tmp_path):
     assert store.session_key("alice") == "old-key"
 
 
+def test_database_from_before_expiry_is_migrated(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    password = "abcd-efgh-jkmn-pqrs-tuvw-xyz2"
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(_UNVERSIONED_SCHEMA)
+        with old:
+            old.execute("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                        " VALUES ('a1', 'alice', 'Phone', ?, 1)",
+                        (store_mod.digest(password),))
+            old.execute("PRAGMA user_version = 1")  # versioned, without expires_at
+    store = Store(path)
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS)
+    assert store.verify("alice", password) == "a1"
+    assert [(e.id, e.expires_at, e.expired) for e in store.list()] == [("a1", None, False)]
+    _, guest = store.create("alice", "Guest", 1)
+    assert store.verify("alice", guest)
+
+
 def test_second_start_takes_no_write_lock(tmp_path):
     path = str(tmp_path / "apppass.db")
     Store(path)
@@ -441,6 +550,55 @@ def test_cli_roundtrip(tmp_path, capsys):
     assert cli_main(["--db", db, "revoke", entry_id]) == 0
     assert not Store(db).verify("alice", pw)
     assert cli_main(["--db", db, "revoke", entry_id]) == 1
+
+
+def test_cli_create_expires_days_and_list_show_the_expiry(tmp_path, monkeypatch, capsys):
+    clock = _clock(monkeypatch)  # 2027-01-15 08:00 UTC
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Guest", "--expires-days", "30"]) == 0
+    out = capsys.readouterr().out
+    assert "expires:  2027-02-14 08:00 UTC\n" in out
+    pw = re.search(r"password: (\S+)", out).group(1)
+    assert cli_main(["--db", db, "create", "alice", "Phone"]) == 0
+    assert "expires:  never\n" in capsys.readouterr().out
+    assert Store(db).verify("alice", pw)
+
+    def listed():
+        assert cli_main(["--db", db, "list"]) == 0
+        return {line.split()[2]: line for line in capsys.readouterr().out.splitlines()}
+
+    lines = listed()
+    assert lines["Guest"].endswith("expires 2027-02-14 08:00  active")
+    assert lines["Phone"].endswith("expires -  active")
+    clock[0] += 30 * 86400
+    lines = listed()
+    assert lines["Guest"].endswith("expires 2027-02-14 08:00  expired")
+    assert lines["Phone"].endswith("expires -  active")
+    assert not Store(db).verify("alice", pw)
+    guest = lines["Guest"].split()[0]
+    assert cli_main(["--db", db, "revoke", guest]) == 0
+    assert cli_main(["--db", db, "list", "--all"]) == 0
+    assert "expires 2027-02-14 08:00  revoked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "36501"])
+def test_cli_create_refuses_an_expiry_out_of_range(tmp_path, capsys, days):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Phone", "--expires-days", days]) == 2
+    captured = capsys.readouterr()
+    assert "error: expiry must be 1-36500 days" in captured.err
+    assert captured.out == ""
+    assert Store(db).list(include_revoked=True) == []
+
+
+@pytest.mark.parametrize("days", ["soon", "1.5", ""])
+def test_cli_create_refuses_an_expiry_that_is_not_a_number(tmp_path, capsys, days):
+    db = str(tmp_path / "cli.db")
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--db", db, "create", "alice", "Phone", "--expires-days", days])
+    assert exc.value.code == 2
+    assert "argument --expires-days: invalid int value" in capsys.readouterr().err
+    assert not os.path.exists(db)
 
 
 def test_cli_create_refuses_uppercase_username_and_suggests_lowercase(tmp_path, capsys):
@@ -713,11 +871,11 @@ def test_cli_prune_removes_only_old_revoked_rows(tmp_path, capsys):
     _set_revoked_at(db, other.id, now - 400 * 86400)
     _set_revoked_at(db, recent.id, now - 5 * 86400)
     assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
-    assert "removed 2 revoked app passwords" in capsys.readouterr().out
+    assert "removed 2 revoked or expired app passwords" in capsys.readouterr().out
     assert {e.id for e in store.list(include_revoked=True)} == {recent.id, active.id}
     assert store.verify("alice", active_pw)
     assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
-    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert "removed 0 revoked or expired app passwords" in capsys.readouterr().out
     assert len(store.list(include_revoked=True)) == 2
 
 
@@ -735,8 +893,38 @@ def test_cli_prune_cutoff_is_exact(tmp_path, monkeypatch, capsys):
     _set_revoked_at(db, on_cutoff.id, now - 30 * 86400)
     _set_revoked_at(db, past.id, now - 30 * 86400 - 1)
     assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
-    assert "removed 1 revoked app password\n" in capsys.readouterr().out
+    assert "removed 1 revoked or expired app password\n" in capsys.readouterr().out
     assert {e.id for e in store.list(include_revoked=True)} == {inside.id, on_cutoff.id}
+
+
+def test_cli_prune_removes_passwords_expired_long_ago(tmp_path, monkeypatch, capsys):
+    clock = _clock(monkeypatch)
+    now = clock[0]
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+
+    def created(label, age_days, expires_days=None):
+        clock[0] = now - age_days * 86400
+        entry = store.create("alice", label, expires_days)[0]
+        clock[0] = now
+        return entry
+
+    created("Long expired", 100, 10)
+    past = created("Just past", 31, 1)  # expiry moved to one second past the cutoff below
+    on_cutoff = created("On cutoff", 31, 1)
+    recent = created("Recently expired", 10, 5)
+    created("Old, never expires", 1000)
+    created("Old, still valid", 1000, 3650)
+    revoked_late = created("Expired long ago, revoked now", 100, 10)
+    store.revoke(revoked_late.id)
+    with closing(sqlite3.connect(db)) as c, c:
+        for entry, when in ((past, now - 30 * 86400 - 1), (on_cutoff, now - 30 * 86400)):
+            c.execute("UPDATE app_passwords SET expires_at = ? WHERE id = ?", (when, entry.id))
+    assert cli_main(["--db", db, "prune", "--older-than", "30"]) == 0
+    assert "removed 3 revoked or expired app passwords" in capsys.readouterr().out
+    assert sorted(e.label for e in store.list(include_revoked=True)) == [
+        "Old, never expires", "Old, still valid", "On cutoff", "Recently expired"]
+    assert recent.id in {e.id for e in store.list()}
 
 
 @pytest.mark.parametrize("days", ["0", "-1"])
@@ -770,7 +958,7 @@ def test_cli_prune_accepts_an_absurdly_large_age(tmp_path, capsys):
     entry, _ = store.create("alice", "Phone")
     store.revoke(entry.id)
     assert cli_main(["--db", db, "prune", "--older-than", "99999999999999999999"]) == 0
-    assert "removed 0 revoked app passwords" in capsys.readouterr().out
+    assert "removed 0 revoked or expired app passwords" in capsys.readouterr().out
     assert [e.id for e in store.list(include_revoked=True)] == [entry.id]
 
 

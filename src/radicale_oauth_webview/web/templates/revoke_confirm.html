@@ -4,10 +4,15 @@
 <p><a href="{{ url_for('settings') }}#devices">‹ Back to settings</a></p>
 <section class="card narrow">
   <h1>Revoke “{{ entry.label }}”?</h1>
+  {% if entry.expired %}
+  <p>This password has expired, so no device can sync with it. Revoking removes it from the list. This can't be undone.</p>
+  {% else %}
   <p>The device using this password will stop syncing. This can't be undone.</p>
+  {% endif %}
   <dl class="details">
     <dt>Created</dt><dd>{{ entry.created_at | ts }}</dd>
     <dt>Last synced</dt><dd>{{ entry.last_used_at | ts }}</dd>
+    <dt>Expires</dt><dd>{{ expiry(entry) }}</dd>
   </dl>
   <form method="post" action="{{ url_for('revoke_app_password', entry_id=entry.id) }}" class="stack">
     <input type="hidden" name="csrf" value="{{ csrf }}">

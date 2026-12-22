@@ -138,4 +138,6 @@ code.secret { font-size: 1.3rem; letter-spacing: .03em; user-select: all; }
   .chip .t { display: none; }
   .month th { padding: 4px; font-size: .72rem; }
   .toolbar h1 { font-size: 1.1rem; width: 100%; order: -1; margin: 0 0 4px; }
+  /* Five columns: without this, Revoke is off the side of a 360px screen. */
+  #devices table.list th, #devices table.list td { padding-left: 4px; padding-right: 4px; font-size: .8rem; }
 }

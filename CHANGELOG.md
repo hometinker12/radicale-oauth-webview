@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- App passwords can expire after 30, 90 or 365 days, chosen in Settings, or after N days
+  with `radicale-apppass create --expires-days N`. Existing passwords never expire. An
+  expired one is refused like a wrong one and no longer counts toward the limit of 50 per
+  user, `prune` now also removes passwords that expired more than DAYS days ago, and the
+  `app-password-create` audit line has an `expires_days` field. Update both the web and
+  Radicale images: an older Radicale image refuses every password that has an expiry.
 - `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` set the full reference of each Compose
   image, so you can pin the images by digest (`...@sha256:...`) rather than by a tag that
   can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the

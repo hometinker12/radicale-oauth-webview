@@ -37,9 +37,10 @@ MARK_USED_TIMEOUT = 0.25
 
 USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 MAX_LABEL_LEN = 64
-# Active app passwords per user; one per device is plenty, and it bounds what one
-# signed-in session can add to the database.
+# App passwords per user that are neither revoked nor expired; one per device is
+# plenty, and it bounds how many one signed-in session can have working at once.
 MAX_APP_PASSWORDS = 50
+MAX_EXPIRES_DAYS = 36500  # the longest life an expiring app password can be given
 # Bidi controls change how the text around them is shown, so one label could pass
 # for another.
 _BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
@@ -83,6 +84,8 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # Seconds since the epoch; NULL means the password never expires.
+    ("ALTER TABLE app_passwords ADD COLUMN expires_at INTEGER",),
 )
 
 
@@ -97,6 +100,16 @@ def normalize(password: str) -> str:
 
 def digest(password: str) -> str:
     return hashlib.sha256(normalize(password).encode("utf-8")).hexdigest()
+
+
+def _expiring_digest(password: str) -> str:
+    """What is stored for a password with an expiry.
+
+    An image from before expiry only looks up digest(), and would accept the
+    password for ever. normalize() lower-cases what was typed, so the capital
+    prefix can't come out of digest(): such an image refuses the password.
+    """
+    return hashlib.sha256(("EXP:" + normalize(password)).encode("utf-8")).hexdigest()
 
 
 def generate_password() -> str:
@@ -171,11 +184,17 @@ class AppPassword:
     created_at: int
     last_used_at: Optional[int]
     revoked_at: Optional[int]
+    expires_at: Optional[int] = None  # None = never
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at is not None and self.expires_at <= int(time.time())
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "AppPassword":
         return cls(row["id"], row["username"], row["label"],
-                   row["created_at"], row["last_used_at"], row["revoked_at"])
+                   row["created_at"], row["last_used_at"], row["revoked_at"],
+                   row["expires_at"])
 
 
 @dataclass(frozen=True)
@@ -211,34 +230,43 @@ class Store:
         finally:
             c.close()
 
-    def create(self, username: str, label: str) -> tuple[AppPassword, str]:
+    def create(self, username: str, label: str,
+               expires_days: Optional[int] = None) -> tuple[AppPassword, str]:
+        """A new app password; it stops working ``expires_days`` days from now, if given."""
         if not valid_username(username):
             raise ValueError("invalid username")
         label = clean_label(label)
         if not label or len(label) > MAX_LABEL_LEN:
             raise ValueError(f"label must be 1-{MAX_LABEL_LEN} characters")
+        if expires_days is not None and not 1 <= expires_days <= MAX_EXPIRES_DAYS:
+            raise ValueError(f"expiry must be 1-{MAX_EXPIRES_DAYS} days")
         password = generate_password()
-        entry = AppPassword(uuid.uuid4().hex, username, label,
-                            int(time.time()), None, None)
+        now = int(time.time())
+        expires_at = None if expires_days is None else now + expires_days * 86400
+        entry = AppPassword(uuid.uuid4().hex, username, label, now, None, None, expires_at)
         with self._conn() as c:
             # Take the write lock before counting, so two requests at once can't
             # both pass the limit; raising here leaves without committing.
             c.execute("BEGIN IMMEDIATE")
             active = c.execute("SELECT COUNT(*) FROM app_passwords"
-                               " WHERE username = ? AND revoked_at IS NULL",
-                               (username,)).fetchone()[0]
+                               " WHERE username = ? AND revoked_at IS NULL"
+                               " AND (expires_at IS NULL OR expires_at > ?)",
+                               (username, now)).fetchone()[0]
             if active >= MAX_APP_PASSWORDS:
                 raise ValueError(f"you already have {MAX_APP_PASSWORDS} app passwords;"
                                  " revoke one you no longer use first")
             c.execute(
-                "INSERT INTO app_passwords (id, username, label, hash, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (entry.id, entry.username, entry.label, digest(password),
-                 entry.created_at))
+                "INSERT INTO app_passwords"
+                " (id, username, label, hash, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (entry.id, entry.username, entry.label,
+                 (digest if expires_at is None else _expiring_digest)(password),
+                 entry.created_at, entry.expires_at))
         return entry, password
 
     def list(self, username: Optional[str] = None,
              include_revoked: bool = False) -> list[AppPassword]:
+        """Newest first. Expired entries are listed, so that they can be revoked."""
         query = "SELECT * FROM app_passwords WHERE 1=1"
         params: list = []
         if username is not None:
@@ -262,25 +290,26 @@ class Store:
             return c.execute(query, params).rowcount == 1
 
     def revoke_all(self, username: str) -> int:
-        """Revoke every active app password of the user; returns how many."""
+        """Revoke all of the user's app passwords, expired ones too; returns how many."""
         with self._conn() as c:
             return c.execute("UPDATE app_passwords SET revoked_at = ?"
                              " WHERE username = ? AND revoked_at IS NULL",
                              (int(time.time()), username)).rowcount
 
     def prune_revoked(self, older_than_days: int) -> int:
-        """Delete app passwords revoked more than ``older_than_days`` days ago;
-        returns how many. Active rows are never touched, so the per-user limit
-        (which counts only active rows) is unaffected."""
+        """Delete app passwords revoked or expired more than ``older_than_days``
+        days ago; returns how many. Ones that still work are never touched, and
+        the per-user limit counts only those."""
         if older_than_days < 1:
             raise ValueError("days must be at least 1")
         cutoff = int(time.time()) - older_than_days * 86400
         if cutoff < 0:
             return 0
         with self._conn() as c:
+            # A NULL time is never less than the cutoff.
             return c.execute("DELETE FROM app_passwords"
-                             " WHERE revoked_at IS NOT NULL AND revoked_at < ?",
-                             (cutoff,)).rowcount
+                             " WHERE revoked_at < ? OR expires_at < ?",
+                             (cutoff, cutoff)).rowcount
 
     def get_settings(self, username: str) -> UserSettings:
         with self._conn() as c:
@@ -342,7 +371,8 @@ class Store:
                     for table in self._USER_TABLES}
 
     def verify(self, username: str, password: str) -> Optional[str]:
-        """The id of the user's active app password that matches, or None.
+        """The id of the user's app password that matches and is neither revoked
+        nor expired, or None.
 
         Only reads, so another process's write lock doesn't hold up a login.
         mark_used() records the use.
@@ -352,8 +382,10 @@ class Store:
         with self._conn() as c:
             row = c.execute(
                 "SELECT id, username FROM app_passwords"
-                " WHERE hash = ? AND revoked_at IS NULL",
-                (digest(password),)).fetchone()
+                " WHERE hash IN (?, ?) AND revoked_at IS NULL"
+                " AND (expires_at IS NULL OR expires_at > ?)",
+                (digest(password), _expiring_digest(password),
+                 int(time.time()))).fetchone()
         if row is None or row["username"] != username:
             return None
         return row["id"]

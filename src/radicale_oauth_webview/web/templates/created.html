@@ -8,6 +8,7 @@
     {% if radicale_url %}<dt>Server</dt><dd><code>{{ radicale_url }}</code></dd>{% endif %}
     <dt>User name</dt><dd><code>{{ user }}</code></dd>
     <dt>Password</dt><dd><code class="secret">{{ password }}</code></dd>
+    <dt>Expires</dt><dd>{{ expiry(entry) }}</dd>
   </dl>
   <p class="muted">Dashes and capital letters are optional when typing it.</p>
   {% include "_client_setup.html" %}

@@ -47,6 +47,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("create", help="create an app password")
     p.add_argument("username")
     p.add_argument("label")
+    p.add_argument("--expires-days", type=int, metavar="N",
+                   help="stop accepting it after N days (default: never)")
     p.add_argument("--keep-case", action="store_true",
                    help="allow uppercase letters in the username; only for"
                         " deployments where Radicale doesn't lowercase logins")
@@ -68,9 +70,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--yes", action="store_true",
                    help="delete; without it, only show what would be deleted")
 
-    p = sub.add_parser("prune", help="delete app passwords revoked a while ago")
+    p = sub.add_parser("prune", help="delete app passwords revoked or expired a while ago")
     p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
-                   help="delete rows revoked more than DAYS days ago (at least 1)")
+                   help="delete rows revoked or expired more than DAYS days ago (at least 1)")
 
     args = parser.parse_args(argv)
     # Command-line bytes that aren't valid in the filesystem encoding reach us as lone
@@ -103,21 +105,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                   " deployment.", file=sys.stderr)
             return 2
         try:
-            entry, password = store.create(args.username, args.label)
+            entry, password = store.create(args.username, args.label, args.expires_days)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
         print(f"id:       {entry.id}")
         print(f"user:     {_shown(entry.username)}")
         print(f"label:    {_shown(entry.label)}")
+        print("expires:  never" if entry.expires_at is None
+              else f"expires:  {_ts(entry.expires_at)} UTC")
         print(f"password: {password}")
         print("This password is shown only once.")
     elif args.cmd == "list":
         for row in store.list(args.username, include_revoked=args.all):
-            status = "revoked" if row.revoked_at else "active"
+            status = "revoked" if row.revoked_at else "expired" if row.expired else "active"
             print(f"{row.id}  {_shown(row.username):<20} {_shown(row.label):<24}"
                   f" created {_ts(row.created_at)}"
-                  f"  last used {_ts(row.last_used_at)}  {status}")
+                  f"  last used {_ts(row.last_used_at)}"
+                  f"  expires {_ts(row.expires_at)}  {status}")
     elif args.cmd == "revoke":
         if not store.revoke(args.id):
             print("error: no active app password with that id", file=sys.stderr)
@@ -161,7 +166,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        print(f"removed {count} revoked app password{'' if count == 1 else 's'}")
+        print(f"removed {count} revoked or expired app password{'' if count == 1 else 's'}")
     return 0
 
 
