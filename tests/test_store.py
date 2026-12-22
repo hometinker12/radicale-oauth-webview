@@ -219,6 +219,51 @@ def test_app_password_cap_holds_for_concurrent_creates(tmp_path, monkeypatch):
     assert len(hashed) == 1
 
 
+def test_opening_waits_while_another_process_writes_a_database_not_yet_in_wal_mode(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")  # another process is writing the new database
+    release = threading.Timer(0.5, other.execute, ["COMMIT"])
+    release.start()
+    try:
+        _, pw = Store(path).create("alice", "Phone")
+        assert Store(path).verify("alice", pw)
+    finally:
+        release.join()
+        other.close()
+
+
+def test_opening_gives_up_when_the_write_lock_outlasts_the_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_mod, "BUSY_TIMEOUT", 0.2)
+    path = str(tmp_path / "apppass.db")
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    # Ends a wait that has no limit, so that it fails this test instead of hanging it.
+    release = threading.Timer(5, other.execute, ["COMMIT"])
+    release.start()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Store(path)
+    finally:
+        release.cancel()
+        release.join()
+        other.close()
+
+
+def test_enabling_wal_reports_an_error_other_than_a_lock_at_once(tmp_path, monkeypatch):
+    path = tmp_path / "apppass.db"
+    new = sqlite3.connect(str(path))
+    new.execute("CREATE TABLE t (x)")  # a database that is not in WAL mode yet
+    new.close()
+    monkeypatch.setattr(store_mod.time, "sleep", lambda s: pytest.fail("retried"))
+    readonly = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            store_mod._enable_wal(readonly)
+    finally:
+        readonly.close()
+
+
 def test_cli_roundtrip(tmp_path, capsys):
     db = str(tmp_path / "cli.db")
     assert cli_main(["--db", db, "create", "alice", "Laptop"]) == 0

@@ -28,6 +28,8 @@ ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 GROUPS = 6
 GROUP_LEN = 4  # 24 symbols * log2(31) ~= 119 bits of entropy
 
+BUSY_TIMEOUT = 10  # seconds to wait for another process's lock
+
 # Only write last_used_at when it is older than this (CalDAV sync is chatty).
 LAST_USED_RESOLUTION = 300
 # A login waits for that write, so give up soon when another process holds the lock.
@@ -106,6 +108,25 @@ def valid_username(username: str) -> bool:
     return username.count("@") <= 1 and not username.endswith("@")
 
 
+def _enable_wal(c: sqlite3.Connection) -> None:
+    """Switch the database to WAL mode, waiting for another process's write lock.
+
+    While a database is not in WAL mode yet and another connection is writing to it,
+    SQLite answers this statement "database is locked" at once, without the busy
+    timeout, so processes starting together on a new database would fail.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT
+    while True:
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            # By message: Python 3.10 has no e.sqlite_errorname.
+            if "locked" not in str(e) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
 @dataclass(frozen=True)
 class AppPassword:
     id: str
@@ -135,11 +156,11 @@ class Store:
         if directory:
             os.makedirs(directory, exist_ok=True)
         with self._conn() as c:
-            c.execute("PRAGMA journal_mode=WAL")
+            _enable_wal(c)
             c.executescript(SCHEMA)
 
     @contextmanager
-    def _conn(self, timeout: float = 10) -> Iterator[sqlite3.Connection]:
+    def _conn(self, timeout: float = BUSY_TIMEOUT) -> Iterator[sqlite3.Connection]:
         # One short-lived connection per operation: Radicale and gunicorn are
         # multi-threaded/multi-process and sqlite connections are not shared.
         c = sqlite3.connect(self.path, timeout=timeout)

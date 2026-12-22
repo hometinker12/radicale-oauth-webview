@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 - The month, agenda and tasks pages say when events or tasks couldn't be shown (unreadable
   items, recurrence limits, the page time limit, or too many events for one view). Before,
   they were only logged.
+- Starting both containers, or both web workers, at once on a new app password database
+  could fail with "database is locked".
 - A correct app password is accepted while another process holds the database's write
   lock. When the "last synced" time was due for an update, the login used to wait 10
   seconds and then fail. Recording that time now waits at most about a quarter of a
