@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - The "Delete forever" button is readable in dark mode (contrast 6.7:1, was 2.5:1).
+- Today's day number is readable when the month view shows it outside the month you are
+  viewing. Before, it was gray on the blue highlight (contrast below 1.2:1).
 - A collection whose name has repeated spaces or line breaks, or only whitespace, can be
   deleted by typing the name the confirmation page shows. A whitespace-only name is now
   shown as the collection id.

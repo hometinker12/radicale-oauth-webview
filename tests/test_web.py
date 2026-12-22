@@ -2257,15 +2257,18 @@ def _theme(css, dark):
 
 
 def _winner(css, selector_end, prop):
-    """The value of prop from the strongest rule whose selector ends with selector_end."""
+    """The selector and value of prop in the strongest rule whose selector ends with selector_end.
+
+    This doesn't check that a rule matches any element of a page."""
     found = []
     rules = re.findall(r"^([^{}\n]*?) \{([^}]*)\}", css, re.M)
     for order, (selector, body) in enumerate(rules):
         value = re.search(rf"(?<![\w-]){prop}: ([^;}}]+)", body)
         if value and selector.endswith(selector_end):
             elements = re.findall(r"(?:^| )[a-z]", selector)
-            found.append((selector.count("."), len(elements), order, value.group(1).strip()))
-    return max(found)[-1]
+            strength = (selector.count("."), len(elements), order)
+            found.append((*strength, selector, value.group(1).strip()))
+    return max(found)[-2:]
 
 
 def _color(value, variables):
@@ -2287,14 +2290,38 @@ def _contrast(a, b):
     return (high + 0.05) / (low + 0.05)
 
 
-@pytest.mark.parametrize("selector", ["button.danger-solid"])
+# The .daynum case is today's number in a cell outside the shown month, where the td.out
+# rule matches too. Each case names the rule that has to supply both colors, because
+# _winner() compares selectors only by how they end.
+@pytest.mark.parametrize("selector,rule", [
+    ("button.danger-solid", "button.danger-solid"),
+    (".daynum", ".month td.today .daynum"),
+])
 @pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
-def test_text_contrast_in_both_themes(selector, dark):
+def test_text_contrast_in_both_themes(selector, rule, dark):
     css = (Path(web.__file__).parent / "static" / "style.css").read_text(encoding="utf-8")
     variables = _theme(css, dark)
-    color = _color(_winner(css, selector, "color"), variables)
-    background = _color(_winner(css, selector, "background"), variables)
-    assert _contrast(color, background) >= 4.5  # WCAG AA for normal text
+    colors = []
+    for prop in ("color", "background"):
+        winner, value = _winner(css, selector, prop)
+        assert winner == rule
+        colors.append(_color(value, variables))
+    assert _contrast(*colors) >= 4.5  # WCAG AA for normal text
+
+
+def test_today_outside_the_shown_month_has_both_cell_classes(app, monkeypatch):
+    class FirstOfDecember(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 12, tzinfo=tz)
+
+    monkeypatch.setattr(web, "datetime", FirstOfDecember)
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()))  # the session stays fresh
+    # November's last week ends in December.
+    body = signed_in(app).get("/calendar?month=2026-11").data.decode()
+    assert '<table class="month">' in body
+    cell = r'<td class="out today">\s*<a class="daynum" href="[^"]*">(\d+)</a>'
+    assert re.findall(cell, body) == ["1"]
 
 
 def test_exception_log_line_escapes_the_request_path(app, caplog):
