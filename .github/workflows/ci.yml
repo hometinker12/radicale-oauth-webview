@@ -72,6 +72,11 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
+  scan:
+    # Fails on HIGH or CRITICAL vulnerabilities with a fix in either image; see scan.yml.
+    needs: test
+    uses: ./.github/workflows/scan.yml
+
   compose-smoke:
     # Starts the reference deployment with images built from this checkout, waits for
     # both containers to be healthy, and signs in to Radicale with a new app password.

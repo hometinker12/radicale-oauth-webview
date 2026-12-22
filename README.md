@@ -513,6 +513,12 @@ hosts that are neither `linux/amd64` nor `linux/arm64`, and on `linux/arm64` wit
 up to 0.1.3, the pull fails and Compose builds from the checkout under the Docker Hub name;
 set the prefix there too.
 
+CI builds both images for `linux/amd64` and scans them with Trivy, on pushes to `main` and
+`dev`, on pull requests, and once a week for the default branch. The scan fails on HIGH and
+CRITICAL vulnerabilities that have a fix, except those listed in
+[`.trivyignore.yaml`](.trivyignore.yaml), each with a reason and the date it expires. It
+scans a fresh build of the repository, not the images already on Docker Hub.
+
 Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
 Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`
 since Docker 23.0, of Compose v2 and of buildx. Each Dockerfile

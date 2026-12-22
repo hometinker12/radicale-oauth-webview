@@ -1079,6 +1079,61 @@ def test_ci_runs_the_suite_on_windows():
     assert workflow["jobs"]["docker-build"]["needs"] == "test"
 
 
+def test_image_scan_ignore_entries_have_a_reason_and_an_expiry():
+    # An exception from the image scan says why and ends by itself: Trivy keeps one
+    # without expired_at for good. The date is not compared with today; the scan
+    # does that.
+    root = Path(__file__).parent.parent
+    ignore = yaml.safe_load((root / ".trivyignore.yaml").read_text(encoding="utf-8"))
+    for entry in [entry for section in ignore.values() for entry in section]:
+        assert entry.get("id"), entry
+        assert str(entry.get("statement") or "").strip(), entry
+        assert type(entry.get("expired_at")) is date, entry
+
+
+def test_ci_and_a_weekly_run_scan_both_images():
+    # The scan is a CI job, so release.yml waits for it, and also runs weekly. It
+    # fails on HIGH and CRITICAL findings that have a fix, with a scanner pinned by
+    # digest, the repository's ignore list and read-only permissions.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    scan = yaml.safe_load((root / ".github/workflows/scan.yml").read_text(encoding="utf-8"))
+    # No `if` or `continue-on-error`, which could keep a finding from failing CI.
+    assert workflow["jobs"]["scan"] == {"needs": "test", "uses": "./.github/workflows/scan.yml"}
+    # PyYAML reads the key `on` as the boolean True.
+    triggers = scan[True]
+    assert "workflow_call" in triggers
+    [schedule] = triggers["schedule"]
+    # One minute of one hour of one weekday.
+    assert re.fullmatch(r"\d+ \d+ \* \* [0-6]", schedule["cron"])
+    assert scan["permissions"] == {"contents": "read"}
+    [job] = scan["jobs"].values()
+    assert "permissions" not in job
+    assert job["strategy"]["matrix"] == {"image": ["radicale", "web"]}
+    for item in [job, *job["steps"]]:
+        assert "if" not in item and "continue-on-error" not in item
+        assert "shell" not in item
+    # Nor another shell, which could ignore the scan's exit status.
+    assert "defaults" not in scan and "defaults" not in job
+    runs = [step.get("run", "") for step in job["steps"]]
+    assert ("docker build -f docker/${{ matrix.image }}.Dockerfile"
+            " -t scan/${{ matrix.image }}:ci .") in runs
+    [step] = [step for step in job["steps"] if "TRIVY_IMAGE" in step.get("env", {})]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", step["env"]["TRIVY_IMAGE"])
+    # The whole script: an added pipe, command or option could turn the scan off,
+    # narrow it, run another image or turn the scanner's exit status into success.
+    script = step["run"].replace("\\\n", " ")
+    assert [" ".join(line.split()) for line in script.splitlines()] == [
+        'mkdir "$RUNNER_TEMP/scan"',
+        'docker save scan/${{ matrix.image }}:ci -o "$RUNNER_TEMP/scan/image.tar"',
+        'docker run --rm -v "$RUNNER_TEMP/scan:/scan:ro"'
+        ' -v "$PWD/.trivyignore.yaml:/trivyignore.yaml:ro"'
+        ' "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln'
+        ' --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /trivyignore.yaml'
+        ' --exit-code 1 --no-progress',
+    ]
+
+
 DEFAULT_RADICALE = "hometinker12/radicale-oauth-webview-radicale"
 DEFAULT_WEB = "hometinker12/radicale-oauth-webview-web"
 
