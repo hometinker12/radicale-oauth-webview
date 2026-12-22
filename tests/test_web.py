@@ -1147,6 +1147,45 @@ def test_create_edit_delete_collections(app):
     assert dav_for(app).get_collection(fam.id) is None
 
 
+def stored_collections(app):
+    return [(x.id, x.name, x.color) for x in dav_for(app).list_collections()]
+
+
+@pytest.mark.parametrize("name", ["a\x01b", "a\x00b", "a\x7fb", "a\x9fb", "a\ufffeb", "a\uffffb"],
+                         ids=["c0", "nul", "del", "c1", "fffe", "ffff"])
+def test_control_characters_in_a_collection_name_are_refused(app, name):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    before = stored_collections(app)
+    (cid, _, _), = before
+
+    for url, data in (("/settings/collections", {"kind": "calendar"}),
+                      (f"/settings/collections/{cid}", {})):
+        r = c.post(url, data={"csrf": "tok", "name": name, "color": "#0000ff", **data})
+        assert r.status_code == 400, url
+        assert "Names can&#39;t contain control characters." in r.get_data(as_text=True)
+        assert stored_collections(app) == before
+
+
+@pytest.mark.parametrize("typed, stored", [
+    ("\U0001F468\u200d\U0001F469 \u0421\u0435\u043c\u044c\u044f \u5bb6\u65cf",
+     "\U0001F468\u200d\U0001F469 \u0421\u0435\u043c\u044c\u044f \u5bb6\u65cf"),
+    ("a\tb\r\nc", "a b c"),
+], ids=["emoji-and-other-scripts", "tabs-and-line-breaks"])
+def test_collection_name_that_is_not_refused(app, typed, stored):
+    c = signed_in(app)
+    make_calendar(c, typed)
+    (cid, name, _), = stored_collections(app)
+    assert name == stored
+
+    make_calendar(c, "Other")
+    other, = [x for x in stored_collections(app) if x[0] != cid]
+    r = c.post(f"/settings/collections/{other[0]}",
+               data={"csrf": "tok", "name": typed + " 2", "color": "#0000ff"})
+    assert r.status_code == 302
+    assert dav_for(app).get_collection(other[0]).name == stored + " 2"
+
+
 def renamed_calendar(app, c, name):
     """A calendar named as another client can name it; the web form would tidy the name."""
     make_calendar(c, "Tmp")
@@ -1154,6 +1193,44 @@ def renamed_calendar(app, c, name):
     coll, = client.list_collections()
     client.update_collection(coll, name, None)
     return client.get_collection(coll.id)
+
+
+def name_on_edit_page(c, coll):
+    page = c.get(f"/settings/collections/{coll.id}").get_data(as_text=True)
+    return html.unescape(re.search(r'name="name"[^>]* value="([^"]*)"', page).group(1))
+
+
+@pytest.mark.parametrize("name", ["a\x7fb", "a\x9fb", "a\x7f  b"],
+                         ids=["del", "c1", "del-and-repeated-spaces"])
+def test_color_can_change_when_the_stored_name_has_a_control_character(app, caplog, name):
+    c = signed_in(app)
+    coll = renamed_calendar(app, c, name)
+    url = f"/settings/collections/{coll.id}"
+    shown = name_on_edit_page(c, coll)
+    assert shown == name
+
+    r = c.post(url, data={"csrf": "tok", "name": shown, "color": "#123456"})
+    assert r.status_code == 302
+    assert stored_collections(app) == [(coll.id, name, "#123456")]
+    assert "collection-rename" not in caplog.text  # the name was left as it is
+
+    r = c.post(url, data={"csrf": "tok", "name": shown + " 2", "color": "#0000ff"})
+    assert r.status_code == 400
+    assert stored_collections(app) == [(coll.id, name, "#123456")]
+
+
+def test_address_book_with_a_control_character_in_its_name_can_be_saved(app):
+    c = signed_in(app)
+    assert c.post("/settings/collections", data={
+        "csrf": "tok", "kind": "addressbook", "name": "Tmp"}).status_code == 302
+    client = dav_for(app)
+    coll, = client.list_collections()
+    client.update_collection(coll, "a\x7fb", None)
+
+    r = c.post(f"/settings/collections/{coll.id}",
+               data={"csrf": "tok", "name": name_on_edit_page(c, coll)})
+    assert r.status_code == 302
+    assert dav_for(app).get_collection(coll.id).name == "a\x7fb"
 
 
 @pytest.mark.parametrize("name", ["A  B", "A\n \tB", "   "],

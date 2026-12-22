@@ -209,10 +209,13 @@ class DavClient:
             self._request("MKCALENDAR", href, _xml(root), ok=(201,))
         return cid
 
-    def update_collection(self, coll: Collection, name: str, color: Optional[str]) -> None:
+    def update_collection(self, coll: Collection, name: Optional[str],
+                          color: Optional[str]) -> None:
+        """Set the display name and color. A name of None leaves the stored one."""
         root = ET.Element(_q("propertyupdate"))
         prop = ET.SubElement(ET.SubElement(root, _q("set")), _q("prop"))
-        ET.SubElement(prop, _q("displayname")).text = name
+        if name is not None:
+            ET.SubElement(prop, _q("displayname")).text = name
         if color is not None and not coll.contacts:
             ET.SubElement(prop, _q("calendar-color", ICAL)).text = clean_color(color)
         self._request("PROPPATCH", coll.href, _xml(root))

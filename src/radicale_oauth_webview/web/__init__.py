@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import secrets
+import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
@@ -568,10 +569,19 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             current_tz=str(tz()), radicale_url=app.config["RADICALE_URL"],
             label_max=MAX_LABEL_LEN, name_max=MAX_COLLECTION_NAME)
 
-    def _form_name() -> str:
+    def _form_name(current: str = "") -> Optional[str]:
+        """The submitted collection name, or None to leave ``current`` as it is stored."""
         name = " ".join(request.form.get("name", "").split())
         if not name or len(name) > MAX_COLLECTION_NAME:
             abort(400, f"Name must be 1–{MAX_COLLECTION_NAME} characters.")
+        # XML can't carry most of these to Radicale, and DEL and the C1 controls would be
+        # stored but normally invisible. Tabs and line breaks are already spaces by now.
+        if any(unicodedata.category(ch) in ("Cc", "Cs") or ch in "\ufffe\uffff" for ch in name):
+            # The edit form sends the stored name back, and another client or an earlier
+            # version may have stored one of these. Don't make that block a color change.
+            if name == " ".join(current.split()):
+                return None
+            abort(400, "Names can't contain control characters.")
         return name
 
     @app.post("/settings/collections")
@@ -598,11 +608,11 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def update_collection(collection_id: str):
         client = dav()
         coll = collection_or_404(client, collection_id)
-        name = _form_name()
+        name = _form_name(coll.name)
         client.update_collection(coll, name, request.form.get("color"))
-        if name != coll.name:
+        if name is not None and name != coll.name:
             audit("collection-rename", user(), id=coll.id, name=name)
-        flash(f"Saved “{name}”.")
+        flash(f"Saved “{name or coll.name}”.")
         return redirect(url_for("settings"))
 
     @app.get("/settings/collections/<collection_id>/delete")
