@@ -7,10 +7,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import vobject
 from dateutil.rrule import rrulestr
 from packaging.requirements import Requirement
+from radicale.item import read_components
 
-from radicale_oauth_webview.web import calview
+from radicale_oauth_webview.web import calview, icaledit
 from radicale_oauth_webview.web.dav import Collection
 
 NY = ZoneInfo("America/New_York")
@@ -1229,3 +1231,239 @@ def test_passed_page_deadline_keeps_tasks_as_their_series_has_them():
     rows, skipped = recurring(FOUR_WEEKS, done(2), plain, deadline=time.monotonic() - 1)
     assert [(t.summary, t.due) for t in rows] == [("W", due_utc(11, 3)), ("P", None)]
     assert skipped == 1
+
+
+def crlf(*lines):
+    return "".join(line + "\r\n" for line in lines)
+
+
+ALARM = crlf("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "TRIGGER:-PT15M",
+             "END:VALARM")
+EDIT_SUMMARY = crlf('SUMMARY;LANGUAGE=de;X-FOO="a:b;c":Plan\\, budget\\; and a \u00fcbe',
+                    " r-long title \U0001F600 that a client has folded",
+                    "\twith a tab as well")
+EDIT_DESCRIPTION = crlf("DESCRIPTION:first\\nsecond")
+EDIT_CATEGORIES = crlf("CATEGORIES:A,B\\,C")
+# What an edit must leave alone, and the lines the tests below replace.
+EDIT_ITEM = (
+    crlf("BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:test",
+         "BEGIN:VTIMEZONE", "TZID:Europe/Dublin", "BEGIN:STANDARD",
+         "DTSTART:19701025T020000", "TZOFFSETFROM:+0100", "TZOFFSETTO:+0000",
+         "END:STANDARD", "END:VTIMEZONE",
+         "BEGIN:VEVENT", "UID:m", "DTSTAMP:20260101T000000Z")
+    + EDIT_SUMMARY + EDIT_DESCRIPTION
+    + crlf("LOCATION:Room 1", "DTSTART;TZID=Europe/Dublin:20260301T100000",
+           "RRULE:FREQ=WEEKLY;COUNT=4",
+           'ATTENDEE;CN="Bob, B.";PARTSTAT=ACCEPTED:mailto:bob@example.com')
+    + EDIT_CATEGORIES
+    + crlf("CATEGORIES:D", "X-CUSTOM;X-P=1:val\\,ue;with:stuff",
+           "X-LONE-CR;P=a\rEND:v")  # Radicale serves this as one line
+    + ALARM
+    + crlf("X-AFTER-ALARM:1", "END:VEVENT",
+           "BEGIN:VEVENT", "UID:m", "RECURRENCE-ID;TZID=Europe/Dublin:20260308T100000",
+           "SUMMARY:moved", "DTSTART;TZID=Europe/Dublin:20260309T100000", "END:VEVENT",
+           "END:VCALENDAR"))
+
+
+def parse_master(text=EDIT_ITEM):
+    root = icaledit.parse(text)
+    master = next(p for p in root.parts
+                  if isinstance(p, icaledit.Component) and p.name == "VEVENT")
+    return root, master
+
+
+def replaced(text, *changes):
+    for old, new in changes:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    return text
+
+
+def test_icaledit_round_trip_is_byte_identical():
+    assert icaledit.write(icaledit.parse(EDIT_ITEM)) == EDIT_ITEM
+
+
+def test_parse_reads_any_line_endings_and_name_case():
+    item = icaledit.parse("begin:vcalendar\n"
+                          "Beg\n in:vevent \n"
+                          "uid:a\n"
+                          "\n"
+                          "sum\n mary:old\n"
+                          "x-keep:fol\n\tded\n"
+                          "end:vevent\n"
+                          "end:vcalendar \n")
+    [event] = item.parts
+    icaledit.set_props(event, {"UID": ["UID:b"], "SUMMARY": ["SUMMARY:new"]})
+    assert icaledit.write(item) == crlf(
+        "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:b", "SUMMARY:new", "x-keep:fol", "\tded",
+        "END:VEVENT", "END:VCALENDAR")
+
+
+def test_set_props_changes_only_named_lines():
+    root, master = parse_master()
+    assert icaledit.get_lines(master, "CATEGORIES") == ["CATEGORIES:A,B\\,C", "CATEGORIES:D"]
+    # folded in the item, and read unfolded
+    [summary] = icaledit.get_lines(master, "SUMMARY")
+    assert summary.endswith("a \u00fcber-long title \U0001F600 that a client has folded"
+                            "with a tab as well")
+    icaledit.set_props(master, {"SUMMARY": ["SUMMARY:New"], "LOCATION": [],
+                                "CATEGORIES": ["CATEGORIES:E"]})
+    assert icaledit.write(root) == replaced(
+        EDIT_ITEM, (EDIT_SUMMARY, "SUMMARY:New\r\n"), ("LOCATION:Room 1\r\n", ""),
+        (EDIT_CATEGORIES, "CATEGORIES:E\r\n"), ("CATEGORIES:D\r\n", ""))
+
+
+def test_set_props_leaves_alarm_description_alone():
+    root, master = parse_master()
+    icaledit.set_props(master, {"DESCRIPTION": ["DESCRIPTION:New"]})
+    assert icaledit.write(root) == replaced(EDIT_ITEM, (EDIT_DESCRIPTION, "DESCRIPTION:New\r\n"))
+    icaledit.set_props(master, {"DESCRIPTION": []})
+    assert icaledit.write(root) == replaced(EDIT_ITEM, (EDIT_DESCRIPTION, ""))
+
+
+def test_set_props_inserts_before_subcomponents():
+    root, master = parse_master()
+    icaledit.set_props(master, {"STATUS": ["STATUS:TENTATIVE"], "URL": ["URL:http://example.com"]})
+    assert icaledit.write(root) == replaced(
+        EDIT_ITEM, (ALARM, crlf("STATUS:TENTATIVE", "URL:http://example.com") + ALARM))
+    # with no subcomponent, at the end
+    plain = icaledit.parse(crlf("BEGIN:VTODO", "UID:t", "END:VTODO"))
+    icaledit.set_props(plain, {"STATUS": ["STATUS:COMPLETED"]})
+    assert icaledit.write(plain) == crlf("BEGIN:VTODO", "UID:t", "STATUS:COMPLETED", "END:VTODO")
+
+
+@pytest.mark.parametrize("line, octets", [
+    ("X:" + "a" * 73, [75]),
+    ("X:" + "a" * 74, [75, 2]),
+    ("X:" + "\U0001F600" * 40, [74, 73, 17]),  # four octets each
+    ("X:" + "\u20ac" * 50, [74, 73, 7]),       # three octets each
+], ids=["75", "76", "four-octets", "three-octets"])
+def test_fold_keeps_75_octets_and_whole_characters(line, octets):
+    folded = icaledit.fold(line)
+    assert [len(piece.encode()) for piece in folded.split("\r\n")] == octets
+    assert icaledit.unfold(folded) == line
+
+
+def test_set_props_folds_new_lines():
+    item = icaledit.parse(crlf("BEGIN:VEVENT", "UID:a", "END:VEVENT"))
+    icaledit.set_props(item, {"SUMMARY": ["SUMMARY:" + "a" * 80]})
+    assert icaledit.write(item) == crlf("BEGIN:VEVENT", "UID:a", "SUMMARY:" + "a" * 67,
+                                        " " + "a" * 13, "END:VEVENT")
+
+
+@pytest.mark.parametrize("break_", ["\r\n", "\r", "\n"])
+def test_set_props_refuses_a_line_with_a_line_break(break_):
+    root, master = parse_master()
+    with pytest.raises(ValueError):
+        icaledit.set_props(master, {"LOCATION": [],
+                                    "URL": [f"URL:a{break_}ATTENDEE:mailto:bob@example.com"]})
+    assert icaledit.write(root) == EDIT_ITEM
+
+
+@pytest.mark.parametrize("value, escaped", [
+    ("a\r\nEND:VEVENT", "a\\nEND:VEVENT"),
+    ("a\rEND:VEVENT", "a\\nEND:VEVENT"),
+    ("a\nATTENDEE:x", "a\\nATTENDEE:x"),
+])
+def test_text_line_cannot_inject_lines(value, escaped):
+    item = icaledit.parse(crlf("BEGIN:VEVENT", "UID:a", "END:VEVENT"))
+    icaledit.set_props(item, {"SUMMARY": [icaledit.text_line("SUMMARY", value)]})
+    assert icaledit.write(item) == crlf("BEGIN:VEVENT", "UID:a", "SUMMARY:" + escaped,
+                                        "END:VEVENT")
+
+
+def test_text_line_escapes_text_that_radicale_reads_back_as_typed():
+    typed = "C:\\New, a;b\\n\nnext"
+    line = icaledit.text_line("SUMMARY", typed, ["LANGUAGE=de"])
+    assert line == "SUMMARY;LANGUAGE=de:C:\\\\New\\, a\\;b\\\\n\\nnext"
+    item = vobject.readOne(crlf("BEGIN:VCALENDAR", "BEGIN:VEVENT", line, "END:VEVENT",
+                                "END:VCALENDAR"))
+    assert item.vevent.summary.value == typed
+
+
+EVIL = "ATTENDEE:mailto:evil@example.com"
+
+
+@pytest.mark.parametrize("typed, stored", [
+    # whitespace that fills a folded line
+    ("a" * 67 + "\u00a0" * 37 + EVIL, "a" * 67 + " " + EVIL),
+    # the same, split by control characters that Radicale removes
+    ("a" * 67 + "\u3000" * 19 + "\x01" + "\u3000" * 5 + "\x01" + EVIL, "a" * 67 + " " + EVIL),
+    ("quoted-printable =", "quoted\u2010printable ="),
+    ("Quoted-\x01Printable =", "Quoted\u2010Printable ="),
+    # "=" as the 75th octet of the line, at its end and inside it
+    ("quoted-printable " + "a" * 49 + "=", "quoted\u2010printable " + "a" * 49 + "="),
+    ("quoted-printable " + "a" * 49 + "=b", "quoted\u2010printable " + "a" * 49 + "=b"),
+], ids=["whitespace", "controls", "qp", "qp-controls", "qp-75th", "qp-fold"])
+def test_text_line_is_only_text_to_radicale(typed, stored):
+    item = icaledit.parse(crlf(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:test", "BEGIN:VEVENT", "UID:a",
+        "DTSTAMP:20260101T000000Z", "DTSTART:20260101T000000Z", "SUMMARY:x",
+        "ATTENDEE:mailto:bob@example.com", "END:VEVENT", "END:VCALENDAR"))
+    [event] = [p for p in item.parts if isinstance(p, icaledit.Component)]
+    icaledit.set_props(event, {"SUMMARY": [icaledit.text_line("SUMMARY", typed)]})
+    text = icaledit.write(item)
+    for _ in range(2):  # as uploaded, then as Radicale folds it again
+        [read] = read_components(text)
+        assert read.vevent.summary.value == stored
+        assert [a.value for a in read.vevent.attendee_list] == ["mailto:bob@example.com"]
+        text = read.serialize()
+
+
+def test_split_line_keeps_quoted_parameters_whole():
+    assert icaledit.split_line('organizer;CN="Alice; A:B";X=1:mailto:alice@example.com') == (
+        "ORGANIZER", ['CN="Alice; A:B"', "X=1"], "mailto:alice@example.com")
+    with pytest.raises(ValueError):
+        icaledit.split_line('X;P="a:b"')
+
+
+DUBLIN_SUMMER = datetime(2026, 7, 1, 9, 30, 0, 123456, tzinfo=ZoneInfo("Europe/Dublin"))
+
+
+@pytest.mark.parametrize("args, line", [
+    ((date(2026, 3, 1),), "DTSTART;VALUE=DATE:20260301"),
+    ((datetime(2026, 3, 1, 9, 30),), "DTSTART:20260301T093000"),
+    ((datetime(2026, 3, 1, 9, 30, tzinfo=timezone.utc),), "DTSTART:20260301T093000Z"),
+    ((DUBLIN_SUMMER,), "DTSTART:20260701T083000Z"),
+    ((DUBLIN_SUMMER, "Europe/Dublin"), "DTSTART;TZID=Europe/Dublin:20260701T093000"),
+    ((DUBLIN_SUMMER, "a:b"), 'DTSTART;TZID="a:b":20260701T093000'),
+    ((DUBLIN_SUMMER, "Berlin, Bern"), 'DTSTART;TZID="Berlin, Bern":20260701T093000'),
+    ((DUBLIN_SUMMER, "a;b"), 'DTSTART;TZID="a;b":20260701T093000'),
+    ((DUBLIN_SUMMER, None, ["X-P=1"]), "DTSTART;X-P=1:20260701T083000Z"),
+])
+def test_time_line(args, line):
+    assert icaledit.time_line("DTSTART", *args) == line
+
+
+@pytest.mark.parametrize("text", [
+    "",
+    crlf("UID:a"),
+    crlf("BEGIN:VCALENDAR", "BEGIN:VEVENT", "END:VEVENT"),
+    crlf("BEGIN:VCALENDAR", "BEGIN:VEVENT", "END:VCALENDAR", "END:VEVENT"),
+    crlf("END:VCALENDAR"),
+    crlf("BEGIN:VCALENDAR", "END:VCALENDAR", "BEGIN:VCALENDAR", "END:VCALENDAR"),
+    crlf("BEGIN:VCALENDAR", "END:VCALENDAR", "UID:a"),
+    crlf(" folded", "BEGIN:VCALENDAR", "END:VCALENDAR"),  # continues no line
+])
+def test_parse_rejects_unbalanced(text):
+    with pytest.raises(ValueError):
+        icaledit.parse(text)
+
+
+@pytest.mark.parametrize("before, after", [
+    (["SEQUENCE:3"], 4),
+    ([], 1),
+    (["SEQUENCE:x"], 1),
+    (["SEQUENCE:-7"], 1),
+])
+def test_touch_raises_sequence(before, after):
+    item = icaledit.parse(crlf("BEGIN:VEVENT", "UID:a", "DTSTAMP:20260101T000000Z", *before,
+                               "END:VEVENT"))
+    icaledit.touch(item, DUBLIN_SUMMER)
+    stamp = "20260701T083000Z"
+    # an existing SEQUENCE keeps its place; missing lines are added at the end
+    added = [f"SEQUENCE:{after}", f"LAST-MODIFIED:{stamp}"]
+    if not before:
+        added.reverse()
+    assert icaledit.write(item) == crlf("BEGIN:VEVENT", "UID:a", f"DTSTAMP:{stamp}", *added,
+                                        "END:VEVENT")
