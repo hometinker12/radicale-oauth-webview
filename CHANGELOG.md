@@ -42,6 +42,7 @@ All notable changes to this project are documented here. The format follows
   besides DAVx⁵, with your server address and user name filled in (shown when
   `RADICALE_URL` is set). If that value can't be parsed as a URL, the iPhone, iPad and Mac
   steps are left out and a warning is logged.
+- The week can start on Saturday.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

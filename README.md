@@ -29,7 +29,7 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
   create and revoke app passwords, optionally expiring or read-only, with "last synced"
-  times; timezone, week start, 12/24-hour clock.
+  times; timezone, week start (Saturday, Sunday or Monday), 12/24-hour clock.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
 - **Admin CLI** for creating and revoking app passwords without the web app, and for

@@ -90,6 +90,7 @@
     </label>
     <label>Week starts on
       <select name="week_start">
+        <option value="5" {% if prefs.week_start == 5 %}selected{% endif %}>Saturday</option>
         <option value="6" {% if prefs.week_start == 6 %}selected{% endif %}>Sunday</option>
         <option value="0" {% if prefs.week_start == 0 %}selected{% endif %}>Monday</option>
       </select>

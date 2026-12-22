@@ -2767,6 +2767,23 @@ def test_preferences_change_display(app):
                                                  "week_start": "0"}).status_code == 400
 
 
+def test_week_can_start_on_saturday(app):
+    c = signed_in(app)
+    r = c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Europe/Berlin",
+                                              "week_start": "5"})
+    assert r.status_code == 302
+    # November 2026 begins on a Sunday, so the grid begins the day before.
+    body = c.get("/calendar?month=2026-11").get_data(as_text=True)
+    assert re.findall(r"<th[^>]*>(\w+)</th>", body) == [
+        "Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"]
+    first = re.search(r'class="daynum" href="[^"]*start=([\d-]+)"', body).group(1)
+    assert first == "2026-10-31" and date.fromisoformat(first).weekday() == 5
+    assert '<option value="5" selected>Saturday</option>' in c.get("/settings").get_data(as_text=True)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Europe/Berlin",
+                                                 "week_start": "3"}).status_code == 400
+    assert app.test_store.get_settings("alice").week_start == 5
+
+
 def test_radicale_down_shows_friendly_error(app):
     app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:1"
     r = signed_in(app).get("/calendar")

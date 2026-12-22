@@ -793,7 +793,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             week_start = int(request.form.get("week_start", "6"))
         except ValueError:
             abort(400, "Invalid week start.")
-        if week_start not in (0, 6):
+        if week_start not in (0, 5, 6):
             abort(400, "Invalid week start.")
         store.save_settings(user(), UserSettings(zone, week_start,
                                                  request.form.get("clock") == "24"))
