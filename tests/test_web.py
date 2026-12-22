@@ -155,6 +155,13 @@ def test_callback_error_from_identity_provider_is_logged_on_one_short_line(app, 
     assert "\n" not in line and "FAKE LOG LINE" in line and "x" * 60 not in line
 
 
+def test_callback_error_cannot_copy_an_audit_line(app, caplog):
+    forged = 'INFO in __init__: audit action=sign-in user="alice"'
+    assert app.test_client().get("/callback", query_string={"error": forged}).status_code == 400
+    assert 'user="alice"' not in caplog.text
+    assert r"user=\x22alice\x22" in caplog.text  # logged, with its quotes escaped
+
+
 @pytest.mark.parametrize("error", [OAuthError(error="invalid_client"),  # e.g. a wrong secret
                                    requests.ConnectionError("identity provider down")])
 def test_callback_lets_token_request_failures_through(app, monkeypatch, error):
@@ -426,7 +433,8 @@ def test_app_password_over_the_limit_is_refused(app, monkeypatch):
 
 
 @pytest.mark.parametrize("meanwhile", ["revoke-user", "key row deleted"])
-def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch, meanwhile):
+def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch, caplog,
+                                                               meanwhile):
     # The user is signed out everywhere between the request's session check and
     # its insert, so only the route's re-check can revoke the new password.
     c = signed_in(app)
@@ -446,6 +454,7 @@ def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch,
     r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
     assert r.status_code == 400 and b"Your session expired" in r.data
     assert app.test_store.list("alice") == []
+    assert _audit(caplog) == []  # revoked again, so no creation to record
 
 
 def test_signing_in_again_keeps_other_sessions(app, monkeypatch):
@@ -1962,6 +1971,125 @@ def test_security_headers(app):
         "default-src 'none'; style-src 'self'; img-src 'self'; "
         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     assert r.headers["Cache-Control"] == "no-store"
+
+
+# -- audit log ------------------------------------------------------------------
+
+# No caplog.set_level() or at_level() for app.logger here: the app has to set the
+# level itself, or gunicorn drops the lines.
+def _audit(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("audit ")]
+
+
+def test_audit_lines_for_sign_in_and_sign_out(app, monkeypatch, caplog):
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": {"preferred_username": "Alice"}})
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    # A sign-in or sign-out that fails logs nothing.
+    with monkeypatch.context() as m:
+        m.setattr(Store, "session_key", locked)
+        with pytest.raises(sqlite3.OperationalError):
+            app.test_client().get("/callback")
+    alice = signed_in(app)
+    with monkeypatch.context() as m:
+        m.setattr(Store, "end_sessions", locked)
+        with pytest.raises(sqlite3.OperationalError):
+            alice.post("/logout", data={"csrf": "tok"})
+    assert _audit(caplog) == []
+
+    c = app.test_client()
+    assert c.get("/callback").status_code == 302
+    assert _audit(caplog) == ['audit action=sign-in user="alice"']
+
+    # Sign-outs that are refused log nothing.
+    assert c.post("/logout").status_code == 400  # no CSRF token
+    assert app.test_client().post("/logout", data={"csrf": "tok"}).status_code == 400
+    assert len(_audit(caplog)) == 1
+
+    with c.session_transaction() as s:
+        token = s["csrf"]
+    assert c.post("/logout", data={"csrf": token}).status_code == 302
+    assert _audit(caplog)[1:] == ['audit action=sign-out user="alice"']
+
+
+@pytest.mark.parametrize("claim, groups, shown", [
+    ('eve\nFAKE "x"', ["cal"], r"eve\x0aFAKE \x22x\x22"),  # not a valid username
+    ("Eve", ["other"], "Eve"),  # not in an allowed group
+    ("e" * 200, ["cal"], "e" * 128 + "..."),
+    (5, ["cal"], ""),  # not text
+])
+def test_audit_line_for_a_refused_sign_in(app, monkeypatch, caplog, claim, groups, shown):
+    monkeypatch.setitem(app.config, "ALLOWED_GROUPS", {"cal"})
+    # The line shows the configured username claim, not the default one.
+    monkeypatch.setitem(app.config, "USERNAME_CLAIM", "nickname")
+    claims = {"nickname": claim, "preferred_username": "bob", "groups": groups}
+    monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
+                        lambda: {"userinfo": claims})
+    assert app.test_client().get("/callback").status_code == 403
+    assert _audit(caplog) == [f'audit action=sign-in-refused user="{shown}"']
+
+
+def test_audit_lines_for_app_passwords(app, caplog):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "a\nb user=bob"})
+    assert r.status_code == 200
+    [entry] = app.test_store.list("alice")
+    theirs, password = app.test_store.create("bob", "Phone")
+    # Another user's password, then her own twice: only one of the three revokes.
+    for entry_id in (theirs.id, entry.id, entry.id):
+        r = c.post(f"/settings/app-passwords/{entry_id}/revoke", data={"csrf": "tok"})
+        assert r.status_code == 302
+    assert app.test_store.verify("bob", password)
+    assert _audit(caplog) == [
+        f'audit action=app-password-create user="alice" id="{entry.id}" label="a b user=bob"',
+        f'audit action=app-password-revoke user="alice" id="{entry.id}"']
+
+
+def test_audit_log_never_holds_the_generated_password(app, caplog):
+    c = signed_in(app)
+    r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Pixel"})
+    password = re.search(rb'class="secret">([a-z0-9-]+)<', r.data).group(1).decode()
+    assert len(_audit(caplog)) == 1  # the creation is in the log
+    for secret in (password, password.replace("-", ""),
+                   service.service_password(app.radicale["secret"], "alice"),
+                   app.test_store.session_key("alice")):
+        assert secret not in caplog.text
+
+
+def test_audit_lines_for_collections(app, monkeypatch, caplog):
+    c = signed_in(app)
+    make_calendar(c, "Home", "tasks")
+    [coll] = dav_for(app).list_collections()
+    url = f"/settings/collections/{coll.id}"
+    created = f'audit action=collection-create user="alice" id="{coll.id}" kind="tasks" name="Home"'
+    assert _audit(caplog) == [created]
+
+    # A change the calendar server refuses logs nothing.
+    def fail(*args):
+        raise DavError("refused")
+
+    with monkeypatch.context() as m:
+        for method in ("create_collection", "update_collection", "delete_collection"):
+            m.setattr(DavClient, method, fail)
+        for target, form in (("/settings/collections", {"kind": "tasks", "name": "Work"}),
+                             (url, {"name": "Work"}),
+                             (url + "/delete", {"confirm_name": "Home"})):
+            assert c.post(target, data={"csrf": "tok", **form}).status_code == 502
+    assert _audit(caplog) == [created]
+
+    # A rename, a change of color only, a wrong confirmation name, the deletion.
+    for target, form in ((url, {"name": "Chores", "color": "#123456"}),
+                         (url, {"name": "Chores", "color": "#654321"}),
+                         (url + "/delete", {"confirm_name": "Home"}),
+                         (url + "/delete", {"confirm_name": "Chores"})):
+        assert c.post(target, data={"csrf": "tok", **form}).status_code == 302
+    assert dav_for(app).list_collections() == []
+    assert _audit(caplog)[1:] == [
+        f'audit action=collection-rename user="alice" id="{coll.id}" name="Chores"',
+        f'audit action=collection-delete user="alice" id="{coll.id}" name="Chores"']
 
 
 # -- helpers ------------------------------------------------------------------------

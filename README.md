@@ -330,6 +330,51 @@ Their devices stop syncing and their web sessions end. Without `--yes` it delete
 shows how many rows there are and exits with status 2. Calendars and address books are not
 touched; see [Removing a user](#removing-a-user).
 
+## Audit log
+
+The web app logs a line for each sign-in, each refused sign-in, and the changes listed
+below. `docker compose logs web` shows them (they go to stderr). After the time, level and
+module name, they read:
+
+```
+audit action=sign-in user="alice"
+audit action=app-password-create user="alice" id="0123456789abcdef0123456789abcdef" label="Laptop"
+```
+
+A real audit line has `audit action=` directly after `[time] INFO in __init__: ` at the
+start of the line (`docker compose logs` puts the service name before that unless you pass
+`--no-log-prefix`). Text from a request can appear later in other lines, so anchor any
+search or filter to the start of the line.
+
+| `action` | Logged when | Fields after `user` |
+| --- | --- | --- |
+| `sign-in` | a user signs in | none |
+| `sign-in-refused` | the username or group rules refuse a sign-in | none |
+| `sign-out` | a user signs out | none |
+| `app-password-create` | an app password is created | `id`, `label` |
+| `app-password-revoke` | an app password is revoked | `id` |
+| `collection-create` | a calendar, task list or address book is created | `id`, `kind`, `name` |
+| `collection-rename` | one is renamed | `id`, `name` (the new one) |
+| `collection-delete` | one is deleted | `id`, `name` |
+
+A line is written only after the action has succeeded. If Radicale doesn't answer in time,
+the change may still have been made; the log then has a `calendar server error` line
+instead of an audit line.
+
+On a `sign-in-refused` line, `user` is the value of the username claim as the identity
+provider sent it, not an account here; it is empty if the claim is missing or isn't text.
+Other failed sign-ins get no audit line.
+
+Every value after `action` is in quotes. Inside them, `"`, `\` and anything that isn't
+printable ASCII is written as an escape such as `\x0a`, and a value longer than 128
+characters is cut there and ends in `...`.
+
+Only what the table lists is logged. `radicale-apppass` commands, changes that devices
+make over CalDAV/CardDAV, color changes and display preferences leave no audit line.
+The lines carry no client address. The access log line of the same request, also in
+`docker compose logs web`, starts with it, and that address is only right behind exactly
+one reverse proxy.
+
 ## Removing a user
 
 1. Remove or disable the user at the identity provider, or take them out of the groups in

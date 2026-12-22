@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -189,6 +190,17 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     )
     # Trust one proxy hop (Traefik) for scheme/host so redirect URIs are https.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[method-assign]
+    # Flask leaves the level unset, and gunicorn leaves the root logger at
+    # WARNING, which would drop the audit lines.
+    app.logger.setLevel(logging.INFO)
+
+    def audit(action: str, username: str, **fields: str) -> None:
+        """Log one line about a sign-in, refused or not, or a change that succeeded."""
+        # Every value is quoted: log_safe() leaves spaces and "=" as they are, so
+        # a bare label could pass for more fields.
+        shown = " ".join(f'{key}="{log_safe(value, 128)}"'
+                         for key, value in {"user": username, **fields}.items())
+        app.logger.info("audit action=%s %s", action, shown)
 
     store = Store(app.config.get("DB_PATH"))
     timezones = sorted(available_timezones())
@@ -388,8 +400,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         # secret, are left to propagate so the operator sees them. A request to the
         # identity provider that times out gets its own error page.
         if request.args.get("error"):
-            app.logger.warning("identity provider returned sign-in error %r",
-                               request.args["error"][:64])
+            # Anyone can send this, so no bare quotes: see README.md, "Audit log".
+            app.logger.warning('identity provider returned sign-in error "%s"',
+                               log_safe(request.args["error"], 64))
             abort(400, "Sign-in didn't complete. Go back and sign in again.")
         try:
             token = oidc().authorize_access_token()  # validates state, nonce, PKCE, id_token
@@ -419,6 +432,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             claims.update(info)
         username = username_from_claims(claims, app.config)
         if not username:
+            # Only this claim, never the whole set of claims.
+            claimed = claims.get(app.config["USERNAME_CLAIM"])
+            audit("sign-in-refused", claimed if isinstance(claimed, str) else "")
             abort(403, "Your account isn't allowed to use this calendar.")
         session.clear()
         session.permanent = True
@@ -426,12 +442,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         session["since"] = time_now()
         session["key"] = store.session_key(username, create=True)
         session["csrf"] = secrets.token_urlsafe(32)
+        audit("sign-in", username)
         return redirect(url_for("calendar"))
 
     @app.post("/logout")
     def logout():
         if session.get("user"):
             store.end_sessions(user())
+            audit("sign-out", user())
         session.clear()
         return redirect(url_for("index"))
 
@@ -563,7 +581,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         if kind not in KINDS:
             abort(400, "Unknown collection type.")
         name = _form_name()
-        dav().create_collection(kind, name, request.form.get("color", ""))
+        cid = dav().create_collection(kind, name, request.form.get("color", ""))
+        audit("collection-create", user(), id=cid, kind=kind, name=name)
         flash(f"Created “{name}”.")
         return redirect(url_for("settings"))
 
@@ -581,6 +600,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         coll = collection_or_404(client, collection_id)
         name = _form_name()
         client.update_collection(coll, name, request.form.get("color"))
+        if name != coll.name:
+            audit("collection-rename", user(), id=coll.id, name=name)
         flash(f"Saved “{name}”.")
         return redirect(url_for("settings"))
 
@@ -599,6 +620,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             flash("The name you typed didn't match, so nothing was deleted.", "error")
             return redirect(url_for("confirm_delete_collection", collection_id=collection_id))
         client.delete_collection(coll)
+        audit("collection-delete", user(), id=coll.id, name=coll.name)
         flash(f"Deleted “{coll.name}”.")
         return redirect(url_for("settings"))
 
@@ -615,6 +637,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             # key removed) while this request ran.
             store.revoke(entry.id)
             abort(400, "Your session expired. Go back, reload the page and try again.")
+        audit("app-password-create", user(), id=entry.id, label=entry.label)
         return render_template("created.html", nav="settings", entry=entry, password=password,
                                radicale_url=app.config["RADICALE_URL"])
 
@@ -622,6 +645,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     @login_required
     def revoke_app_password(entry_id: str):
         if store.revoke(entry_id, username=user()):
+            audit("app-password-revoke", user(), id=entry_id)
             flash("App password revoked. That device will stop syncing.")
         return redirect(url_for("settings"))
 

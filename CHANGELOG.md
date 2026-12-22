@@ -16,6 +16,10 @@ All notable changes to this project are documented here. The format follows
   entries, display settings and web session key, which also stops their devices syncing
   and ends their web sessions. Without `--yes` it only shows what would be deleted.
   Calendars and address books are not touched.
+- The web app logs an `audit action=...` line for sign-ins, refused sign-ins, sign-outs,
+  app passwords created and revoked, and collections created, renamed and deleted. See
+  README.md. The warning for a sign-in error sent back to `/callback` now escapes quotes,
+  so that a request can't copy a quoted audit field into it.
 
 ### Changed
 - The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits
