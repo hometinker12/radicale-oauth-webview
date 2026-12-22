@@ -381,7 +381,10 @@ volume snapshot if your storage offers one.
 `apppass.db` in place, and delete any `apppass.db-wal` and `apppass.db-shm` left beside it:
 a leftover `-wal` from the newer database can corrupt the older file or replay later
 writes. For a backup made by copying while stopped, restore the `.db`, `-wal` and `-shm`
-files together instead. A backup holds the app passwords as they were when it was taken. If one was
+files together instead. A restored database from an older version is migrated at the next
+start. An older image still works with a database that a newer one has migrated, because
+migrations only add to it.
+A backup holds the app passwords as they were when it was taken. If one was
 revoked after that, restoring makes it work again, so after a restore revoke it again with
 `radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. See
 [Admin CLI](#admin-cli) for the commands and for what pruning does to a restore. If you

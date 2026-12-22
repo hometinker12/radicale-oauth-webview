@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits
   are written against. The published web image already uses 2.9.0.post0.
+- The app password database now records its schema version and is migrated when the web
+  app, the plugin or the CLI opens it. Nothing to do on upgrade.
 
 ### Fixed
 - A recurring task shows its earliest occurrence that isn't completed or cancelled, with

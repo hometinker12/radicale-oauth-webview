@@ -45,29 +45,45 @@ MAX_APP_PASSWORDS = 50
 _BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
                            "\u2066\u2067\u2068\u2069")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS app_passwords (
-    id           TEXT PRIMARY KEY,
-    username     TEXT NOT NULL,
-    label        TEXT NOT NULL,
-    hash         TEXT NOT NULL UNIQUE,
-    created_at   INTEGER NOT NULL,
-    last_used_at INTEGER,
-    revoked_at   INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_app_passwords_username
-    ON app_passwords(username);
-CREATE TABLE IF NOT EXISTS user_settings (
-    username   TEXT PRIMARY KEY,
-    timezone   TEXT,
-    week_start INTEGER NOT NULL DEFAULT 6,
-    clock24    INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS web_sessions (
-    username TEXT PRIMARY KEY,
-    key      TEXT NOT NULL
-);
-"""
+# The schema as a list of migrations, each a tuple of statements. PRAGMA user_version
+# holds how many of them a database has had. 0 is a new database, and also every one
+# made before the schema was versioned, so the first migration must be safe to run on
+# those. A migration may only add (tables, indexes that aren't unique, columns that are
+# nullable or have a default), so that an older image keeps working on a newer database
+# after a rollback.
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    (
+        """
+        CREATE TABLE IF NOT EXISTS app_passwords (
+            id           TEXT PRIMARY KEY,
+            username     TEXT NOT NULL,
+            label        TEXT NOT NULL,
+            hash         TEXT NOT NULL UNIQUE,
+            created_at   INTEGER NOT NULL,
+            last_used_at INTEGER,
+            revoked_at   INTEGER
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_app_passwords_username
+            ON app_passwords(username)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS user_settings (
+            username   TEXT PRIMARY KEY,
+            timezone   TEXT,
+            week_start INTEGER NOT NULL DEFAULT 6,
+            clock24    INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            username TEXT PRIMARY KEY,
+            key      TEXT NOT NULL
+        )
+        """,
+    ),
+)
 
 
 def db_path() -> str:
@@ -127,6 +143,26 @@ def _enable_wal(c: sqlite3.Connection) -> None:
             time.sleep(0.05)
 
 
+def _schema_version(c: sqlite3.Connection) -> int:
+    return c.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """Apply the migrations the database lacks, in one transaction that the caller
+    commits. A database at this version or a newer one is left alone.
+    """
+    if _schema_version(c) >= len(MIGRATIONS):
+        return  # so a normal start takes no write lock
+    # One statement at a time: running them as a script would commit this transaction.
+    c.execute("BEGIN IMMEDIATE")
+    # Read again under the write lock: another process may have migrated meanwhile.
+    version = _schema_version(c)
+    for number, statements in enumerate(MIGRATIONS[version:], version + 1):
+        for statement in statements:
+            c.execute(statement)
+        c.execute(f"PRAGMA user_version = {number}")
+
+
 @dataclass(frozen=True)
 class AppPassword:
     id: str
@@ -157,7 +193,7 @@ class Store:
             os.makedirs(directory, exist_ok=True)
         with self._conn() as c:
             _enable_wal(c)
-            c.executescript(SCHEMA)
+            _migrate(c)
 
     @contextmanager
     def _conn(self, timeout: float = BUSY_TIMEOUT) -> Iterator[sqlite3.Connection]:

@@ -2,8 +2,10 @@ import io
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -262,6 +264,171 @@ def test_enabling_wal_reports_an_error_other_than_a_lock_at_once(tmp_path, monke
             store_mod._enable_wal(readonly)
     finally:
         readonly.close()
+
+
+def _schema(path):
+    """The database's user_version and every table and index it declares."""
+    c = sqlite3.connect(path)
+    try:
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+        objects = sorted(tuple(row) for row in c.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    finally:
+        c.close()
+    return version, objects
+
+
+def test_new_database_is_at_the_latest_version(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    version, objects = _schema(path)
+    assert version == len(store_mod.MIGRATIONS)
+    assert {"app_passwords", "idx_app_passwords_username", "user_settings",
+            "web_sessions"} <= {name for _, name, _ in objects}
+    Store(path)
+    assert _schema(path) == (version, objects)
+
+
+# The schema as it was before it was versioned, so user_version is 0.
+_UNVERSIONED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id           TEXT PRIMARY KEY,
+    username     TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    hash         TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_username
+    ON app_passwords(username);
+CREATE TABLE IF NOT EXISTS user_settings (
+    username   TEXT PRIMARY KEY,
+    timezone   TEXT,
+    week_start INTEGER NOT NULL DEFAULT 6,
+    clock24    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS web_sessions (
+    username TEXT PRIMARY KEY,
+    key      TEXT NOT NULL
+);
+"""
+
+
+def test_unversioned_database_keeps_its_rows(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    password = "abcd-efgh-jkmn-pqrs-tuvw-xyz2"
+    old = sqlite3.connect(path)
+    try:
+        old.executescript(_UNVERSIONED_SCHEMA)
+        with old:
+            old.execute("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                        " VALUES ('a1', 'alice', 'Phone', ?, 1)",
+                        (store_mod.digest(password),))
+            old.execute("INSERT INTO user_settings VALUES ('alice', 'Europe/Paris', 0, 1)")
+            old.execute("INSERT INTO web_sessions VALUES ('alice', 'old-key')")
+    finally:
+        old.close()
+    store = Store(path)
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS)
+    assert store.verify("alice", password) == "a1"
+    assert [(e.id, e.label, e.created_at) for e in store.list()] == [("a1", "Phone", 1)]
+    assert store.get_settings("alice") == store_mod.UserSettings("Europe/Paris", 0, True)
+    assert store.session_key("alice") == "old-key"
+
+
+def test_second_start_takes_no_write_lock(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    other = sqlite3.connect(path, isolation_level=None)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        start = time.monotonic()
+        Store(path)  # waiting for the lock would raise after BUSY_TIMEOUT
+        assert time.monotonic() - start < 5
+    finally:
+        other.close()
+
+
+def test_failing_migration_is_rolled_back(tmp_path, monkeypatch):
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    before = _schema(path)
+    monkeypatch.setattr(store_mod, "MIGRATIONS", store_mod.MIGRATIONS + (
+        ("CREATE TABLE extra (x)",),
+        ("CREATE TABLE more (x)", "NOT SQL")))
+    with pytest.raises(sqlite3.OperationalError, match="syntax error"):
+        Store(path)
+    assert _schema(path) == before  # neither the new tables nor a new version
+    new = str(tmp_path / "new.db")
+    with pytest.raises(sqlite3.OperationalError, match="syntax error"):
+        Store(new)
+    assert _schema(new) == (0, [])
+
+
+def test_newer_database_is_left_alone(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    c = sqlite3.connect(path)
+    try:
+        with c:
+            c.execute("ALTER TABLE app_passwords ADD COLUMN later TEXT")
+            c.execute("PRAGMA user_version = 99")
+    finally:
+        c.close()
+    before = _schema(path)
+    store = Store(path)
+    _, pw = store.create("alice", "Phone")
+    assert store.verify("alice", pw)
+    assert _schema(path) == before
+
+
+def _start_processes(code, path, count):
+    """Start `count` processes running `code` with `path` as their argument."""
+    # They import the same copy of the package as this process does.
+    src = os.path.dirname(os.path.dirname(store_mod.__file__))
+    env = dict(os.environ, PYTHONPATH=src)
+    return [subprocess.Popen([sys.executable, "-c", code, path], env=env,
+                             stderr=subprocess.PIPE)
+            for _ in range(count)]
+
+
+def _assert_all_succeed(processes):
+    try:
+        for p in processes:
+            err = p.communicate(timeout=60)[1]
+            assert p.returncode == 0, err.decode(errors="replace")
+    finally:
+        for p in processes:
+            p.kill()  # does nothing to one that has finished
+
+
+def test_processes_starting_together_apply_each_migration_once(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    Store(path)
+    # Adding a column twice is an error, so a second run of the migration shows.
+    code = ("import sys, radicale_oauth_webview.store as s\n"
+            "s.MIGRATIONS += (('ALTER TABLE app_passwords ADD COLUMN probe TEXT',),)\n"
+            "s.Store(sys.argv[1])\n")
+    other = sqlite3.connect(path, isolation_level=None)
+    try:
+        # While this holds the write lock, each process finds the migration missing
+        # and then waits for the lock.
+        other.execute("BEGIN IMMEDIATE")
+        processes = _start_processes(code, path, 4)
+        time.sleep(3)
+        other.execute("COMMIT")
+    finally:
+        other.close()
+    _assert_all_succeed(processes)
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS) + 1
+
+
+def test_processes_starting_together_on_a_new_database(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    code = "import sys, radicale_oauth_webview.store as s\ns.Store(sys.argv[1])\n"
+    _assert_all_succeed(_start_processes(code, path, 6))
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS)
 
 
 def test_cli_roundtrip(tmp_path, capsys):
