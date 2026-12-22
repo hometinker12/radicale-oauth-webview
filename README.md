@@ -555,6 +555,7 @@ python -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -e ".[test,lint]"
 ruff check .
+mypy
 pytest
 ```
 

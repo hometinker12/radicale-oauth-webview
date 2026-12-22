@@ -113,11 +113,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"password: {password}")
         print("This password is shown only once.")
     elif args.cmd == "list":
-        for e in store.list(args.username, include_revoked=args.all):
-            status = "revoked" if e.revoked_at else "active"
-            print(f"{e.id}  {_shown(e.username):<20} {_shown(e.label):<24}"
-                  f" created {_ts(e.created_at)}"
-                  f"  last used {_ts(e.last_used_at)}  {status}")
+        for row in store.list(args.username, include_revoked=args.all):
+            status = "revoked" if row.revoked_at else "active"
+            print(f"{row.id}  {_shown(row.username):<20} {_shown(row.label):<24}"
+                  f" created {_ts(row.created_at)}"
+                  f"  last used {_ts(row.last_used_at)}  {status}")
     elif args.cmd == "revoke":
         if not store.revoke(args.id):
             print("error: no active app password with that id", file=sys.stderr)

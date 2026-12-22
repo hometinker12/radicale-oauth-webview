@@ -31,7 +31,7 @@ import re
 import secrets
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from authlib.integrations.base_client.errors import MismatchingStateError
@@ -594,7 +594,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         kind = request.form.get("kind", "")
         if kind not in KINDS:
             abort(400, "Unknown collection type.")
-        name = _form_name()
+        # Never None: that means "same as current", and here an empty name is refused first.
+        name = cast(str, _form_name())
         cid = dav().create_collection(kind, name, request.form.get("color", ""))
         audit("collection-create", user(), id=cid, kind=kind, name=name)
         flash(f"Created “{name}”.")

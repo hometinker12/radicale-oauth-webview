@@ -35,8 +35,14 @@ web = [
     "tzdata",
 ]
 test = ["pytest>=8", "pyyaml>=6", "radicale>=3.5", "radicale-oauth-webview[web]"]
-# Pinned, so that local and CI runs report the same findings.
-lint = ["ruff==0.17.8"]
+# Pinned, so that local and CI runs use the same tool versions.
+lint = [
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    "types-defusedxml==0.7.0.20260504",
+    "types-gunicorn==27.0.1.20261220",
+    "types-python-dateutil==2.9.0.20261218",
+]
 
 [project.urls]
 Source = "https://github.com/hometinker12/radicale-oauth-webview"
@@ -61,6 +67,19 @@ line-length = 115
 [tool.ruff.lint]
 # pycodestyle errors, pyflakes and bugbear.
 select = ["E", "F", "B"]
+
+[tool.mypy]
+files = ["src"]
+# The oldest supported Python and the images' platform, so a run on Windows or a newer
+# Python reports what CI reports.
+python_version = "3.10"
+platform = "linux"
+# mypy otherwise skips the body of a function without annotations, route handlers among them.
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["authlib.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

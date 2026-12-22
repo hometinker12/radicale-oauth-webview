@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
 from time import monotonic
-from typing import Iterable, Iterator, Optional, Union
+from typing import Iterable, Iterator, Optional, Union, cast
 
 import dateutil.rrule
 import icalendar
@@ -90,8 +90,9 @@ def expansion_turn() -> Iterator[float]:
     and gunicorn starts a new worker.
     """
     with _turn_lock:
-        # sys.__stderr__: it needs a real file, which a replaced sys.stderr may lack
-        faulthandler.dump_traceback_later(TURN_SECONDS, exit=True, file=sys.__stderr__)
+        # sys.__stderr__: it needs a real file, which a replaced sys.stderr may lack.
+        # typeshed leaves out None (no console), which faulthandler takes as sys.stderr.
+        faulthandler.dump_traceback_later(TURN_SECONDS, exit=True, file=sys.__stderr__)  # type: ignore[arg-type]
         try:
             yield page_deadline()
         finally:
@@ -116,8 +117,8 @@ def _dates_per_period(rule: dateutil.rrule.rrule, days: int) -> int:
     safe while MAX_DATES_PER_PERIOD is above 3,600. With BYSETPOS, each
     position scans the period's days again.
     """
-    times = len(rule._timeset) if rule._timeset is not None else 1
-    return days * (times + len(rule._bysetpos or ()))
+    times = len(rule._timeset) if rule._timeset is not None else 1  # type: ignore[attr-defined]
+    return days * (times + len(rule._bysetpos or ()))  # type: ignore[attr-defined]
 
 
 def _guard_rrule() -> None:
@@ -186,7 +187,7 @@ def _guard_rrule() -> None:
 
     # recurring_ical_events keeps RDATEs in a rule set of their own and walks
     # it again for some overrides; those walks make no rule passes.
-    original_set_iter = dateutil.rrule.rruleset._iter
+    original_set_iter = dateutil.rrule.rruleset._iter  # type: ignore[attr-defined]
 
     def _iter(self):
         if not getattr(self, "_guarded", False):
@@ -195,7 +196,7 @@ def _guard_rrule() -> None:
         for value in original_set_iter(self):
             _check_deadline()
             yield value
-    dateutil.rrule.rruleset._iter = _iter  # type: ignore[method-assign]
+    dateutil.rrule.rruleset._iter = _iter  # type: ignore[attr-defined]
 
     # between() returns a finished list, and recurring_ical_events then does
     # work for every date in it, also for dates outside the shown range that
@@ -288,8 +289,9 @@ class Event:
         if self.all_day:
             start_day, end_day = self.start, self.end - timedelta(days=1)
         else:
-            start_day = self.start.date()
-            end_day = (self.end - timedelta(microseconds=1)).date() if self.end > self.start else start_day
+            start, end = cast(datetime, self.start), cast(datetime, self.end)
+            start_day = start.date()
+            end_day = (end - timedelta(microseconds=1)).date() if end > start else start_day
         end_day = min(end_day, start_day + timedelta(days=MAX_SPAN_DAYS))
         d, out = max(start_day, first), []
         while d <= min(end_day, last):
@@ -301,7 +303,7 @@ class Event:
     def sort_key(self) -> tuple:
         if self.all_day:
             return (0, self.start.toordinal(), self.summary.lower())
-        return (1, self.start.timestamp(), self.summary.lower())
+        return (1, cast(datetime, self.start).timestamp(), self.summary.lower())
 
 
 def event_times(comp, tz: tzinfo) -> Optional[tuple[When, When, bool]]:
@@ -452,7 +454,7 @@ def weekday_headers(week_start: int) -> list[str]:
 
 
 def _first_day(e: Event) -> date:
-    return e.start if e.all_day else e.start.date()
+    return e.start if e.all_day else cast(datetime, e.start).date()
 
 
 def _by_day(events: Iterable[Event], first: date, last: date,
@@ -488,8 +490,8 @@ def build_month(year: int, month: int, week_start: int, events: Iterable[Event],
     by_day = _by_day(events, grid_start, grid_end - timedelta(days=1), skipped)
     for day, day_events in by_day.items():
         days[day].events = day_events
-    for day in days.values():
-        day.events.sort(key=lambda e: e.sort_key)
+    for cell in days.values():
+        cell.events.sort(key=lambda e: e.sort_key)
     ordered = list(days.values())
     return [ordered[i:i + 7] for i in range(0, len(ordered), 7)]
 
@@ -538,7 +540,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         try:
             occ = parse_link_time(occurrence)
             occ_start = occ.date() if all_day else _local(occ, tz)
-            occ_end = occ_start + (end - start)
+            occ_end = occ_start + (end - start)  # type: ignore[operator]
         except (ValueError, OverflowError):
             occ = None
         if occ is not None:
@@ -613,7 +615,7 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
                     # override's duration (in whole days, at least one, for an
                     # all-day series).
                     o_start, o_end, _ = o_times
-                    length = o_end - o_start
+                    length = o_end - o_start  # type: ignore[operator]
                     if all_day:
                         length = timedelta(days=max(1, length.days))
                     try:
@@ -687,7 +689,7 @@ class Task:
     summary: str
     due: Optional[When]
     completed: bool
-    completed_at: Optional[datetime]
+    completed_at: Optional[When]
     priority: int
     description: str
     overdue: bool
@@ -732,7 +734,7 @@ def _as_datetime(value: When, tz: tzinfo) -> datetime:
     # have any number of changed occurrences
     _check_deadline()
     if isinstance(value, datetime):
-        return _local(value, tz)
+        return cast(datetime, _local(value, tz))
     return datetime.combine(value, time(), tz)
 
 
@@ -747,7 +749,7 @@ def _check_dates(comp, tz: tzinfo) -> None:
         return
     timed = isinstance(start, datetime)
     if (timed != isinstance(due, datetime)
-            or (timed and (start.tzinfo is None) != (due.tzinfo is None))
+            or (timed and (cast(datetime, start).tzinfo is None) != (cast(datetime, due).tzinfo is None))
             or _as_datetime(due, tz) < _as_datetime(start, tz)):
         raise ValueError("DUE is before DTSTART or a different kind of value")
 
@@ -804,7 +806,8 @@ def _series_state(cal: icalendar.Calendar, master, tz: tzinfo, now: datetime):
         raise ValueError("no DTSTART or DUE to repeat from")
     anchor = _as_datetime(start.dt, tz)
     uid = str(master.get("UID", ""))
-    comps = [c for c in cal.walk("VTODO") if str(c.get("UID", "")) == uid]
+    # A bare list: icalendar types c["..."] as any property type, most without .dt.
+    comps: list = [c for c in cal.walk("VTODO") if str(c.get("UID", "")) == uid]
     overrides = [c for c in comps if c.get("RECURRENCE-ID") is not None]
     for comp in comps:
         _check_dates(comp, tz)
@@ -898,6 +901,7 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
         for comp in cal.walk("VTODO"):
             if comp.get("RECURRENCE-ID") is not None or _cancelled(comp):
                 continue
+            task: Optional[Task]
             try:
                 task = _task(comp, tz, now)
             except ValueError as e:

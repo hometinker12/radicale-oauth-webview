@@ -1093,14 +1093,14 @@ def test_ci_checks_the_code_with_ruff():
     assert "needs" not in job
     assert "defaults" not in workflow and "defaults" not in job
     runs = [step["run"] for step in job["steps"] if "run" in step]
-    assert runs == ['pip install -e ".[lint]"', "ruff check ."]
+    assert runs[1:] == ["ruff check .", "mypy"]
     # Read as text: Python 3.10 has no tomllib.
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
     lines = [line.strip() for line in pyproject.splitlines()]
     lines = [line for line in lines if line and not line.startswith("#")]
     # No other line names ruff, so no other table or dotted key adds a setting.
     pin, *tables = [line for line in lines if "ruff" in line]
-    assert re.fullmatch(r'lint = \["ruff==[0-9]+\.[0-9]+\.[0-9]+"\]', pin)
+    assert re.fullmatch(r'"ruff==[0-9]+\.[0-9]+\.[0-9]+",', pin)
     assert tables == ["[tool.ruff]", "[tool.ruff.lint]"]
     start = lines.index("[tool.ruff]")
     end = next((i for i in range(start, len(lines))
@@ -1112,6 +1112,41 @@ def test_ci_checks_the_code_with_ruff():
     assert not [name for name in names if (root / name).exists()]
     assert not [path for top in ("src", "tests") for name in [*names, "pyproject.toml"]
                 for path in (root / top).rglob(name)]
+
+
+def test_ci_type_checks_src_with_mypy():
+    # The lint job runs a bare `mypy` with the web image's library versions and the
+    # tools the lint extra pins. The config checks all of src/, also the bodies of functions
+    # without annotations, as Python 3.10 on Linux, ignores missing types only for authlib,
+    # and no other file replaces it.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    runs = [step["run"] for step in workflow["jobs"]["lint"]["steps"] if "run" in step]
+    assert runs[0].splitlines() == [
+        "grep -oE '^[A-Za-z0-9_.-]+==[^ ]+' docker/requirements-web.txt > constraints.txt",
+        'pip install -e ".[test,lint]" -c constraints.txt',
+    ]
+    assert runs[-1] == "mypy"
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    block = re.search(r"^lint = \[\n(.*?)^\]", pyproject, re.S | re.M).group(1)
+    pins = dict(re.findall(r'^    "([a-z-]+)==([0-9.]+)",$', block, re.M))
+    assert len(pins) == len(block.splitlines())
+    assert set(pins) == {"ruff", "mypy", "types-defusedxml", "types-gunicorn",
+                         "types-python-dateutil"}
+    lines = [line.strip() for line in pyproject.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    # No other line names mypy, so no other table or dotted key adds a setting.
+    pin, *tables = [line for line in lines if "mypy" in line]
+    assert re.fullmatch(r'"mypy==[0-9]+\.[0-9]+\.[0-9]+",', pin)
+    assert tables == ["[tool.mypy]", "[[tool.mypy.overrides]]"]
+    start = lines.index("[tool.mypy]")
+    end = lines.index("[tool.pytest.ini_options]")
+    assert lines[start:end] == [
+        "[tool.mypy]", 'files = ["src"]', 'python_version = "3.10"', 'platform = "linux"',
+        "check_untyped_defs = true",
+        "[[tool.mypy.overrides]]", 'module = ["authlib.*"]', "ignore_missing_imports = true"]
+    # mypy takes either of these before pyproject.toml.
+    assert not [name for name in ("mypy.ini", ".mypy.ini") if (root / name).exists()]
 
 
 def test_image_scan_ignore_entries_have_a_reason_and_an_expiry():
