@@ -1004,6 +1004,33 @@ def test_ci_starts_the_compose_stack_it_builds():
     assert 'test "$wrong" = 401' in login
 
 
+def test_ci_runs_the_suite_on_windows():
+    # The suite must pass on Linux and Windows: one extra job runs it on Windows
+    # with the newest Python in the matrix and unpinned dependencies, a failure
+    # there fails CI, and the image builds wait for it.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["test"]
+    matrix = job["strategy"]["matrix"]
+    assert job["runs-on"] == "${{ matrix.os }}"
+    # Without an `os` of its own in the matrix, the Windows entry would not add a
+    # job: it would move the Linux job of that Python version to Windows.
+    assert matrix["os"] == ["ubuntu-latest"]
+    newest = max(matrix["python-version"], key=lambda v: tuple(map(int, v.split("."))))
+    [windows] = [entry for entry in matrix["include"] if entry.get("os") == "windows-latest"]
+    assert windows == {"os": "windows-latest", "python-version": newest}
+    # Nothing may skip the job or a step on one runner, or ignore its failure.
+    for item in [job, *job["steps"]]:
+        assert "if" not in item and "continue-on-error" not in item
+    # The whole suite, listing what it skips.
+    runs = [step.get("run", "") for step in job["steps"]]
+    assert [run for run in runs if run.startswith("pytest")] == ["pytest -q -rs"]
+    # The install script is POSIX shell; Windows runners default to PowerShell.
+    [install] = [step for step in job["steps"] if step.get("name") == "Install"]
+    assert install["shell"] == "bash"
+    assert workflow["jobs"]["docker-build"]["needs"] == "test"
+
+
 DEFAULT_RADICALE = "hometinker12/radicale-oauth-webview-radicale"
 DEFAULT_WEB = "hometinker12/radicale-oauth-webview-web"
 

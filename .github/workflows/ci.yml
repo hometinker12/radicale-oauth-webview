@@ -10,10 +10,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.15"]
         include:
           # Test the dependency versions the web image ships (the gunicorn
@@ -23,6 +24,10 @@ jobs:
           # supported Python, which the lock (made with 3.15) does not cover.
           - python-version: "3.15"
             constraints: true
+          # The suite must pass on Linux and Windows, so one more job runs it
+          # on Windows, with the newest Python and pyproject's ranges.
+          - os: windows-latest
+            python-version: "3.15"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -30,6 +35,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
+        shell: bash
         run: |
           if [ "${{ matrix.constraints }}" = "true" ]; then
             # pip turns on hash checking when a constraints file has hashes,
@@ -39,7 +45,7 @@ jobs:
           else
             pip install -e ".[test]"
           fi
-      - run: pytest -q
+      - run: pytest -q -rs
 
   docker-build:
     # Builds both images without pushing; a publish workflow can reuse these steps.
