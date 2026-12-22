@@ -3,10 +3,12 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from dateutil.rrule import rrulestr
+from packaging.requirements import Requirement
 
 from radicale_oauth_webview.web import calview
 from radicale_oauth_webview.web.dav import Collection
@@ -851,3 +853,16 @@ def test_log_line_for_a_huge_bad_content_line_is_bounded(caplog):
     [record] = caplog.records
     assert len(record.getMessage()) < 400
     assert record.getMessage().endswith("...")
+
+
+def test_pyproject_limits_dateutil_to_2x():
+    # calview._guard_rrule() patches private dateutil internals, so the cap makes
+    # allowing a new major version a deliberate change.
+    pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    allowed = Requirement(re.search(r'"(python-dateutil[^"]*)"', pyproject).group(1)).specifier
+    assert allowed.contains("2.8.1")
+    assert allowed.contains("2.9.0.post0")
+    assert not allowed.contains("3.0.0")
+    assert not allowed.contains("3.0.1")
+    assert not allowed.contains("4.0.0")
+    assert not allowed.contains("99")

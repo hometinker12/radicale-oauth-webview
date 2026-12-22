@@ -13,6 +13,10 @@ All notable changes to this project are documented here. The format follows
   images as before. Compose can't build an image named by digest, so leave them unset
   when you use `--build`; see README.md.
 
+### Changed
+- The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits
+  are written against. The published web image already uses 2.9.0.post0.
+
 ### Fixed
 - A correct app password is accepted while another process holds the database's write
   lock. When the "last synced" time was due for an update, the login used to wait 10
