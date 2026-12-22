@@ -28,6 +28,10 @@ All notable changes to this project are documented here. The format follows
   app, the plugin or the CLI opens it. Nothing to do on upgrade.
 
 ### Fixed
+- `scripts/init.sh` checks the Docker network named by a `PROXY_NETWORK=name` line in
+  `.env`. Before, only the shell environment was read, so its note about a missing
+  network could name the wrong one. Other forms that Compose accepts, such as `export`
+  or `${VAR}`, are still not read.
 - The "Delete forever" button is readable in dark mode (contrast 6.7:1, was 2.5:1).
 - Today's day number is readable when the month view shows it outside the month you are
   viewing. Before, it was gray on the blue highlight (contrast below 1.2:1).
