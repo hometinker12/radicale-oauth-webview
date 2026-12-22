@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 - The week can start on Saturday.
 - Show or hide calendars in the month and agenda views; the choice is saved per user.
 - Export a calendar, task list or address book from Settings, as an `.ics` or `.vcf` file.
+- Import an `.ics` or `.vcf` file (up to 2 MiB and 2000 entries) into a new calendar, task
+  list or address book. A reverse proxy that limits request bodies must allow just over
+  2 MiB to the web app.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

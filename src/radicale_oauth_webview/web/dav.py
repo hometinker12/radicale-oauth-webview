@@ -29,6 +29,7 @@ KINDS = ("calendar", "tasks", "addressbook")
 _WRITE_PRIVILEGES = ("all", "write", "write-content", "write-properties", "bind", "unbind")
 ETAG_RE = re.compile(r'"[0-9a-f]{64}"')  # the form Radicale sends
 EXPORT_TIMEOUT = 60  # seconds; Radicale joins every item before it answers
+IMPORT_TIMEOUT = 120  # seconds; Radicale reads and writes a whole file, storage locked
 
 
 class DavError(Exception):
@@ -39,6 +40,10 @@ class DavError(Exception):
 
 class DavNotFound(DavError):
     """The server answered 404 for an item or collection that was asked for."""
+
+
+class DavTimeout(DavError):
+    """The server got a request but didn't answer in time; it may still act on it."""
 
 
 class DavConflict(DavError):
@@ -137,7 +142,8 @@ class DavClient:
                                         headers=headers, allow_redirects=False,
                                         timeout=self.timeout if timeout is None else timeout)
         except requests.RequestException as e:
-            raise DavError(f"cannot reach calendar server: {e.__class__.__name__}") from e
+            error = DavTimeout if isinstance(e, requests.ReadTimeout) else DavError
+            raise error(f"cannot reach calendar server: {e.__class__.__name__}") from e
         if 300 <= resp.status_code < 400:
             # Never follow: the server would choose where the credential and the
             # request body (replayed on 307/308) go.
@@ -248,19 +254,44 @@ class DavClient:
             self._request("MKCALENDAR", href, _xml(root), ok=(201,))
         return cid
 
-    def update_collection(self, coll: Collection, name: Optional[str],
-                          color: Optional[str]) -> None:
-        """Set the display name and color. A name of None leaves the stored one."""
+    def update_collection(self, coll: Collection, name: Optional[str], color: Optional[str],
+                          components: bool = False, timeout: Optional[float] = None) -> None:
+        """Set the display name and color. A name of None leaves the stored one.
+
+        With ``components``, also limit a calendar to the kinds that ``coll`` names.
+        """
         root = ET.Element(_q("propertyupdate"))
         prop = ET.SubElement(ET.SubElement(root, _q("set")), _q("prop"))
         if name is not None:
             ET.SubElement(prop, _q("displayname")).text = name
         if color is not None and not coll.contacts:
             ET.SubElement(prop, _q("calendar-color", ICAL)).text = clean_color(color)
-        self._request("PROPPATCH", coll.href, _xml(root))
+        if components and not coll.contacts:
+            comps = ET.SubElement(prop, _q("supported-calendar-component-set", C))
+            for component, held in (("VEVENT", coll.events), ("VTODO", coll.tasks)):
+                if held:
+                    ET.SubElement(comps, _q("comp", C), name=component)
+        self._request("PROPPATCH", coll.href, _xml(root), timeout=timeout)
 
-    def delete_collection(self, coll: Collection) -> None:
-        self._request("DELETE", coll.href, ok=(200, 204))
+    def import_collection(self, data: bytes, events: bool, tasks: bool) -> Collection:
+        """Make a new collection out of one whole iCalendar or vCard file.
+
+        ``events`` and ``tasks`` say what an iCalendar file holds; with neither,
+        the file is vCard and makes an address book. Radicale stores all of the
+        file or, if it refuses any of it, nothing. The new collection has the name
+        the file gives, or its id, until update_collection() sets one.
+        """
+        cid = str(uuid.uuid4())
+        href = self.home + cid + "/"
+        contacts = not (events or tasks)
+        mimetype = "text/vcard" if contacts else "text/calendar"
+        self._request("PUT", href, data, ok=(201,), content_type=f"{mimetype}; charset=utf-8",
+                      headers={"If-None-Match": "*"}, timeout=IMPORT_TIMEOUT)
+        return Collection(id=cid, href=href, name=cid, color=DEFAULT_COLOR,
+                          events=events, tasks=tasks, contacts=contacts)
+
+    def delete_collection(self, coll: Collection, timeout: Optional[float] = None) -> None:
+        self._request("DELETE", coll.href, ok=(200, 204), timeout=timeout)
 
     def export_collection(self, coll: Collection) -> bytes:
         """The whole collection as the one iCalendar or vCard file Radicale makes of it."""

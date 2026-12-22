@@ -40,6 +40,16 @@
     <label>Color <input type="color" name="color" value="#2f5bd3"></label>
     <button type="submit">Create</button>
   </form>
+
+  <h3>Import a file</h3>
+  <p class="muted">Put an .ics file (events, tasks) or a .vcf file (contacts) into a new calendar, task list or address book; what you have stays as it is. The limits are {{ import_mib }} MiB and {{ import_entries }} entries. A large file can take a minute; until the server has stored it, no one's devices can sync and other pages may fail to load.</p>
+  <form method="post" action="{{ url_for('import_collection') }}" enctype="multipart/form-data" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>File <input type="file" name="file" accept=".ics,.vcf" required></label>
+    <label>Name <input name="name" required maxlength="{{ name_max }}" placeholder="e.g. Holidays"></label>
+    <label>Color <input type="color" name="color" value="#2f5bd3"></label>
+    <button type="submit">Import</button>
+  </form>
 </section>
 
 <section class="card" id="devices">

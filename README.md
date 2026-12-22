@@ -30,8 +30,13 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
   export each one as an `.ics` or `.vcf` file;
+  import such a file (up to 2 MiB and 2000 entries) into a new one;
   create and revoke app passwords, optionally expiring or read-only, with "last synced"
   times; timezone, week start (Saturday, Sunday or Monday), 12/24-hour clock.
+  An import never goes into an existing calendar, task list or address book. Radicale locks
+  its storage for everyone while it stores the file, so a large one can stop devices syncing
+  and make other pages fail for as long as that takes, which can be a minute. Each web
+  process runs one import at a time.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
@@ -110,7 +115,8 @@ Month view on a phone:
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST
   (a POST without a signed-in session is refused before its body is read); request bodies
-  capped at 64 KiB, chunked ones refused;
+  capped at 64 KiB (the import form of a signed-in user: a 2 MiB file and 64 KiB around
+  it), chunked ones refused;
   `Secure`/`HttpOnly`/`SameSite=Lax` session cookie, signed out 12 hours after sign-in
   however active (sign in again to continue); signing out of a signed-in session ends
   all of the user's sessions, in every browser and in any copy of the cookie; strict
@@ -208,7 +214,9 @@ http:
 ```
 
 Add HTTP→HTTPS redirects as your setup requires. Any reverse proxy works the same way:
-one host to the web container, one to Radicale.
+one host to the web container, one to Radicale. For imports it must let a request of just
+over 2 MiB through to the web container (nginx stops at 1 MiB unless you raise
+`client_max_body_size`).
 
 **Single hostname instead?** Uncomment `script_name = /dav` in `config/radicale/config`,
 set `RADICALE_URL=https://calendar.example.com/dav/`, and route
@@ -420,6 +428,7 @@ search or filter to the start of the line.
 | `app-password-create` | an app password is created | `id`, `label`, `expires_days` (`never` without an expiry) |
 | `app-password-revoke` | an app password is revoked | `id` |
 | `collection-create` | a calendar, task list or address book is created | `id`, `kind`, `name` |
+| `collection-import` | a file is imported into a new one | `id`, `name` |
 | `collection-rename` | one is renamed | `id`, `name` (the new one) |
 | `collection-delete` | one is deleted | `id`, `name` |
 

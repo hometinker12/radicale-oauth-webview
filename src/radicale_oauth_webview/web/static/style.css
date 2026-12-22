@@ -38,6 +38,7 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 input, select { padding: 7px 9px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; min-width: 0; }
 input[type="color"] { padding: 2px; width: 48px; height: 36px; }
+input[type="file"] { width: 100%; }  /* at its own width it sticks out of a narrow card */
 label { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: var(--muted); }
 label input, label select { color: var(--fg); font-size: .95rem; }
 

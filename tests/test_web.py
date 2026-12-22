@@ -1,6 +1,7 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import base64
+import codecs
 import html
 import http.server
 import io
@@ -27,6 +28,7 @@ from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
+import radicale.item
 import requests
 import yaml
 from authlib.integrations.base_client.errors import OAuthError
@@ -121,6 +123,32 @@ def dav_for(app, user="alice"):
 def make_calendar(c, name="Home", kind="calendar", color="#ff0000"):
     r = c.post("/settings/collections", data={"csrf": "tok", "kind": kind, "name": name, "color": color})
     assert r.status_code == 302
+
+
+def import_file(c, data, name="Imported", filename="a.ics", color="#00ff00"):
+    if isinstance(data, str):
+        data = data.encode()
+    return c.post("/settings/import", data={"csrf": "tok", "name": name, "color": color,
+                                            "file": (io.BytesIO(data), filename)})
+
+
+def ics_file(*components):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nX-WR-CALNAME:From the file\r\n"
+            + "".join(components) + "END:VCALENDAR\r\n")
+
+
+def vevent(uid, extra=""):
+    return (f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Event {uid}\r\n"
+            f"DTSTART:20260301T100000Z\r\n{extra}END:VEVENT\r\n")
+
+
+def vtodo(uid):
+    return (f"BEGIN:VTODO\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Task {uid}\r\n"
+            "END:VTODO\r\n")
+
+
+def vcard(uid):
+    return f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:Person {uid}\r\nN:P;;;;\r\nEND:VCARD\r\n"
 
 
 # -- sign-in -----------------------------------------------------------------
@@ -654,6 +682,27 @@ def test_anonymous_post_is_refused_before_its_body_is_read(app, monkeypatch):
     assert app.test_store.list("alice") == []
 
 
+def test_anonymous_import_is_refused_before_its_body_is_read(app, monkeypatch):
+    read = []
+    for name in ("form", "files"):
+        monkeypatch.setattr(Request, name, property(lambda self: read.append(1) or {}))
+    monkeypatch.setattr(Request, "get_data", lambda self, *a, **k: read.append(1) or b"")
+    big = b"x" * (2 * web.MAX_IMPORT_BODY)
+    r = app.test_client().post("/settings/import",
+                               data={"name": "x", "file": (io.BytesIO(big), "a.ics")})
+    assert r.status_code == 400 and b"Your session expired" in r.data
+    assert read == []  # neither parsed nor refused as too large
+
+
+def test_import_limit_is_only_for_a_signed_in_user(app):
+    # A session with a token but no user, which the app itself never makes.
+    c = app.test_client()
+    with c.session_transaction() as s:
+        s["csrf"] = "tok"
+    r = import_file(c, b"x" * web.MAX_REQUEST_BODY)
+    assert r.status_code == 413
+
+
 def test_oversized_post_is_refused(app):
     c = signed_in(app)
     r = c.post("/settings/app-passwords",
@@ -666,12 +715,13 @@ def test_oversized_post_is_refused(app):
     assert [e.label for e in app.test_store.list("alice")] == ["Phone"]
 
 
-def test_chunked_post_is_refused(app):
+@pytest.mark.parametrize("path", ["/settings/app-passwords", "/settings/import"])
+def test_chunked_post_is_refused(app, path):
     # As gunicorn passes a chunked body on: no Content-Length, input terminated.
     # Werkzeug would read it up to the limit and parse what it got.
     c = signed_in(app)
     body = b"csrf=tok&label=Phone&pad=" + b"x" * (2 * web.MAX_REQUEST_BODY)
-    builder = EnvironBuilder(path="/settings/app-passwords", method="POST",
+    builder = EnvironBuilder(path=path, method="POST",
                              input_stream=io.BytesIO(body),
                              content_type="application/x-www-form-urlencoded",
                              headers={"Transfer-Encoding": "chunked",
@@ -1392,7 +1442,8 @@ def _csrf_state(app):
 
 
 # Every POST route: the form fields of a valid request, and the part of the
-# state that request changes. A field "<collection_id>" is sent as Home's id.
+# state that request changes. A field "<collection_id>" is sent as Home's id, and a
+# callable one is called for each request, as an upload can be read only once.
 CSRF_ROUTES = {
     "/logout": ({}, "session_key"),
     "/calendar/visibility": ({"listed": "<collection_id>", "from": "month", "at": "2026-11"},
@@ -1402,6 +1453,9 @@ CSRF_ROUTES = {
     "/settings/collections/<collection_id>": ({"name": "Renamed", "color": "#0000ff"},
                                               "collections"),
     "/settings/collections/<collection_id>/delete": ({"confirm_name": "Home"}, "collections"),
+    "/settings/import": ({"name": "Imported",
+                          "file": lambda: (io.BytesIO(vcard("a").encode()), "a.vcf")},
+                         "collections"),
     "/settings/app-passwords": ({"label": "Phone"}, "passwords"),
     "/settings/app-passwords/<entry_id>/revoke": ({}, "passwords"),
     "/settings/preferences": ({"timezone": "Asia/Tokyo", "week_start": "0", "clock": "24"},
@@ -1412,6 +1466,10 @@ CSRF_ROUTES = {
 # Besides GET, HEAD and OPTIONS, the only verbs the app routes are POST and
 # PROPFIND on the two /.well-known redirects.
 OTHER_METHODS = {"/.well-known/caldav": {"PROPFIND"}, "/.well-known/carddav": {"PROPFIND"}}
+
+
+def _filled(form):
+    return {k: v() if callable(v) else v for k, v in form.items()}
 
 
 def test_csrf_routes_cover_every_post_route(app):
@@ -1427,6 +1485,7 @@ def test_csrf_routes_cover_every_post_route(app):
 
 
 def _post_as(c, url, form, encoding):
+    form = _filled(form)
     if encoding == "multipart":
         return c.post(url, data=form, content_type="multipart/form-data")
     if encoding == "text":
@@ -1468,7 +1527,7 @@ def test_csrf_required_on_every_post(app, rule):
     assert _csrf_state(app) == before
 
     # Control: the same request with the right token does change the state.
-    r = c.post(url, data={**data, "csrf": "tok"})
+    r = c.post(url, data=_filled({**data, "csrf": "tok"}))
     assert r.status_code == (200 if rule == "/settings/app-passwords" else 302)
     after = _csrf_state(app)
     assert after[changed] != before[changed]
@@ -1845,6 +1904,20 @@ def test_dav_export_allows_60_seconds_and_other_requests_15(monkeypatch):
     client.list_collections()
     client.export_collection(SimpleNamespace(href="/alice/cal/"))
     assert seen == {"PROPFIND": 15, "GET": 60}
+
+
+def test_dav_import_puts_only_a_new_path_and_allows_120_seconds(monkeypatch):
+    seen = []
+
+    def request(self, method, url, **kwargs):
+        seen.append((method, url, kwargs["headers"].get("If-None-Match"), kwargs["timeout"]))
+        return SimpleNamespace(status_code=201)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    client = DavClient("http://192.0.2.1", "alice", "secret")
+    ids = [client.import_collection(b"x", True, False).id for _ in range(2)]
+    assert ids[0] != ids[1]
+    assert seen == [("PUT", f"http://192.0.2.1/alice/{cid}/", "*", 120) for cid in ids]
 
 
 def _one_event(app):
@@ -3140,6 +3213,395 @@ def test_export_radicale_failure_is_502_not_a_file(app, monkeypatch):
     assert "Content-Disposition" not in r.headers and b"server says no" not in r.data
 
 
+def test_import_makes_a_new_collection_of_each_kind(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    home = dav_for(app).list_collections()[0]
+    dav_for(app).put_item(home, "e1.ics", EVENT)
+    make_calendar(signed_in(app, "bob"), "Bob's")
+    home_before = dav_for(app).export_collection(home)
+    bob_before = _snapshot(app, "bob")
+
+    for data, name, filename in (
+            (ics_file(vevent("a"), vevent("b")), "Holidays", "h.ics"),
+            (ics_file(vtodo("t")), "Chores", "t.ics"),
+            (ics_file(vevent("m"), vtodo("n")), "Mixed", "m.ics"),
+            (vcard("p") + vcard("q"), "People", "p.vcf")):
+        r = import_file(c, data, name, filename)
+        assert r.status_code == 302 and r.headers["Location"] == "/settings", name
+        assert f"Imported \u201c{name}\u201d.".encode() in c.get("/settings").data
+
+    client = dav_for(app)
+    colls = {x.name: x for x in client.list_collections()}
+    assert set(colls) == {"Home", "Holidays", "Chores", "Mixed", "People"}
+    assert {name: (x.kind_label, x.color) for name, x in colls.items() if name != "People"} == {
+        "Home": ("Calendar", "#ff0000"), "Holidays": ("Calendar", "#00ff00"),
+        "Chores": ("Task list", "#00ff00"), "Mixed": ("Calendar + tasks", "#00ff00")}
+    assert colls["People"].kind_label == "Address book"
+    for name, held in (("Holidays", [b"SUMMARY:Event a", b"SUMMARY:Event b"]),
+                       ("Chores", [b"SUMMARY:Task t"]),
+                       ("Mixed", [b"SUMMARY:Event m", b"SUMMARY:Task n"]),
+                       ("People", [b"FN:Person p", b"FN:Person q"])):
+        data = client.export_collection(colls[name])
+        for text in held:
+            assert text in data, (name, text)
+    # Nothing that was there before has changed, and nothing went to anyone else.
+    assert client.export_collection(colls["Home"]) == home_before
+    assert _snapshot(app, "bob") == bob_before
+
+
+@pytest.mark.parametrize("kind, data, held", [
+    ("calendar", ics_file(vevent("a"), vevent("b")), [b"SUMMARY:Event a", b"SUMMARY:Event b"]),
+    ("tasks", ics_file(vtodo("a"), vtodo("b")), [b"SUMMARY:Task a", b"SUMMARY:Task b"]),
+    ("addressbook", vcard("a") + vcard("b"), [b"FN:Person a", b"FN:Person b"]),
+])
+def test_exported_file_imports_again(app, kind, data, held):
+    c = signed_in(app)
+    assert import_file(c, data, "First").status_code == 302
+    [first] = dav_for(app).list_collections()
+    exported = c.get(f"/settings/collections/{first.id}/export").data
+    assert import_file(c, exported, "Second").status_code == 302
+    client = dav_for(app)
+    second = next(x for x in client.list_collections() if x.name == "Second")
+    assert (second.events, second.tasks, second.contacts) == (
+        kind == "calendar", kind == "tasks", kind == "addressbook")
+    again = client.export_collection(second)
+    for text in held:
+        assert text in again, text
+
+
+def test_import_accepts_a_byte_order_mark(app):
+    c = signed_in(app)
+    r = import_file(c, codecs.BOM_UTF8 + ics_file(vevent("a")).encode())
+    assert r.status_code == 302
+    [coll] = dav_for(app).list_collections()
+    assert b"SUMMARY:Event a" in dav_for(app).export_collection(coll)
+
+
+def _file_of(size):
+    """An .ics file of one event that is ``size`` bytes long."""
+    # One long line: vobject, which Radicale parses with, is slow on a folded one.
+    head, tail = ics_file(vevent("big", "DESCRIPTION:@\r\n")).split("@")
+    data = (head + "x" * (size - len(head) - len(tail)) + tail).encode()
+    assert len(data) == size
+    return data
+
+
+def test_import_takes_a_larger_body_than_other_routes(app):
+    c = signed_in(app)
+    data = _file_of(1024 * 1024)
+    r = c.post("/settings/collections", data={"csrf": "tok", "kind": "calendar", "name": "Work",
+                                             "file": (io.BytesIO(data), "a.ics")})
+    assert r.status_code == 413 and b"too large to send, so nothing was saved" in r.data
+    assert dav_for(app).list_collections() == []
+    assert import_file(c, data).status_code == 302
+    assert [x.name for x in dav_for(app).list_collections()] == ["Imported"]
+
+
+def test_import_file_size_limit(app):
+    c = signed_in(app)
+    assert web.MAX_IMPORT_BYTES == 2 * 1024 * 1024
+    # One byte over is refused by the route, a body over its limit before that.
+    for size in (web.MAX_IMPORT_BYTES + 1, web.MAX_IMPORT_BODY):
+        r = import_file(c, _file_of(size))
+        assert r.status_code == 413, size
+        assert b"That file is larger than 2 MiB, so nothing was imported." in r.data
+        assert dav_for(app).list_collections() == []
+    assert import_file(c, _file_of(web.MAX_IMPORT_BYTES)).status_code == 302
+    assert len(dav_for(app).list_collections()) == 1
+
+
+def test_import_takes_no_more_than_the_entry_limit(app, monkeypatch):
+    monkeypatch.setattr(web, "MAX_IMPORT_ENTRIES", 3)
+    c = signed_in(app)
+    assert import_file(c, "".join(map(vcard, "abcd"))).status_code == 400
+    assert dav_for(app).list_collections() == []
+    assert import_file(c, "".join(map(vcard, "abc"))).status_code == 302
+    assert len(dav_for(app).list_collections()) == 1
+
+
+_MANY = 2001  # one more than the limit
+
+_REFUSED_IMPORTS = {
+    "empty": (b"", "isn&#39;t an .ics or .vcf file"),
+    "blank lines": (b"\r\n\r\n", "isn&#39;t an .ics or .vcf file"),
+    "not a calendar": (b"<html>hello</html>", "isn&#39;t an .ics or .vcf file"),
+    "latin-1": (ics_file(vevent("a")).encode().replace(b"Event", b"Ev\xe9nt"), "isn&#39;t UTF-8 text"),
+    "no entries": (ics_file(), "no events, tasks or contacts"),
+    "journal only": (ics_file("BEGIN:VJOURNAL\r\nUID:j\r\nEND:VJOURNAL\r\n"),
+                     "no events, tasks or contacts"),
+    "contact in a calendar": (ics_file(vcard("a")), "no events, tasks or contacts"),
+    "event among contacts": (vcard("a") + vevent("b"), "server could not read that file"),
+    "truncated": (ics_file(vevent("a"))[:-30], "server could not read that file"),
+    "one bad entry": (ics_file(vevent("a"), vevent("b", "DTEND:notadate\r\n")),
+                      "server could not read that file"),
+    "truncated contacts": (vcard("a") + vcard("b")[:-12], "server could not read that file"),
+    "events": (ics_file(*[vevent(str(i)) for i in range(_MANY)]), "more than 2000 entries"),
+    "journals": (ics_file(vevent("a"), "BEGIN:VJOURNAL\r\nEND:VJOURNAL\r\n" * 2000),
+                 "more than 2000 entries"),
+    "contacts": ("BEGIN:VCARD\r\nEND:VCARD\r\n" * _MANY, "more than 2000 entries"),
+}
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_IMPORTS))
+def test_refused_import_creates_nothing(app, case):
+    data, message = _REFUSED_IMPORTS[case]
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    before = _snapshot(app, "alice")
+    r = import_file(c, data)
+    assert r.status_code == 400 and message.encode() in r.data
+    assert _snapshot(app, "alice") == before
+    assert not web._IMPORT_LOCK.locked()
+
+
+def _card(uid, begin="BEGIN:VCARD", end="END:VCARD", inside=""):
+    return (f"{begin}\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:Person {uid}\r\nN:P;;;;\r\n{inside}"
+            f"{end}\r\n" if end else
+            f"{begin}\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:Person {uid}\r\nN:P;;;;\r\n{inside}")
+
+
+def _cards(begin="BEGIN:VCARD", end="END:VCARD", inside=""):
+    """One card as usual, then three spelled as given."""
+    return vcard("a") + "".join(_card(uid, begin, end, inside) for uid in "bcd")
+
+
+_QP = 'ENCODING=QUOTED-PRINTABLE;X="=\r\n"'  # a parameter that goes on to the next line
+
+# Each is four entries to Radicale, however it is spelled, with at least one of the vobject
+# releases it may parse with: they disagree about PROFILE and about what a blank line is.
+_SPELLED_ENTRIES = {
+    "lower case": _cards("begin:vcard", "end:vcard"),
+    "folded": _cards("BEG\r\n IN:VC\r\n\tARD", "EN\r\n D:VC\r\n\tARD"),
+    "folded over an empty line": _cards("BEGIN:VC\r\n\r\n ARD", "END:VC\r\n\r\n ARD"),
+    "control character": _cards("BEG\x00IN:VCARD", "E\x00ND:VCARD"),
+    "group and parameter": _cards("a.BEGIN;X=1:VCARD", "a.END;X=1:VCARD"),
+    "indented after a blank line": _cards("\u00a0\r\n BEGIN:VCARD", "\u00a0\r\n END:VCARD"),
+    "PROFILE": _cards("PROFILE:VCARD"),
+    "PROFILE, the last without END": vcard("a") + _card("b", "PROFILE:VCARD")
+        + _card("c", "PROFILE:VCARD") + _card("d", "PROFILE:VCARD", end=""),
+    "PROFILE, the last ending inside": vcard("a") + _card("b", "PROFILE:VCARD")
+        + _card("c", "PROFILE:VCARD")
+        + _card("d", "PROFILE:VCARD", end="", inside="BEGIN:VALARM\r\nEND:VALARM\r\n"),
+    # U+FB06 is a ligature that upper-cases to "ST".
+    "ligature": vcard("a") + "".join(
+        f"BEGIN:VLI\ufb06\r\nUID:{uid}\r\nEND:VLI\ufb06\r\n" for uid in "bcd"),
+    "quoted-printable": _cards(f"BEGIN;{_QP}:VCARD", f"END;{_QP}:VCARD"),
+    # "quoted-printable" is a valid group, and a line that says it and ends in "=" goes on.
+    "quoted-printable in the name": _cards("quoted-printable.BEG=\r\nIN:VCARD",
+                                           "quoted-printable.EN=\r\nD:VCARD"),
+    "folded over a line with a stray CR": _cards("BEG\r\n \r\r\n IN:VCARD",
+                                                 "EN\r\n \r\r\n D:VCARD"),
+    "encoded value": _cards("BEGIN;QUOTED-PRINTABLE:=56CARD", "END;QUOTED-PRINTABLE:=56CARD"),
+    # Radicale takes the space out of "END :" after a TZID= line.
+    "space before the colon": _cards(end="END :VCARD", inside="NOTE:n\r\n TZID=\r\n"),
+}
+
+
+@pytest.mark.parametrize("case", list(_SPELLED_ENTRIES))
+def test_no_spelling_of_an_entry_escapes_the_limit(app, monkeypatch, case):
+    monkeypatch.setattr(web, "MAX_IMPORT_ENTRIES", 3)
+    c = signed_in(app)
+    r = import_file(c, _SPELLED_ENTRIES[case])
+    assert r.status_code == 400 and b"more than 3 entries" in r.data
+    assert dav_for(app).list_collections() == []
+
+
+@pytest.mark.parametrize("case", list(_SPELLED_ENTRIES))
+def test_a_spelled_entry_counts_once(app, monkeypatch, case):
+    data = _SPELLED_ENTRIES[case]
+    try:
+        radicale.item.read_components(data)
+    except Exception:
+        pytest.skip("this vobject release refuses the spelling")
+    monkeypatch.setattr(web, "MAX_IMPORT_ENTRIES", 4)
+    c = signed_in(app)
+    assert import_file(c, data).status_code == 302
+    [coll] = dav_for(app).list_collections()
+    # By UID: what PROFILE opened is stored without BEGIN and END lines.
+    assert dav_for(app).export_collection(coll).count(b"\nUID:") == 4
+
+
+def test_components_that_are_not_entries_do_not_count(app, monkeypatch):
+    monkeypatch.setattr(web, "MAX_IMPORT_ENTRIES", 3)
+    c = signed_in(app)
+    zone = ("BEGIN:VTIMEZONE\r\nTZID:Test\r\n"
+            + "".join(f"BEGIN:{kind}\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n"
+                      f"TZOFFSETTO:+0000\r\nEND:{kind}\r\n" for kind in ("STANDARD", "DAYLIGHT"))
+            + "END:VTIMEZONE\r\n")
+    alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:a\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"
+    assert import_file(c, ics_file(zone, *[vevent(uid, alarm) for uid in "abc"])).status_code == 302
+    # A card may name its profile inside BEGIN and END too.
+    cards = "".join(_card(uid, inside="PROFILE:VCARD\r\n") for uid in "abc")
+    assert import_file(c, cards + "\r\n\r\n").status_code == 302
+    assert len(dav_for(app).list_collections()) == 2
+
+
+@pytest.mark.parametrize("form, message", [
+    ({}, "Choose a file to import."),
+    ({"file": (io.BytesIO(b""), "")}, "Choose a file to import."),
+    ({"file": "BEGIN:VCARD"}, "Choose a file to import."),
+    ({"name": " "}, "Name must be"),
+])
+def test_import_needs_a_file_and_a_name(app, form, message):
+    c = signed_in(app)
+    r = c.post("/settings/import", content_type="multipart/form-data",
+               data={"csrf": "tok", "name": "Imported", **form})
+    assert r.status_code == 400 and message.encode() in r.data
+    assert dav_for(app).list_collections() == []
+
+
+def test_import_shows_a_hostile_name_escaped_and_ignores_the_filename(app):
+    c = signed_in(app)
+    name = '<script>alert(1)</script> "x" &'
+    r = import_file(c, ics_file(vevent("a")), name, "../../<img src=x>evil.ics")
+    assert r.status_code == 302
+    [coll] = dav_for(app).list_collections()
+    assert coll.name == name and re.fullmatch(r"[0-9a-f-]{36}", coll.id)
+    page = c.get("/settings").data
+    assert html.escape(name).replace("&quot;", "&#34;").encode() in page
+    assert b"alert(1)</script>" not in page
+    assert b"evil.ics" not in page and b"<img src=x>" not in page
+
+
+def test_one_import_runs_at_a_time(app, monkeypatch):
+    c = signed_in(app)
+    with web._IMPORT_LOCK, monkeypatch.context() as m:
+        # Radicale would keep any request waiting while the other one is stored.
+        m.setattr(requests.Session, "request", lambda *a, **k: pytest.fail("asked Radicale"))
+        r = import_file(c, ics_file(vevent("a")))
+        assert r.status_code == 503
+        assert b"Another import is running. Try again in a few minutes." in r.data
+    assert dav_for(app).list_collections() == []
+    assert import_file(c, ics_file(vevent("a"))).status_code == 302
+    assert len(dav_for(app).list_collections()) == 1
+    assert not web._IMPORT_LOCK.locked()
+
+
+def test_import_holds_the_lock_while_radicale_writes(app, monkeypatch):
+    c = signed_in(app)
+    seen = []
+    real = requests.Session.request
+
+    def request(self, method, url, **kwargs):
+        if method in ("PUT", "PROPPATCH"):
+            seen.append((method, kwargs["timeout"], web._IMPORT_LOCK.locked()))
+        return real(self, method, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    assert import_file(c, ics_file(vevent("a"))).status_code == 302
+    # The PROPPATCH may have to wait for another import, so it gets the same time.
+    assert seen == [("PUT", 120, True), ("PROPPATCH", 120, True)]
+    assert not web._IMPORT_LOCK.locked()
+
+
+def _failing(monkeypatch, failures):
+    """Make the DAV requests named in ``failures`` time out or answer 500.
+
+    Returns the list that records each request's method and timeout.
+    """
+    real = requests.Session.request
+    seen = []
+
+    def request(self, method, url, **kwargs):
+        seen.append((method, kwargs["timeout"]))
+        if failures.get(method) == "timeout":
+            raise requests.ReadTimeout()
+        if method in failures:
+            return SimpleNamespace(status_code=failures[method])
+        return real(self, method, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    return seen
+
+
+@pytest.mark.parametrize("failure", [500, "timeout"])
+def test_import_whose_properties_fail_leaves_nothing(app, monkeypatch, caplog, failure):
+    c = signed_in(app)
+    with monkeypatch.context() as m:
+        seen = _failing(m, {"PROPPATCH": failure})
+        r = import_file(c, ics_file(vevent("a")))
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+    # The DELETE may have to wait for another import, like the calls before it.
+    assert seen == [("PUT", 120), ("PROPPATCH", 120), ("DELETE", 120)]
+    assert dav_for(app).list_collections() == []
+    assert not web._IMPORT_LOCK.locked()
+    assert _audit(caplog) == []
+
+
+@pytest.mark.parametrize("proppatch, delete", [
+    ("timeout", "timeout"), (500, "timeout"), ("timeout", 500), (500, 500),
+])
+def test_import_that_cannot_be_removed_again_says_to_check(app, monkeypatch, caplog,
+                                                           proppatch, delete):
+    c = signed_in(app)
+    with monkeypatch.context() as m:
+        _failing(m, {"PROPPATCH": proppatch, "DELETE": delete})
+        r = import_file(c, ics_file(vevent("a")))
+    assert r.status_code == 502
+    assert b"Check the list in Settings in a few minutes before you try again" in r.data
+    assert b"The new one may be there without the name and color you chose." in r.data
+    assert b"Try again in a moment" not in r.data
+    # It is there, under the name the file gives.
+    assert [x.name for x in dav_for(app).list_collections()] == ["From the file"]
+    said = {500: r"{} /alice/[0-9a-f-]{{36}}/ failed: HTTP 500",
+            "timeout": "cannot reach calendar server: ReadTimeout"}
+    [error] = [x.getMessage() for x in caplog.records if x.levelname == "ERROR"]
+    assert re.fullmatch(f"calendar server error: {said[proppatch].format('PROPPATCH')}; removing "
+                        f"the new collection failed: {said[delete].format('DELETE')}", error), error
+    assert not web._IMPORT_LOCK.locked()
+    assert _audit(caplog) == []
+
+
+@pytest.mark.parametrize("status, expected, message", [
+    (400, 400, "server could not read that file"),
+    (403, 400, "server could not read that file"),
+    (409, 400, "server could not read that file"),
+    (415, 400, "server could not read that file"),
+    (412, 400, "larger than the calendar server accepts"),
+    (413, 400, "larger than the calendar server accepts"),
+    (500, 502, "Calendar server unavailable"),
+])
+def test_import_that_radicale_refuses(app, monkeypatch, status, expected, message):
+    c = signed_in(app)
+
+    def request(self, method, url, **kwargs):
+        assert method == "PUT", method  # nothing else is asked for a refused file
+        return SimpleNamespace(status_code=status)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = import_file(c, ics_file(vevent("a")))
+    assert r.status_code == expected and message.encode() in r.data
+    assert not web._IMPORT_LOCK.locked()
+
+
+def test_import_of_an_entry_over_radicales_size_limit(small_item_radicale_server):
+    app = _app_for(small_item_radicale_server)
+    c = signed_in(app)
+    r = import_file(c, ics_file(vevent("a"), vevent("b", f"DESCRIPTION:{'x' * 6000}\r\n")))
+    assert r.status_code == 400 and b"larger than the calendar server accepts" in r.data
+    assert dav_for(app).list_collections() == []
+
+
+@pytest.mark.parametrize("error, expected, message", [
+    (requests.ReadTimeout, 504, "may still be loading it"),
+    (requests.ConnectTimeout, 502, "Calendar server unavailable"),  # it never got the file
+])
+def test_import_that_radicale_does_not_answer(app, monkeypatch, caplog, error, expected, message):
+    c = signed_in(app)
+
+    def request(self, method, url, **kwargs):
+        assert method == "PUT", method
+        raise error()
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = import_file(c, ics_file(vevent("a")))
+    assert r.status_code == expected and message.encode() in r.data
+    assert "calendar server error" in caplog.text
+    assert _audit(caplog) == []
+    assert not web._IMPORT_LOCK.locked()
+
+
 def test_dav_error_log_is_escaped_and_bounded(app, monkeypatch, caplog):
     def boom(self):
         raise DavError("bad href /alice/a\nFAKE\x1b[2J" + "x" * 5000)
@@ -3649,6 +4111,16 @@ def test_audit_lines_for_collections(app, monkeypatch, caplog):
     assert _audit(caplog)[1:] == [
         f'audit action=collection-rename user="alice" id="{coll.id}" name="Chores"',
         f'audit action=collection-delete user="alice" id="{coll.id}" name="Chores"']
+
+
+def test_audit_line_for_an_import(app, caplog):
+    c = signed_in(app)
+    assert import_file(c, ics_file(vevent("a"))[:-30]).status_code == 400
+    assert _audit(caplog) == []
+    assert import_file(c, ics_file(vevent("a")), 'x id="y"').status_code == 302
+    [coll] = dav_for(app).list_collections()
+    assert _audit(caplog) == [
+        f'audit action=collection-import user="alice" id="{coll.id}" name="x id=\\x22y\\x22"']
 
 
 # -- helpers ------------------------------------------------------------------------

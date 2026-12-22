@@ -23,12 +23,14 @@ Configuration (environment variables):
 
 from __future__ import annotations
 
+import codecs
 import functools
 import hmac
 import logging
 import os
 import re
 import secrets
+import threading
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional, cast
@@ -37,26 +39,47 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from authlib.integrations.base_client.errors import MismatchingStateError
 from authlib.integrations.flask_client import OAuth
-from flask import (Flask, Response, abort, current_app, flash, g, redirect, render_template,
-                   request, session, url_for)
+from flask import (Flask, Request, Response, abort, current_app, flash, g, redirect,
+                   render_template, request, session, url_for)
 import requests
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
 from radicale_oauth_webview.web import calview
-from radicale_oauth_webview.web.dav import KINDS, DavClient, DavConflict, DavError, DavNotFound
+from radicale_oauth_webview.web.dav import (IMPORT_TIMEOUT, KINDS, DavClient, DavConflict,
+                                              DavError, DavNotFound, DavTimeout)
 from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
 MAX_COLLECTION_NAME = 80
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
-MAX_REQUEST_BODY = 64 * 1024  # every form here is a few short fields
+MAX_REQUEST_BODY = 64 * 1024  # every form but the import is a few short fields
+MAX_IMPORT_BYTES = 2 * 1024 * 1024  # of the uploaded file
+MAX_IMPORT_BODY = MAX_IMPORT_BYTES + MAX_REQUEST_BODY  # the file and the form around it
+MAX_IMPORT_ENTRIES = 2000  # Radicale makes everyone wait while it writes them
+# An import can hold a web thread for minutes, as the PUT, the PROPPATCH and a clean-up
+# DELETE may each wait IMPORT_TIMEOUT, so only one runs at a time in each process: more
+# of them could take every thread.
+_IMPORT_LOCK = threading.Lock()
 IDP_TIMEOUT = 10  # seconds, for each request to the identity provider
 # The expiry choices for a new app password: form value to days, None for never.
 EXPIRY_CHOICES = {"": None, "30": 30, "90": 90, "365": 365}
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
 _DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # the one form fromisoformat() reads on 3.10 too
+# What Radicale drops from a file before it reads it: these control characters, then
+# empty lines.
+_DROPPED_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_EMPTY_LINE_RE = re.compile(r"^[ \t]*\r?\n", re.MULTILINE)
+# A logical line that starts an event, a task or a card, with the optional group and
+# parameters. It says what a file holds; _count_entries() says how much.
+_BEGIN_RE = re.compile(r"(?:[\w-]+\.)?BEGIN(?:;.*)?:(VEVENT|VTODO|VCARD)", re.IGNORECASE)
+# A logical line that closes a component. Radicale takes the space out of "END :" when a
+# "TZID=" comes before it with no colon in between.
+_END_RE = re.compile(r"(?:[\w-]+\.)?END ?[;:]", re.IGNORECASE)
+# Of those, exactly the ones that close something other than an entry.
+_OTHER_END_RE = re.compile(
+    r"(?:[\w-]+\.)?END:(?:VCALENDAR|VTIMEZONE|STANDARD|DAYLIGHT|VALARM)", re.IGNORECASE)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -118,6 +141,74 @@ def _setup_vars(url: str) -> dict[str, Any]:
         name, port = parts.netloc, "80" if parts.scheme == "http" else "443"
     return dict(radicale_url=url, dav_host=parts.netloc, dav_name=name, dav_port=port,
                 dav_ssl=parts.scheme != "http", dav_path=parts.path.rstrip("/") + "/")
+
+
+def _joined_lines(text: str, spaces_are_blank: bool) -> list[str]:
+    """The lines of an uploaded file, joined as Radicale's parser joins them.
+
+    A folded line goes on the one before, as does any line after one that says
+    quoted-printable and ends in "=", which is dropped. A blank line stops both. Releases
+    of vobject differ in what is blank: any whitespace, or only an empty line.
+    """
+    lines: list[list[str]] = [[]]
+    quoted, tail = False, ""  # whether the current line says quoted-printable so far
+    for line in _EMPTY_LINE_RE.sub("", _DROPPED_RE.sub("", text)).split("\n"):
+        line = line.rstrip("\r")
+        if not (line.strip() if spaces_are_blank else line):
+            lines.append([])
+            quoted, tail = False, ""
+            continue
+        if quoted and lines[-1] and lines[-1][-1].endswith("="):
+            lines[-1][-1] = lines[-1][-1][:-1]
+            lines[-1].append(line)
+        elif line[0] in " \t":
+            line = line[1:]
+            lines[-1].append(line)
+        else:
+            lines.append([line])
+            quoted, tail = False, ""
+        seen = (tail + line).lower()
+        quoted = quoted or "quoted-printable" in seen
+        tail = seen[-15:]  # enough for the word to be split between two lines
+    return [joined for joined in map("".join, lines) if joined]
+
+
+def _count_entries(lines: list[str], vcard: bool) -> int:
+    """No fewer than the entries Radicale would store from a file's joined lines.
+
+    It counts the lines that close an entry, not those that open one: PROFILE opens a card
+    too for some releases of vobject, and the name after BEGIN can be spelled or encoded
+    in many ways, where every other END line counts whatever name it has.
+    """
+    closing = [bool(_END_RE.match(line)) and not _OTHER_END_RE.fullmatch(line)
+               for line in lines]
+    # A card that PROFILE opened needs no END if the file stops inside it.
+    return sum(closing) + (vcard and not closing[-1])
+
+
+def _import_components(data: bytes) -> tuple[bool, bool]:
+    """(events, tasks) in an uploaded file, both False for a file of contacts.
+
+    Anything that isn't a file to import is a 400.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        abort(400, "That file isn't UTF-8 text, so nothing was imported.")
+    first = next((line.strip().upper() for line in text.splitlines() if line.strip()), "")
+    if first not in ("BEGIN:VCALENDAR", "BEGIN:VCARD"):
+        abort(400, "That isn't an .ics or .vcf file, so nothing was imported.")
+    calendar = first == "BEGIN:VCALENDAR"
+    readings = [_joined_lines(text, spaces_are_blank) for spaces_are_blank in (True, False)]
+    if max(_count_entries(lines, not calendar) for lines in readings) > MAX_IMPORT_ENTRIES:
+        abort(400, f"That file has more than {MAX_IMPORT_ENTRIES} entries, so nothing was "
+                   "imported.")
+    kinds = {m.group(1).upper()
+             for lines in readings for m in map(_BEGIN_RE.fullmatch, lines) if m}
+    events, tasks = calendar and "VEVENT" in kinds, calendar and "VTODO" in kinds
+    if not (events or tasks or (not calendar and "VCARD" in kinds)):
+        abort(400, "That file has no events, tasks or contacts, so nothing was imported.")
+    return events, tasks
 
 
 def time_now() -> int:
@@ -224,7 +315,20 @@ def fmt_range(start: Any, end: Any, all_day: bool, clock24: bool) -> str:
             f"{fmt_date(end)} {fmt_clock(end, clock24)}")
 
 
+class _Request(Request):
+    # A property, not a value set on the request: Flask 3.0 has no setter for it. Flask
+    # 3.1 has one, which mypy says this hides.
+    @property  # type: ignore[misc]
+    def max_content_length(self) -> Optional[int]:  # type: ignore[override]
+        # The import alone takes a large body, and only from a signed-in user.
+        if self.endpoint == "import_collection" and session.get("user"):
+            return MAX_IMPORT_BODY
+        return current_app.config["MAX_CONTENT_LENGTH"]
+
+
 class _App(Flask):
+    request_class = _Request
+
     def log_exception(self, exc_info) -> None:
         # Flask's own line has the percent-decoded path, which can hold a
         # newline or a control character.
@@ -431,6 +535,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                                (413, "Request too large", too_large)):
         def handler(e, code=code, title=title, fixed=fixed):
             msg = fixed or getattr(e, "description", "") or title
+            if code == 413 and request.endpoint == "import_collection":
+                msg = (f"That file is larger than {MAX_IMPORT_BYTES // 1024 // 1024} MiB, so "
+                       "nothing was imported. Go back and choose a smaller one.")
             return render_template("error.html", title=title, message=msg), code
         app.register_error_handler(code, handler)
 
@@ -664,6 +771,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             "settings.html", nav="settings", collections=dav().list_collections(),
             entries=store.list(user()), prefs=prefs(), timezones=timezones,
             current_tz=str(tz()), label_max=MAX_LABEL_LEN, name_max=MAX_COLLECTION_NAME,
+            import_mib=MAX_IMPORT_BYTES // 1024 // 1024, import_entries=MAX_IMPORT_ENTRIES,
             **_setup_vars(app.config["RADICALE_URL"]))
 
     def _form_name(current: str = "") -> Optional[str]:
@@ -692,6 +800,71 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         cid = dav().create_collection(kind, name, request.form.get("color", ""))
         audit("collection-create", user(), id=cid, kind=kind, name=name)
         flash(f"Created “{name}”.")
+        return redirect(url_for("settings"))
+
+    @app.post("/settings/import")
+    @login_required
+    def import_collection():
+        # Never None, as for a new collection.
+        name = cast(str, _form_name())
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            abort(400, "Choose a file to import.")
+        data = upload.stream.read(MAX_IMPORT_BYTES + 1)
+        if len(data) > MAX_IMPORT_BYTES:
+            abort(413)
+        # Some programs write a byte order mark, which Radicale refuses.
+        data = data.removeprefix(codecs.BOM_UTF8)
+        events, tasks = _import_components(data)
+        client = dav()
+        if not _IMPORT_LOCK.acquire(blocking=False):
+            return render_template(
+                "error.html", title="Import busy",
+                message="Another import is running. Try again in a few minutes."), 503
+        try:
+            try:
+                coll = client.import_collection(data, events, tasks)
+            except DavTimeout as e:
+                app.logger.error("calendar server error: %s", log_safe(str(e), 200))
+                return render_template(
+                    "error.html", title="The import is taking too long",
+                    message="The calendar server hasn't finished reading the file, and may "
+                            "still be loading it. Check the list in Settings in a few minutes "
+                            "before you try again. If it turns up there, it may not have the "
+                            "name and color you chose."), 504
+            except DavError as e:
+                # Radicale answers 412 or 413 for what is over its own size limits.
+                if e.status not in (400, 403, 409, 412, 413, 415):
+                    raise
+                app.logger.warning("calendar server refused an import: %s",
+                                   log_safe(str(e), 200))
+                abort(400, "The calendar server could not read that file, so nothing was "
+                           "imported." if e.status not in (412, 413) else
+                           "That file, or one entry in it, is larger than the calendar server "
+                           "accepts, so nothing was imported.")
+            try:
+                # Another import can have Radicale's storage locked, so wait as long.
+                client.update_collection(coll, name, request.form.get("color"),
+                                         components=True, timeout=IMPORT_TIMEOUT)
+            except DavError as e:
+                # Leave nothing half made. The DELETE may meet the same lock.
+                try:
+                    client.delete_collection(coll, timeout=IMPORT_TIMEOUT)
+                except DavError as failed:
+                    app.logger.error("calendar server error: %s; removing the new collection "
+                                     "failed: %s", log_safe(str(e), 200),
+                                     log_safe(str(failed), 200))
+                    return render_template(
+                        "error.html", title="The import didn't finish",
+                        message="The calendar server couldn't finish the import or undo it. "
+                                "Check the list in Settings in a few minutes before you try "
+                                "again. The new one may be there without the name and color "
+                                "you chose."), 502
+                raise
+        finally:
+            _IMPORT_LOCK.release()
+        audit("collection-import", user(), id=coll.id, name=name)
+        flash(f"Imported “{name}”.")
         return redirect(url_for("settings"))
 
     @app.get("/settings/collections/<collection_id>")
