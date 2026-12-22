@@ -28,6 +28,7 @@ All notable changes to this project are documented here. The format follows
   app, the plugin or the CLI opens it. Nothing to do on upgrade.
 
 ### Fixed
+- The "Delete forever" button is readable in dark mode (contrast 6.7:1, was 2.5:1).
 - A collection whose name has repeated spaces or line breaks, or only whitespace, can be
   deleted by typing the name the confirmation page shows. A whitespace-only name is now
   shown as the collection id.

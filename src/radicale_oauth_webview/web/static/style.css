@@ -1,12 +1,12 @@
 :root {
   color-scheme: light dark;
   --fg: #1d1d1f; --bg: #f6f6f8; --card: #ffffff; --muted: #6b6b73; --line: #e1e1e6;
-  --accent: #2f5bd3; --accent-fg: #ffffff; --danger: #b3261e; --today: #eef2fd;
+  --accent: #2f5bd3; --accent-fg: #ffffff; --danger: #b3261e; --danger-fg: #ffffff; --today: #eef2fd;
   --out: #f0f0f3; --radius: 8px;
 }
 @media (prefers-color-scheme: dark) {
   :root { --fg: #ececf0; --bg: #121215; --card: #1c1c21; --muted: #9a9aa3; --line: #2e2e36;
-          --accent: #8aa4f6; --accent-fg: #0e1430; --danger: #f2827a; --today: #1f2740; --out: #17171b; }
+          --accent: #8aa4f6; --accent-fg: #0e1430; --danger: #f2827a; --danger-fg: #1c1c21; --today: #1f2740; --out: #17171b; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
@@ -36,7 +36,7 @@ button.link { background: none; border: none; color: var(--accent); padding: 0; 
 button.danger, a.danger { color: var(--danger); }
 button.danger { background: transparent; border-color: var(--danger); }
 button.small { padding: 3px 10px; font-size: .85rem; }
-button.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.danger-solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); }
 input, select { padding: 7px 9px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; min-width: 0; }
 input[type="color"] { padding: 2px; width: 48px; height: 36px; }

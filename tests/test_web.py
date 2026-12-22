@@ -2246,6 +2246,57 @@ def test_clean_color_and_clock():
     assert fmt_clock(datetime(2026, 1, 1, 15, 30), True) == "15:30"
 
 
+def _theme(css, dark):
+    """The stylesheet's color variables as the light or the dark theme sets them."""
+    light, rest = css.split("@media (prefers-color-scheme: dark)")
+    declaration = r"(--[\w-]+): (#[0-9a-fA-F]+)"
+    variables = dict(re.findall(declaration, light))
+    if dark:
+        variables.update(re.findall(declaration, rest.split("* {")[0]))
+    return variables
+
+
+def _winner(css, selector_end, prop):
+    """The value of prop from the strongest rule whose selector ends with selector_end."""
+    found = []
+    rules = re.findall(r"^([^{}\n]*?) \{([^}]*)\}", css, re.M)
+    for order, (selector, body) in enumerate(rules):
+        value = re.search(rf"(?<![\w-]){prop}: ([^;}}]+)", body)
+        if value and selector.endswith(selector_end):
+            elements = re.findall(r"(?:^| )[a-z]", selector)
+            found.append((selector.count("."), len(elements), order, value.group(1).strip()))
+    return max(found)[-1]
+
+
+def _color(value, variables):
+    name = re.fullmatch(r"var\((--[\w-]+)\)", value)
+    value = variables[name.group(1)] if name else value
+    if len(value) == 4:  # #rgb
+        value = "#" + "".join(2 * digit for digit in value[1:])
+    return value
+
+
+def _contrast(a, b):
+    """The WCAG contrast ratio of two #rrggbb colors."""
+    def luminance(color):
+        channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    low, high = sorted([luminance(a), luminance(b)])
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("selector", ["button.danger-solid"])
+@pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
+def test_text_contrast_in_both_themes(selector, dark):
+    css = (Path(web.__file__).parent / "static" / "style.css").read_text(encoding="utf-8")
+    variables = _theme(css, dark)
+    color = _color(_winner(css, selector, "color"), variables)
+    background = _color(_winner(css, selector, "background"), variables)
+    assert _contrast(color, background) >= 4.5  # WCAG AA for normal text
+
+
 def test_exception_log_line_escapes_the_request_path(app, caplog):
     @app.route("/boom/<rest>")
     def boom(rest):
