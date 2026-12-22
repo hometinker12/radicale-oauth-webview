@@ -11,7 +11,7 @@ COPY src /src
 
 # The base image is pinned by tag and digest, so builds are reproducible and
 # Dependabot can update the pin. To use another Radicale release, edit this line.
-FROM ghcr.io/kozea/radicale:3.9.3@sha256:93f3677e53cab716562b33fa377457ffc994f684ef7df3764ec391bc51b42797
+FROM ghcr.io/kozea/radicale:3.9.4@sha256:4a257f79ff001850d3b1e94943fc303ef22f24807e2f583289c803ca24c29cff
 
 ARG VERSION=dev
 ARG REVISION=unknown

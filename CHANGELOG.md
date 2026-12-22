@@ -28,6 +28,15 @@ All notable changes to this project are documented here. The format follows
   are written against. The published web image already uses 2.9.0.post0.
 - The app password database now records its schema version and is migrated when the web
   app, the plugin or the CLI opens it. Nothing to do on upgrade.
+- The images are built on Radicale 3.9.4 and on Alpine 3.25.1, which brings their
+  security fixes. Radicale 3.9.4 also refuses more kinds of malformed calendar and contact
+  data. Some items stored earlier with such data, such as an event with a recurrence
+  INTERVAL of 0, now count as broken: by default Radicale leaves them out and logs a
+  warning, so they disappear from clients and the web app. If you added
+  `validate_path_value = unicode-none` to `config/radicale/config`, Radicale now refuses
+  requests for collections and items whose names have characters above U+00FF, which it
+  used to accept; set it to `none` to keep the former behavior. See Radicale's changelog
+  for the rest.
 
 ### Fixed
 - `scripts/init.sh` checks the Docker network named by a `PROXY_NETWORK=name` line in
