@@ -13,6 +13,7 @@
     <dt>Created</dt><dd>{{ entry.created_at | ts }}</dd>
     <dt>Last synced</dt><dd>{{ entry.last_used_at | ts }}</dd>
     <dt>Expires</dt><dd>{{ expiry(entry) }}</dd>
+    {% if entry.read_only %}<dt>Access</dt><dd>Read-only</dd>{% endif %}
   </dl>
   <form method="post" action="{{ url_for('revoke_app_password', entry_id=entry.id) }}" class="stack">
     <input type="hidden" name="csrf" value="{{ csrf }}">

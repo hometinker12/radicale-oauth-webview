@@ -49,6 +49,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("label")
     p.add_argument("--expires-days", type=int, metavar="N",
                    help="stop accepting it after N days (default: never)")
+    p.add_argument("--read-only", action="store_true",
+                   help="let it read but not write (needs Radicale 3.9 or later and"
+                        " its rights backend; see README.md)")
     p.add_argument("--keep-case", action="store_true",
                    help="allow uppercase letters in the username; only for"
                         " deployments where Radicale doesn't lowercase logins")
@@ -105,7 +108,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                   " deployment.", file=sys.stderr)
             return 2
         try:
-            entry, password = store.create(args.username, args.label, args.expires_days)
+            entry, password = store.create(args.username, args.label, args.expires_days,
+                                           read_only=args.read_only)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
@@ -114,15 +118,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"label:    {_shown(entry.label)}")
         print("expires:  never" if entry.expires_at is None
               else f"expires:  {_ts(entry.expires_at)} UTC")
+        if entry.read_only:
+            print("access:   read-only")
         print(f"password: {password}")
         print("This password is shown only once.")
+        if entry.read_only:
+            print("Radicale refuses it unless it is 3.9 or later, has [rights] type ="
+                  " radicale_oauth_webview.rights and leaves [group] type and [sharing]"
+                  " type at none.")
     elif args.cmd == "list":
         for row in store.list(args.username, include_revoked=args.all):
             status = "revoked" if row.revoked_at else "expired" if row.expired else "active"
             print(f"{row.id}  {_shown(row.username):<20} {_shown(row.label):<24}"
                   f" created {_ts(row.created_at)}"
                   f"  last used {_ts(row.last_used_at)}"
-                  f"  expires {_ts(row.expires_at)}  {status}")
+                  f"  expires {_ts(row.expires_at)}  {status}"
+                  f"{'  ro' if row.read_only else ''}")
     elif args.cmd == "revoke":
         if not store.revoke(args.id):
             print("error: no active app password with that id", file=sys.stderr)

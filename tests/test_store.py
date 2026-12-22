@@ -312,6 +312,68 @@ def test_expiring_password_is_refused_by_the_lookup_from_before_expiry(store, tm
     assert phone_hash == store_mod.digest(forever)
 
 
+def test_read_only_password_has_read_access_and_does_not_verify(store):
+    ro, ro_pw = store.create("alice", "Display", read_only=True)
+    full, full_pw = store.create("alice", "Phone")
+    assert (ro.read_only, full.read_only) == (True, False)
+    assert {e.label: e.read_only for e in store.list("alice")} == {
+        "Display": True, "Phone": False}
+    assert store.access("alice", ro_pw) == (ro.id, True)
+    assert store.access("alice", ro_pw.replace("-", "").upper()) == (ro.id, True)
+    assert store.access("alice", full_pw) == (full.id, False)
+    # verify() is for callers that don't limit what a login may do.
+    assert store.verify("alice", ro_pw) is None
+    assert store.verify("alice", full_pw) == full.id
+    assert store.access("bob", ro_pw) is None
+    assert store.access("alice", "nope") is None
+    assert store.access("alice", "") is None
+    assert store.revoke(ro.id)
+    assert store.access("alice", ro_pw) is None
+
+
+def test_read_only_password_can_expire(store, monkeypatch):
+    clock = _clock(monkeypatch)
+    entry, pw = store.create("alice", "Guest", 30, read_only=True)
+    assert entry.expires_at == clock[0] + 30 * 86400
+    clock[0] = entry.expires_at - 1
+    assert store.access("alice", pw) == (entry.id, True)
+    clock[0] = entry.expires_at
+    assert store.access("alice", pw) is None
+
+
+@pytest.mark.parametrize("days", [None, 30])
+def test_read_only_password_is_refused_by_the_older_lookups(store, tmp_path, days):
+    # An older image runs one of these against a database a newer one wrote, and
+    # would let what it finds write.
+    _, pw = store.create("alice", "Display", days, read_only=True)
+    with closing(sqlite3.connect(tmp_path / "apppass.db")) as c:
+        for typed in (pw, pw.upper(), "RO:" + pw, "ro:" + pw):
+            for hashes in ((store_mod.digest(typed),),
+                           (store_mod.digest(typed), store_mod._expiring_digest(typed))):
+                marks = ", ".join("?" * len(hashes))
+                assert c.execute("SELECT label FROM app_passwords"
+                                 f" WHERE hash IN ({marks})", hashes).fetchone() is None
+
+
+@pytest.mark.parametrize("read_only, column", [(True, 0), (False, 1), (False, -1)])
+def test_either_mark_makes_a_password_read_only(store, tmp_path, read_only, column):
+    entry, pw = store.create("alice", "Phone", read_only=read_only)
+    with closing(sqlite3.connect(tmp_path / "apppass.db")) as c, c:
+        c.execute("UPDATE app_passwords SET read_only = ?", (column,))
+    assert store.access("alice", pw) == (entry.id, True)
+    assert store.verify("alice", pw) is None
+
+
+def test_clear_last_used_shows_one_password_as_never_used(store):
+    first, _ = store.create("alice", "Phone")
+    second, _ = store.create("alice", "Tablet")
+    store.mark_used(first.id)
+    store.mark_used(second.id)
+    store.clear_last_used(first.id)
+    used = {e.label: e.last_used_at for e in store.list("alice")}
+    assert used["Phone"] is None and used["Tablet"] is not None
+
+
 def test_opening_waits_while_another_process_writes_a_database_not_yet_in_wal_mode(tmp_path):
     path = str(tmp_path / "apppass.db")
     other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
@@ -444,6 +506,25 @@ def test_database_from_before_expiry_is_migrated(tmp_path):
     assert [(e.id, e.expires_at, e.expired) for e in store.list()] == [("a1", None, False)]
     _, guest = store.create("alice", "Guest", 1)
     assert store.verify("alice", guest)
+
+
+def test_database_from_before_read_only_is_migrated(tmp_path):
+    path = str(tmp_path / "apppass.db")
+    password = "abcd-efgh-jkmn-pqrs-tuvw-xyz2"
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(_UNVERSIONED_SCHEMA)
+        with old:
+            old.execute("ALTER TABLE app_passwords ADD COLUMN expires_at INTEGER")
+            old.execute("INSERT INTO app_passwords (id, username, label, hash, created_at)"
+                        " VALUES ('a1', 'alice', 'Phone', ?, 1)",
+                        (store_mod.digest(password),))
+            old.execute("PRAGMA user_version = 2")  # expiry, no read_only
+    store = Store(path)
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS)
+    assert store.access("alice", password) == ("a1", False)
+    assert [(e.id, e.read_only) for e in store.list()] == [("a1", False)]
+    entry, ro = store.create("alice", "Display", read_only=True)
+    assert store.access("alice", ro) == (entry.id, True)
 
 
 def test_second_start_takes_no_write_lock(tmp_path):
@@ -579,6 +660,22 @@ def test_cli_create_expires_days_and_list_show_the_expiry(tmp_path, monkeypatch,
     assert cli_main(["--db", db, "revoke", guest]) == 0
     assert cli_main(["--db", db, "list", "--all"]) == 0
     assert "expires 2027-02-14 08:00  revoked" in capsys.readouterr().out
+
+
+def test_cli_create_read_only_and_list_show_it(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "create", "alice", "Display", "--read-only"]) == 0
+    out = capsys.readouterr().out
+    assert "access:   read-only\n" in out
+    assert "[rights] type = radicale_oauth_webview.rights" in out
+    pw = re.search(r"password: (\S+)", out).group(1)
+    assert Store(db).access("alice", pw)[1] is True
+    assert cli_main(["--db", db, "create", "alice", "Phone"]) == 0
+    assert "read-only" not in capsys.readouterr().out
+    assert cli_main(["--db", db, "list"]) == 0
+    lines = {line.split()[2]: line for line in capsys.readouterr().out.splitlines()}
+    assert lines["Display"].endswith("expires -  active  ro")
+    assert lines["Phone"].endswith("expires -  active")
 
 
 @pytest.mark.parametrize("days", ["0", "-1", "36501"])

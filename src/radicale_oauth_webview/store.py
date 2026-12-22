@@ -1,6 +1,6 @@
 """SQLite store for per-device app passwords, settings and web session keys.
 
-Shared by the Radicale auth plugin (verify) and the web app/CLI (create, list,
+Shared by the Radicale auth plugin (access, mark_used) and the web app/CLI (create, list,
 revoke; the web app also keeps settings and session keys here). App passwords
 are long random secrets generated here, so they are stored as SHA-256 digests:
 a slow KDF (bcrypt/argon2) adds nothing against a ~119-bit secret and would
@@ -86,6 +86,8 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ),
     # Seconds since the epoch; NULL means the password never expires.
     ("ALTER TABLE app_passwords ADD COLUMN expires_at INTEGER",),
+    # 1 for a password that may read but not write.
+    ("ALTER TABLE app_passwords ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",),
 )
 
 
@@ -110,6 +112,15 @@ def _expiring_digest(password: str) -> str:
     prefix can't come out of digest(): such an image refuses the password.
     """
     return hashlib.sha256(("EXP:" + normalize(password)).encode("utf-8")).hexdigest()
+
+
+def _read_only_digest(password: str) -> str:
+    """What is stored for a read-only password, with or without an expiry.
+
+    An older image looks up digest(), and one with expiry _expiring_digest() too, and
+    would let the password write. Neither gives this, so such an image refuses it.
+    """
+    return hashlib.sha256(("RO:" + normalize(password)).encode("utf-8")).hexdigest()
 
 
 def generate_password() -> str:
@@ -185,6 +196,7 @@ class AppPassword:
     last_used_at: Optional[int]
     revoked_at: Optional[int]
     expires_at: Optional[int] = None  # None = never
+    read_only: bool = False
 
     @property
     def expired(self) -> bool:
@@ -194,7 +206,7 @@ class AppPassword:
     def from_row(cls, row: sqlite3.Row) -> "AppPassword":
         return cls(row["id"], row["username"], row["label"],
                    row["created_at"], row["last_used_at"], row["revoked_at"],
-                   row["expires_at"])
+                   row["expires_at"], row["read_only"] != 0)
 
 
 @dataclass(frozen=True)
@@ -230,9 +242,10 @@ class Store:
         finally:
             c.close()
 
-    def create(self, username: str, label: str,
-               expires_days: Optional[int] = None) -> tuple[AppPassword, str]:
-        """A new app password; it stops working ``expires_days`` days from now, if given."""
+    def create(self, username: str, label: str, expires_days: Optional[int] = None,
+               read_only: bool = False) -> tuple[AppPassword, str]:
+        """A new app password; it stops working ``expires_days`` days from now, if given.
+        A ``read_only`` one may read but not write."""
         if not valid_username(username):
             raise ValueError("invalid username")
         label = clean_label(label)
@@ -243,7 +256,10 @@ class Store:
         password = generate_password()
         now = int(time.time())
         expires_at = None if expires_days is None else now + expires_days * 86400
-        entry = AppPassword(uuid.uuid4().hex, username, label, now, None, None, expires_at)
+        entry = AppPassword(uuid.uuid4().hex, username, label, now, None, None, expires_at,
+                            read_only)
+        hash_of = (_read_only_digest if read_only
+                   else digest if expires_at is None else _expiring_digest)
         with self._conn() as c:
             # Take the write lock before counting, so two requests at once can't
             # both pass the limit; raising here leaves without committing.
@@ -257,11 +273,10 @@ class Store:
                                  " revoke one you no longer use first")
             c.execute(
                 "INSERT INTO app_passwords"
-                " (id, username, label, hash, created_at, expires_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (entry.id, entry.username, entry.label,
-                 (digest if expires_at is None else _expiring_digest)(password),
-                 entry.created_at, entry.expires_at))
+                " (id, username, label, hash, created_at, expires_at, read_only)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (entry.id, entry.username, entry.label, hash_of(password),
+                 entry.created_at, entry.expires_at, int(entry.read_only)))
         return entry, password
 
     def list(self, username: Optional[str] = None,
@@ -370,25 +385,40 @@ class Store:
                                      (username,)).rowcount
                     for table in self._USER_TABLES}
 
-    def verify(self, username: str, password: str) -> Optional[str]:
-        """The id of the user's app password that matches and is neither revoked
-        nor expired, or None.
+    def access(self, username: str, password: str) -> Optional[tuple[str, bool]]:
+        """(id, read_only) of the user's app password that matches and is neither
+        revoked nor expired, or None.
 
         Only reads, so another process's write lock doesn't hold up a login.
         mark_used() records the use.
         """
         if not username or not password:
             return None
+        read_only_hash = _read_only_digest(password)
         with self._conn() as c:
             row = c.execute(
-                "SELECT id, username FROM app_passwords"
-                " WHERE hash IN (?, ?) AND revoked_at IS NULL"
+                "SELECT id, username, hash, read_only FROM app_passwords"
+                " WHERE hash IN (?, ?, ?) AND revoked_at IS NULL"
                 " AND (expires_at IS NULL OR expires_at > ?)",
-                (digest(password), _expiring_digest(password),
+                (digest(password), _expiring_digest(password), read_only_hash,
                  int(time.time()))).fetchone()
         if row is None or row["username"] != username:
             return None
-        return row["id"]
+        # Either mark is enough: in doubt, no writing.
+        return row["id"], row["hash"] == read_only_hash or row["read_only"] != 0
+
+    def verify(self, username: str, password: str) -> Optional[str]:
+        """Like access(), but only the id of a password that may also write. A
+        read-only one gives None, so a caller that knows nothing of those refuses it.
+        """
+        found = self.access(username, password)
+        return None if found is None or found[1] else found[0]
+
+    def clear_last_used(self, entry_id: str) -> None:
+        """Show the password as never used, after the web app's own check of it."""
+        with self._conn() as c:
+            c.execute("UPDATE app_passwords SET last_used_at = NULL WHERE id = ?",
+                      (entry_id,))
 
     def mark_used(self, entry_id: str) -> None:
         """Set last_used_at, unless it is recent or the password is revoked.

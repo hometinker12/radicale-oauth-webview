@@ -123,6 +123,7 @@ td.actions a { margin-left: 12px; }
 .grid-form { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-top: 12px; }
 .grid-form label { flex: 1 1 180px; }
 .grid-form label:has(input[type="color"]) { flex: 0 0 auto; }
+.grid-form label.check { flex: 0 0 auto; flex-direction: row; align-items: center; align-self: center; }
 .stack { display: flex; flex-direction: column; gap: 14px; }
 .buttons { display: flex; gap: 16px; align-items: center; }
 .help { margin-top: 14px; overflow-wrap: anywhere; }

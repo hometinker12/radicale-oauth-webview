@@ -5,6 +5,7 @@ from socketserver import ThreadingMixIn
 import pytest
 
 SERVICE_SECRET = "s" * 40
+RIGHTS = "radicale_oauth_webview.rights"  # as in config/radicale/config
 
 
 class _ThreadingServer(ThreadingMixIn, WSGIServer):
@@ -16,8 +17,9 @@ class _QuietHandler(WSGIRequestHandler):
         pass
 
 
-def _serve_radicale(tmp_path, monkeypatch, rights, server_options=None):
-    """Serve a real Radicale with the plugin and the given rights type; yield its details."""
+def _serve_radicale(tmp_path, monkeypatch, rights, sections=None):
+    """Serve a real Radicale with the plugin and the given rights type; yield its details.
+    ``sections`` adds further config sections."""
     radicale = pytest.importorskip("radicale")
     from radicale import config
 
@@ -32,7 +34,7 @@ def _serve_radicale(tmp_path, monkeypatch, rights, server_options=None):
         "rights": {"type": rights},
         "storage": {"filesystem_folder": str(tmp_path / "collections")},
         "logging": {"level": "warning"},
-        "server": server_options or {},
+        **(sections or {}),
     }, "test", privileged=True)
     app = radicale.Application(configuration)
     server = make_server("127.0.0.1", 0, app, server_class=_ThreadingServer,
@@ -48,9 +50,34 @@ def _serve_radicale(tmp_path, monkeypatch, rights, server_options=None):
 
 
 @pytest.fixture
+def groups_support():
+    """Skip on a Radicale without read-only app passwords (before 3.9)."""
+    # Not looked up at import time: importing Radicale then, before web/dav.py, would
+    # change which XML prefix for DAV: wins, which the dav_prefix test can see.
+    auth = pytest.importorskip("radicale.auth")
+    if not hasattr(auth.BaseAuth, "_login_ext_with_groups"):
+        pytest.skip("this Radicale can't mark a login as read-only")
+
+
+@pytest.fixture
 def radicale_server(tmp_path, monkeypatch):
     """A real Radicale with the plugin, served over HTTP on a random port."""
-    yield from _serve_radicale(tmp_path, monkeypatch, "owner_only")
+    yield from _serve_radicale(tmp_path, monkeypatch, RIGHTS)
+
+
+@pytest.fixture
+def serve_radicale(tmp_path, monkeypatch):
+    """Call for a Radicale like radicale_server with another rights type or further config
+    sections. All of them, radicale_server too, share one database and storage folder."""
+    running = []
+
+    def serve(rights=RIGHTS, sections=None):
+        running.append(_serve_radicale(tmp_path, monkeypatch, rights, sections))
+        return next(running[-1])
+
+    yield serve
+    for server in running:
+        server.close()
 
 
 @pytest.fixture
@@ -59,8 +86,8 @@ def small_item_radicale_server(tmp_path, monkeypatch):
     config = pytest.importorskip("radicale.config")
     if "max_resource_size" not in config.DEFAULT_CONFIG_SCHEMA["server"]:
         pytest.skip("this Radicale has no max_resource_size")
-    yield from _serve_radicale(tmp_path, monkeypatch, "owner_only",
-                               {"max_resource_size": "5000"})
+    yield from _serve_radicale(tmp_path, monkeypatch, RIGHTS,
+                               {"server": {"max_resource_size": "5000"}})
 
 
 @pytest.fixture

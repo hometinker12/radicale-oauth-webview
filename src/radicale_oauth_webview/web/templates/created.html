@@ -9,6 +9,7 @@
     <dt>User name</dt><dd><code>{{ user }}</code></dd>
     <dt>Password</dt><dd><code class="secret">{{ password }}</code></dd>
     <dt>Expires</dt><dd>{{ expiry(entry) }}</dd>
+    {% if entry.read_only %}<dt>Access</dt><dd>Read-only: the device can't change anything</dd>{% endif %}
   </dl>
   <p class="muted">Dashes and capital letters are optional when typing it.</p>
   {% include "_client_setup.html" %}

@@ -13,6 +13,13 @@ All notable changes to this project are documented here. The format follows
   user, `prune` now also removes passwords that expired more than DAYS days ago, and the
   `app-password-create` audit line has an `expires_days` field. Update both the web and
   Radicale images: an older Radicale image refuses every password that has an expiry.
+- App passwords can be read-only, for a device that should show calendars and contacts but
+  never change them: tick the box in Settings, or use `radicale-apppass create --read-only`.
+  They need Radicale 3.9 or later, `[rights] type = radicale_oauth_webview.rights` (set in
+  the reference `config/radicale/config`), and `[group] type` and `[sharing] type` left at
+  `none`; otherwise they are refused. The new `config/radicale/config` needs the matching
+  Radicale image (an older one doesn't start with it), so update the checkout and the image
+  together. If you keep your own Radicale config, change the rights type to use them.
 - `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` set the full reference of each Compose
   image, so you can pin the images by digest (`...@sha256:...`) rather than by a tag that
   can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the

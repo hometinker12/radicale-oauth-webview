@@ -451,7 +451,7 @@ def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch,
     c = signed_in(app)
     create = Store.create
 
-    def end_sessions_then_create(self, username, label, expires_days):
+    def end_sessions_then_create(self, username, label, expires_days, read_only=False):
         if meanwhile == "revoke-user":
             assert cli_main(["--db", app.radicale["db"], "revoke-user", username]) == 0
         else:  # an operator cleaning up by hand
@@ -459,7 +459,7 @@ def test_app_password_created_while_user_is_revoked_is_revoked(app, monkeypatch,
             with db:
                 db.execute("DELETE FROM web_sessions WHERE username = ?", (username,))
             db.close()
-        return create(self, username, label, expires_days)
+        return create(self, username, label, expires_days, read_only)
 
     monkeypatch.setattr(Store, "create", end_sessions_then_create)
     r = c.post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
@@ -2906,6 +2906,154 @@ def test_settings_links_to_revoke_confirmation(app):
     url = f"/settings/app-passwords/{entry.id}/revoke"
     assert f'<a class="danger" href="{url}">Revoke</a>' in page
     assert f'action="{url}"' not in page
+
+
+def _create_read_only(c, label="Display"):
+    return c.post("/settings/app-passwords",
+                  data={"csrf": "tok", "label": label, "read_only": "1"})
+
+
+def _shown_password(r):
+    return re.search(rb'class="secret">([a-z0-9-]+)<', r.data).group(1).decode()
+
+
+@pytest.mark.usefixtures("groups_support")
+def test_read_only_password_from_settings_cannot_write(app, caplog):
+    c = signed_in(app)
+    r = _create_read_only(c)  # before the user's first request to Radicale
+    assert r.status_code == 200
+    assert "<dt>Access</dt><dd>Read-only: the device can't change anything</dd>" in (
+        r.get_data(as_text=True))
+    password = _shown_password(r)
+    [entry] = app.test_store.list("alice")
+    assert entry.read_only and entry.last_used_at is None  # the page's own check is no sync
+    assert _audit(caplog) == [
+        f'audit action=app-password-create user="alice" id="{entry.id}" label="Display"'
+        ' expires_days="never"']
+    make_calendar(c)
+    [coll] = dav_for(app).list_collections()
+    put = requests.put(f"{app.radicale['url']}{coll.href}a.ics", auth=("alice", password),
+                       data=EVENT, headers={"Content-Type": "text/calendar"}, timeout=10)
+    assert put.status_code == 403
+    assert dav_for(app).events(coll, datetime(2000, 1, 1, tzinfo=ZoneInfo("UTC")),
+                               datetime(2100, 1, 1, tzinfo=ZoneInfo("UTC"))) == []
+    assert _propfind_status(app, password) == 207
+
+
+def test_read_only_password_is_marked_on_the_settings_pages(app):
+    c = signed_in(app)
+    ro, _ = app.test_store.create("alice", "Display", read_only=True)
+    full, _ = app.test_store.create("alice", "Phone")
+    page = c.get("/settings").get_data(as_text=True)
+    assert ('<input type="checkbox" name="read_only" value="1"> Read-only '
+            "(the device can't change anything)</label>" in page)
+    assert '<td>Display <span class="badge">Read-only</span></td>' in page
+    assert "<td>Phone</td>" in page
+    confirm = c.get(f"/settings/app-passwords/{ro.id}/revoke").get_data(as_text=True)
+    assert "<dt>Access</dt><dd>Read-only</dd>" in confirm
+    confirm = c.get(f"/settings/app-passwords/{full.id}/revoke").get_data(as_text=True)
+    assert "Read-only" not in confirm
+
+
+def test_password_without_the_read_only_box_can_write(app):
+    r = signed_in(app).post("/settings/app-passwords", data={"csrf": "tok", "label": "Phone"})
+    assert "Read-only" not in r.get_data(as_text=True).split("<dl", 1)[1].split("</dl>", 1)[0]
+    [entry] = app.test_store.list("alice")
+    assert app.test_store.access("alice", _shown_password(r)) == (entry.id, False)
+
+
+def _assert_no_read_only_password(app, r, caplog):
+    page = r.get_data(as_text=True)
+    assert r.status_code == 502
+    assert "confirm that it enforces read-only passwords, so none was created" in page
+    assert 'class="secret"' not in page
+    assert not re.search(r"[a-z2-9]{4}(-[a-z2-9]{4}){5}", page)
+    assert app.test_store.list("alice") == []
+    assert len(app.test_store.list("alice", include_revoked=True)) == 1
+    assert _audit(caplog) == []
+
+
+@pytest.mark.parametrize("rights", ["owner_only", "authenticated"])
+def test_read_only_password_is_not_handed_out_by_an_old_config(serve_radicale, caplog, rights):
+    app = _app_for(serve_radicale(rights))
+    r = _create_read_only(signed_in(app))
+    _assert_no_read_only_password(app, r, caplog)
+    assert "can't check a read-only app password: PROPFIND /alice/ failed: HTTP 401" in caplog.text
+
+
+@pytest.mark.usefixtures("groups_support")
+def test_read_only_password_is_not_handed_out_if_radicale_lets_it_write(app, monkeypatch,
+                                                                        caplog):
+    from radicale_oauth_webview import rights
+
+    # As from a Radicale that no longer gives rights the login's groups.
+    monkeypatch.setattr(rights, "READ_ONLY_GROUP", "another")
+    r = _create_read_only(signed_in(app))
+    _assert_no_read_only_password(app, r, caplog)
+    assert "the calendar server lets a read-only app password write" in caplog.text
+
+
+def test_read_only_password_is_revoked_when_the_check_fails_unexpectedly(app, monkeypatch,
+                                                                         caplog):
+    def broken(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(DavClient, "can_write", broken)
+    with pytest.raises(RuntimeError, match="boom"):
+        _create_read_only(signed_in(app))
+    assert app.test_store.list("alice") == []
+    assert len(app.test_store.list("alice", include_revoked=True)) == 1
+    assert _audit(caplog) == []
+
+
+@pytest.mark.usefixtures("groups_support")
+def test_read_only_password_is_revoked_when_its_last_use_cannot_be_cleared(app, monkeypatch,
+                                                                           caplog):
+    def locked(self, entry_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "clear_last_used", locked)
+    app.config["PROPAGATE_EXCEPTIONS"] = False  # answer as in production
+    r = _create_read_only(signed_in(app))
+    assert r.status_code == 500 and b'class="secret"' not in r.data
+    assert app.test_store.list("alice") == []
+    assert len(app.test_store.list("alice", include_revoked=True)) == 1
+    assert _audit(caplog) == []
+
+
+def test_read_only_password_is_revoked_when_radicale_is_down(app, caplog):
+    app.config["RADICALE_INTERNAL_URL"] = "http://127.0.0.1:9"
+    r = _create_read_only(signed_in(app))
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+    assert b'class="secret"' not in r.data
+    assert app.test_store.list("alice") == []
+    assert _audit(caplog) == []
+
+
+@pytest.mark.parametrize("privileges, expected", [
+    (["read"], False),
+    (["read", "write"], True),
+    (["read", "all"], True),
+    (["read", "write-content"], True),
+    (["read", "write-properties"], True),
+    (["read", "bind"], True),
+    (["read", "unbind"], True),
+    ([], None),  # an answer that doesn't say what is granted
+    (["write"], None),  # nor this one: reading is always among them
+])
+def test_can_write_reads_the_privileges_of_the_home(monkeypatch, privileges, expected):
+    granted = "".join(f"<privilege><{name}/></privilege>" for name in privileges)
+    answer = ('<multistatus xmlns="DAV:"><response><href>/alice/</href><propstat><prop>'
+              f"<current-user-privilege-set>{granted}</current-user-privilege-set></prop>"
+              "<status>HTTP/1.1 200 OK</status></propstat></response></multistatus>")
+    client = DavClient("http://192.0.2.1:5232", "alice", "secret")
+    monkeypatch.setattr(client.session, "request", lambda *args, **kwargs: SimpleNamespace(
+        status_code=207, content=answer.encode()))
+    if expected is None:
+        with pytest.raises(DavError, match="no privileges"):
+            client.can_write()
+    else:
+        assert client.can_write() is expected
 
 
 def test_well_known_redirects_to_dav_host(app):

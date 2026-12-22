@@ -10,7 +10,7 @@ browser ──OIDC sign-in──► reverse proxy ──► web        calendar.
                                              │  internal network, signed per-user credential
                                              ▼
 phones ──app password───► reverse proxy ──► radicale   dav.example.com (CalDAV/CardDAV)
-(DAVx⁵, iOS, Thunderbird)                    │  owner_only rights
+(DAVx⁵, iOS, Thunderbird)                    │  owner-only rights
                                              ▼
                               data/collections   data/apppass/apppass.db
 ```
@@ -28,8 +28,8 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   (a recurring task shows its next open occurrence).
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
-  create and revoke app passwords, optionally expiring, with "last synced" times; timezone,
-  week start, 12/24-hour clock.
+  create and revoke app passwords, optionally expiring or read-only, with "last synced"
+  times; timezone, week start, 12/24-hour clock.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
@@ -66,11 +66,18 @@ Month view on a phone:
   expensive), bound to one username, revocable per device, optionally expiring (an expired one
   is refused like a wrong one); no more can be created once a user has 50 that are neither
   revoked nor expired.
+- **Read-only app passwords**: the plugin marks the login with the group `rowv-read-only`,
+  and `radicale_oauth_webview.rights`, which is otherwise `owner_only`, gives a login in
+  that group read permissions only. The plugin refuses such a password where that would not
+  hold (see [Radicale](#radicale)), and stores it so that an older image can't verify it.
+  Before showing a new one, the web app checks that Radicale accepts it and grants it no
+  write privilege on the user's home. It limits what a device can change, not what it can
+  see: that is still all of the user's calendars and contacts.
 - **Web app → Radicale**: `svc1:` + HMAC-SHA256(`RADICALE_APPPASS_SERVICE_SECRET`, username),
   computed per request, never stored or sent to a browser; each credential is valid only
   for its one user. In `compose.yaml` the web app sends it to Radicale's fixed address on
   the internal network, not to a name that another container could answer to. Radicale's
-  `owner_only` rights still apply, but they don't limit someone who has the secret.
+  owner-only rights still apply, but they don't limit someone who has the secret.
 - **The service secret is a master key**: Radicale accepts the service credential from
   any client that reaches it, including through the reverse proxy that serves the DAV
   URL. Whoever has `RADICALE_APPPASS_SERVICE_SECRET` can therefore read, change and
@@ -233,6 +240,10 @@ on a Mac choose account type *Advanced*, server address `calendar.example.com`, 
 Menu names differ between versions. With `RADICALE_URL` set, **Settings** shows these steps
 with your server address and user name filled in.
 
+For a device that should only show your calendars and contacts, tick **Read-only** when you
+create its password. The server refuses every change from it, though the app on the device
+may still let you make one.
+
 If a client is given the web address instead, `/.well-known/caldav` there redirects to `RADICALE_URL`.
 
 ## Configuration
@@ -287,7 +298,24 @@ config options. To use the plugin in an existing Radicale install:
 type = radicale_oauth_webview.auth
 lc_username = True
 delay = 0
+
+[rights]
+type = radicale_oauth_webview.rights
 ```
+
+`radicale_oauth_webview.rights` gives each user their own collections only, as `owner_only`
+does, and keeps a read-only app password from writing. Read-only passwords need all of
+these; otherwise the plugin refuses them and logs an error that names what is missing:
+
+- Radicale 3.9 or later;
+- `[rights] type = radicale_oauth_webview.rights`;
+- `[group] type = none` (the default), because htgroup groups would replace the group that
+  marks the login;
+- `[sharing] type = none` (the default).
+
+Other app passwords work with `owner_only` or another rights type as before. The shipped
+`config/radicale/config` names this rights type, so it needs the matching Radicale image:
+an older image doesn't start with it. Update the checkout and the image together.
 
 `delay = 0` turns off Radicale's pause after a failed login, a request without
 credentials or a refused one. App passwords and the service credential (made from a
@@ -320,6 +348,7 @@ a second are enough, well within the Traefik example's rate limit. On Radicale n
 ```sh
 docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
 docker compose exec radicale /app/bin/radicale-apppass create alice "Guest tablet" --expires-days 30
+docker compose exec radicale /app/bin/radicale-apppass create alice "Wall display" --read-only
 docker compose exec radicale /app/bin/radicale-apppass list
 docker compose exec radicale /app/bin/radicale-apppass revoke <id>
 docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
@@ -340,6 +369,12 @@ after it was created; without it, a password never expires. In Settings the choi
 never, 30, 90 or 365 days. Expiry follows the host's clock. `list` shows when each password
 expires, in UTC, and marks the ones past that as `expired`. An expired password no longer
 counts toward the limit per user, and stays listed until it is revoked or pruned.
+
+`create --read-only` makes a password that can read but not change anything, on a server
+that meets the conditions under [Radicale](#radicale); `list` marks it with `ro`. Unlike
+Settings, the CLI doesn't check it with Radicale. A read-only password can't create the
+user's home collection either, so for a username that has never signed in or synced it finds
+nothing.
 
 Revoked and expired app passwords stay in the database (`list` shows the expired ones, and
 `list --all` the revoked ones too), so you can see what stopped working and when it was
@@ -470,8 +505,9 @@ writes. For a backup made by copying while stopped, restore the `.db`, `-wal` an
 files together instead. A restored database from an older version is migrated at the next
 start. An older image still works with a database that a newer one has migrated, because
 migrations only add to it. A Radicale image from before app passwords could expire refuses
-every password that has an expiry, even one still in date, so those devices can't sync until
-it is updated again.
+every password that has an expiry, even one still in date, and one from before read-only
+passwords refuses every read-only one, so those devices can't sync until it is updated
+again. Run such an image with the `config/radicale/config` of its own release.
 A backup holds the app passwords as they were when it was taken. If one was
 revoked after that, restoring makes it work again, so after a restore revoke it again with
 `radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. A restore

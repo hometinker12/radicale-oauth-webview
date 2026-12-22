@@ -25,6 +25,8 @@ for _prefix, _uri in (("d", D), ("c", C), ("card", CARD), ("ical", ICAL)):
 DEFAULT_COLOR = "#2f5bd3"
 _COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$")
 KINDS = ("calendar", "tasks", "addressbook")
+# DAV privileges (RFC 3744) that allow any change.
+_WRITE_PRIVILEGES = ("all", "write", "write-content", "write-properties", "bind", "unbind")
 ETAG_RE = re.compile(r'"[0-9a-f]{64}"')  # the form Radicale sends
 
 
@@ -159,6 +161,22 @@ class DavClient:
                     for child in prop:
                         props[child.tag] = child
             yield href, props
+
+    def can_write(self) -> bool:
+        """Whether the server grants these credentials any write privilege on the home.
+
+        Raises DavError unless the answer lists the privileges, reading among them.
+        """
+        root = ET.Element(_q("propfind"))
+        ET.SubElement(ET.SubElement(root, _q("prop")), _q("current-user-privilege-set"))
+        resp = self._request("PROPFIND", self.home, _xml(root), depth="0")
+        granted = {privilege.tag
+                   for _, props in self._multistatus(resp.content)
+                   for entry in props.get(_q("current-user-privilege-set"), ())
+                   for privilege in entry}
+        if _q("read") not in granted:
+            raise DavError(f"PROPFIND {self.home} failed: no privileges in the answer")
+        return any(_q(name) in granted for name in _WRITE_PRIVILEGES)
 
     # -- collections --------------------------------------------------------
 

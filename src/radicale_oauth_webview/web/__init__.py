@@ -712,6 +712,20 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         flash(f"Deleted “{coll.name}”.")
         return redirect(url_for("settings"))
 
+    def keeps_from_writing(password: str) -> bool:
+        """Whether Radicale accepts this read-only password and grants it no write
+        privilege on the user's home."""
+        # With the service credential first: a user's first request creates their home.
+        dav().list_collections()
+        try:
+            client = DavClient(app.config["RADICALE_INTERNAL_URL"], user(), password)
+            if not client.can_write():
+                return True
+            app.logger.error("the calendar server lets a read-only app password write")
+        except DavError as e:
+            app.logger.error("can't check a read-only app password: %s", log_safe(str(e), 200))
+        return False
+
     @app.post("/settings/app-passwords")
     @login_required
     def create_app_password():
@@ -719,8 +733,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         if expires not in EXPIRY_CHOICES:
             abort(400, "Unknown expiry choice.")
         days = EXPIRY_CHOICES[expires]
+        read_only = "read_only" in request.form
         try:
-            entry, password = store.create(user(), request.form.get("label", ""), days)
+            entry, password = store.create(user(), request.form.get("label", ""), days,
+                                           read_only=read_only)
         except ValueError as e:
             abort(400, str(e))
         current = store.session_key(user())
@@ -729,6 +745,22 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             # key removed) while this request ran.
             store.revoke(entry.id)
             abort(400, "Your session expired. Go back, reload the page and try again.")
+        if read_only:
+            enforced = usable = False
+            try:
+                enforced = keeps_from_writing(password)
+                if enforced:
+                    store.clear_last_used(entry.id)  # the check isn't a sync
+                    usable = True
+            finally:
+                if not usable:  # also after an error: the user never sees it
+                    store.revoke(entry.id)
+            if not enforced:
+                return render_template(
+                    "error.html", title="No read-only password",
+                    message="This server couldn't confirm that it enforces read-only "
+                            "passwords, so none was created. Ask the administrator to check "
+                            "the server's configuration and logs."), 502
         audit("app-password-create", user(), id=entry.id, label=entry.label,
               expires_days="never" if days is None else str(days))
         return render_template("created.html", nav="settings", entry=entry, password=password,

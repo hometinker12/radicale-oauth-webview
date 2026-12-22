@@ -50,7 +50,7 @@
     <tbody>
     {% for e in entries %}
       <tr>
-        <td>{{ e.label }}</td>
+        <td>{{ e.label }}{% if e.read_only %} <span class="badge">Read-only</span>{% endif %}</td>
         <td class="muted">{{ e.created_at | ts }}</td>
         <td class="muted">{{ e.last_used_at | ts }}</td>
         <td class="muted">{{ expiry(e) }}</td>
@@ -73,6 +73,7 @@
         <option value="365">After 365 days</option>
       </select>
     </label>
+    <label class="check"><input type="checkbox" name="read_only" value="1"> Read-only (the device can't change anything)</label>
     <button type="submit">Create password</button>
   </form>
   {% include "_client_setup.html" %}
