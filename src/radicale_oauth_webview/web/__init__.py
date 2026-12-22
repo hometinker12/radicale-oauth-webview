@@ -616,7 +616,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def delete_collection(collection_id: str):
         client = dav()
         coll = collection_or_404(client, collection_id)
-        if request.form.get("confirm_name", "").strip() != coll.name:
+        # A browser shows a run of whitespace as one space, so compare both that way.
+        typed = " ".join(request.form.get("confirm_name", "").split())
+        if typed != " ".join(coll.name.split()):
             flash("The name you typed didn't match, so nothing was deleted.", "error")
             return redirect(url_for("confirm_delete_collection", collection_id=collection_id))
         client.delete_collection(coll)

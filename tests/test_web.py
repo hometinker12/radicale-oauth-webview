@@ -1,6 +1,7 @@
 """The web app end to end, against a real Radicale (OIDC is mocked)."""
 
 import base64
+import html
 import http.server
 import io
 import ipaddress
@@ -1144,6 +1145,52 @@ def test_create_edit_delete_collections(app):
     assert dav_for(app).get_collection(fam.id) is not None
     c.post(f"/settings/collections/{fam.id}/delete", data={"csrf": "tok", "confirm_name": "Our family"})
     assert dav_for(app).get_collection(fam.id) is None
+
+
+def renamed_calendar(app, c, name):
+    """A calendar named as another client can name it; the web form would tidy the name."""
+    make_calendar(c, "Tmp")
+    client = dav_for(app)
+    coll, = client.list_collections()
+    client.update_collection(coll, name, None)
+    return client.get_collection(coll.id)
+
+
+@pytest.mark.parametrize("name", ["A  B", "A\n \tB", "   "],
+                         ids=["repeated-spaces", "line-break", "only-whitespace"])
+def test_collection_is_deletable_by_typing_the_name_the_page_shows(app, name):
+    c = signed_in(app)
+    coll = renamed_calendar(app, c, name)
+    url = f"/settings/collections/{coll.id}/delete"
+    page = c.get(url).get_data(as_text=True)
+    strong = re.search(r"Type <strong>(.*?)</strong> to confirm", page, re.S).group(1)
+    # What a browser displays: each run of ASCII whitespace as one space.
+    shown = re.sub(r"[ \t\n\f\r]+", " ", html.unescape(strong)).strip()
+    assert shown == ("A B" if name.strip() else coll.id)
+
+    assert c.post(url, data={"csrf": "tok", "confirm_name": shown}).status_code == 302
+    assert dav_for(app).get_collection(coll.id) is None
+
+
+def test_collection_is_deletable_by_typing_its_repeated_spaces(app):
+    c = signed_in(app)
+    coll = renamed_calendar(app, c, "A  B")
+
+    r = c.post(f"/settings/collections/{coll.id}/delete", data={"csrf": "tok", "confirm_name": "A  B"})
+    assert r.status_code == 302
+    assert dav_for(app).get_collection(coll.id) is None
+
+
+def test_wrong_confirmation_deletes_nothing(app):
+    c = signed_in(app)
+    coll = renamed_calendar(app, c, "A  B")
+    dav_for(app).put_item(coll, "e1.ics", EVENT)
+
+    for typed in ("AB", "a b", ""):
+        r = c.post(f"/settings/collections/{coll.id}/delete",
+                   data={"csrf": "tok", "confirm_name": typed}, follow_redirects=True)
+        assert b"nothing was deleted" in r.data
+    assert "SUMMARY:Dentist" in dav_for(app).get_item(coll, "e1.ics")
 
 
 def test_radicale_requests_ignore_proxy_settings(app, monkeypatch):

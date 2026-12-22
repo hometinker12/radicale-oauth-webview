@@ -171,10 +171,11 @@ class DavClient:
             cid = _segment(href)
             name_el = props.get(_q("displayname"))
             color_el = props.get(_q("calendar-color", ICAL))
+            name = (name_el.text or "").strip() if name_el is not None else ""
             result.append(Collection(
                 id=cid,
                 href=href if href.endswith("/") else href + "/",
-                name=(name_el.text or "").strip() if name_el is not None and name_el.text else cid,
+                name=name or cid,
                 color=clean_color(color_el.text if color_el is not None else None),
                 events=is_cal and "VEVENT" in comps,
                 tasks=is_cal and "VTODO" in comps,

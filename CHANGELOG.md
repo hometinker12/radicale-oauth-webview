@@ -28,6 +28,9 @@ All notable changes to this project are documented here. The format follows
   app, the plugin or the CLI opens it. Nothing to do on upgrade.
 
 ### Fixed
+- A collection whose name has repeated spaces or line breaks, or only whitespace, can be
+  deleted by typing the name the confirmation page shows. A whitespace-only name is now
+  shown as the collection id.
 - A recurring task shows its earliest occurrence that isn't completed or cancelled, with
   that occurrence's due date and title. Before, changed occurrences were ignored, so a
   finished first occurrence stayed listed as overdue. A series with every occurrence
