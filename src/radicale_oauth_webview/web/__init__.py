@@ -529,13 +529,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         zone = tz()
         now = datetime.now(zone)
         client = dav()
-        lists = []
+        fetched = [(c, client.todos(c)) for c in client.list_collections() if c.tasks]
+        deadline = calview.page_deadline()  # after fetching, as for events
         skipped = calview.Skipped()
-        for c in client.list_collections():
-            if c.tasks:
-                items = calview.parse_tasks(client.todos(c), zone, now, skipped)
-                lists.append((c, [t for t in items if not t.completed],
-                              [t for t in items if t.completed]))
+        lists = []
+        for c, todos in fetched:
+            items = calview.parse_tasks(todos, zone, now, deadline, skipped)
+            lists.append((c, [t for t in items if not t.completed],
+                          [t for t in items if t.completed]))
         return render_template("tasks.html", nav="tasks", lists=lists, skipped=skipped)
 
     # -- settings -------------------------------------------------------------------

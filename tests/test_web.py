@@ -1793,6 +1793,38 @@ def test_tasks_view(app):
     assert b"Buy milk" in body and b"1 open" in body
 
 
+def test_tasks_page_shows_the_next_open_occurrence(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    lst = client.list_collections()[0]
+    head = "BEGIN:VTODO\r\nUID:w\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Water plants\r\n"
+    client.put_item(lst, "w.ics", (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\n"
+        + head + "DTSTART;VALUE=DATE:20990105\r\nDUE;VALUE=DATE:20990105\r\n"
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VTODO\r\n"
+        + head + "RECURRENCE-ID;VALUE=DATE:20990105\r\nSTATUS:COMPLETED\r\nEND:VTODO\r\n"
+        "END:VCALENDAR\r\n"))
+    slow_todos = DavClient.todos
+
+    def slow_fetch(self, *args):
+        time.sleep(1.5)  # Radicale's time doesn't count against the page
+        return slow_todos(self, *args)
+
+    with monkeypatch.context() as m:
+        m.setattr(DavClient, "todos", slow_fetch)
+        m.setattr(calview, "PAGE_SECONDS", 1)
+        body = c.get("/tasks").get_data(as_text=True)
+    assert "Jan 12, 2099" in body and "Jan 5, 2099" not in body
+    assert "1 open" in body and "couldn't be shown" not in body
+
+    # Out of time, the series is listed with its own dates, and the page says so.
+    monkeypatch.setattr(calview, "page_deadline", lambda: time.monotonic() - 1)
+    body = c.get("/tasks").get_data(as_text=True)
+    assert "Jan 5, 2099" in body and "1 open" in body
+    assert "1 item couldn't be shown." in body
+
+
 def test_tasks_view_skips_task_due_beyond_year_9999_locally(app):
     c = signed_in(app)
     assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Asia/Tokyo",

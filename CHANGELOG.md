@@ -18,6 +18,14 @@ All notable changes to this project are documented here. The format follows
   are written against. The published web image already uses 2.9.0.post0.
 
 ### Fixed
+- A recurring task shows its earliest occurrence that isn't completed or cancelled, with
+  that occurrence's due date and title. Before, changed occurrences were ignored, so a
+  finished first occurrence stayed listed as overdue. A series with every occurrence
+  completed is listed once as completed, and one with every occurrence cancelled isn't
+  listed. If the next open occurrence can't be worked out (a recurrence limit, the page
+  time limit, a DUE that is before its DTSTART or a different kind of value, or none
+  within about five years of a series that goes on), the task is shown with the series'
+  own dates and counted in the page's notice.
 - The month, agenda and tasks pages say when events or tasks couldn't be shown (unreadable
   items, recurrence limits, the page time limit, or too many events for one view). Before,
   they were only logged.

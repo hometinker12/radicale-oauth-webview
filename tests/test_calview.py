@@ -423,11 +423,11 @@ def test_skipped_counts_tasks_left_out():
 
     def count(items):
         skipped = calview.Skipped()
-        calview.parse_tasks(items, TZ_TOKYO, NOW, skipped)
+        calview.parse_tasks(items, TZ_TOKYO, NOW, skipped=skipped)
         return skipped.items
 
-    # CANCELLED tasks are left out on purpose. Changed occurrences aren't
-    # shown yet, and aren't counted as unreadable.
+    # CANCELLED tasks are left out on purpose. A changed occurrence without
+    # its series isn't shown, and isn't counted as unreadable.
     not_counted = [("c.ics", todo("c", "STATUS:CANCELLED")),
                    ("r.ics", todo("r", "RECURRENCE-ID:20261102T090000Z"))]
     assert count(not_counted + [("ok.ics", todo("ok", "DUE;VALUE=DATE:20261205"))]) == 0
@@ -899,6 +899,12 @@ def test_task_log_escapes_the_item_name(extra, expected, caplog):
     _assert_escaped(_messages(caplog), expected)
 
 
+def test_recurring_task_log_escapes_the_item_name(caplog):
+    endless = _todo("RRULE:FREQ=WEEKLY")  # no DTSTART or DUE to repeat from
+    [_] = calview.parse_tasks([("t\nFAKE\x1b.ics", endless)], TZ_TOKYO, NOW)
+    _assert_escaped(_messages(caplog), "occurrences of the task in t\\x0aFAKE\\x1b.ics: no DTSTART")
+
+
 def test_log_line_escapes_controls_in_an_unparsable_content_line(caplog):
     assert calview._parse("BEGIN:VCALENDAR\r\nnot a line\x1b[2J\x85\r\nEND:VCALENDAR\r\n") is None
     text = _messages(caplog)
@@ -925,3 +931,301 @@ def test_pyproject_limits_dateutil_to_2x():
     assert not allowed.contains("3.0.1")
     assert not allowed.contains("4.0.0")
     assert not allowed.contains("99")
+
+
+# -- recurring tasks --------------------------------------------------------------
+
+TASK_NOW = datetime(2026, 11, 27, 12, 0, tzinfo=NY)
+
+
+def vtodo(*lines):
+    return "\n".join(["BEGIN:VTODO", "UID:w", "DTSTAMP:20260101T000000Z", *lines, "END:VTODO"])
+
+
+def changed(rid, *lines):
+    """A changed occurrence of the series: its RECURRENCE-ID, then what it sets."""
+    return vtodo(f"RECURRENCE-ID{rid}", *lines)
+
+
+def recurring(*todos, deadline=None, now=TASK_NOW):
+    """The rows and the skipped count for one item holding these VTODOs."""
+    skipped = calview.Skipped()
+    rows = calview.parse_tasks([("w.ics", ics(*todos))], NY, now, deadline, skipped)
+    return rows, skipped.items
+
+
+# Four Mondays in November 2026; the Tuesday after each is the due day.
+FOUR_WEEKS = vtodo("SUMMARY:W", "DTSTART:20261102T090000Z", "DUE:20261103T170000Z",
+                   "RRULE:FREQ=WEEKLY;COUNT=4")
+
+
+def done(day, *lines):
+    return changed(f":202611{day:02}T090000Z", "STATUS:COMPLETED", *lines)
+
+
+def due_utc(month, day, hour=17):
+    return datetime(2026, month, day, hour, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("first", [
+    done(2),  # only the status
+    done(2, "SUMMARY:W", "DTSTART:20261102T090000Z", "DUE:20261103T170000Z"),  # a full copy
+    changed(":20261102T090000Z", "STATUS:CANCELLED"),
+])
+def test_recurring_task_shows_the_next_open_occurrence(first):
+    [t], skipped = recurring(FOUR_WEEKS, first)
+    assert (t.summary, t.due, t.completed, t.overdue) == ("W", due_utc(11, 10), False, True)
+    assert skipped == 0
+
+
+def test_recurring_task_skips_every_completed_occurrence():
+    [t], _ = recurring(FOUR_WEEKS, done(2), done(9))
+    assert (t.due, t.completed) == (due_utc(11, 17), False)
+
+
+def test_recurring_task_with_every_occurrence_completed_is_completed():
+    [t], skipped = recurring(FOUR_WEEKS, *[
+        changed(f":202611{day:02}T090000Z", f"COMPLETED:202611{day:02}T100000Z")
+        for day in (2, 9, 16, 23)])
+    assert (t.summary, t.due, t.completed, t.overdue) == ("W", due_utc(11, 24), True, False)
+    assert t.completed_at == due_utc(11, 23, 10) and skipped == 0
+
+
+def test_recurring_task_with_every_occurrence_cancelled_is_left_out():
+    cancelled = [changed(f":202611{day:02}T090000Z", "STATUS:CANCELLED")
+                 for day in (2, 9, 16, 23)]
+    assert recurring(FOUR_WEEKS, *cancelled) == ([], 0)
+
+
+def test_completed_master_completes_the_series():
+    [t], _ = recurring(vtodo("SUMMARY:W", "STATUS:COMPLETED", "DTSTART:20261102T090000Z",
+                             "DUE:20261103T170000Z", "RRULE:FREQ=WEEKLY;COUNT=4"))
+    assert (t.due, t.completed) == (due_utc(11, 3), True)
+
+
+@pytest.mark.parametrize("dates, rid, due", [
+    (("DTSTART;VALUE=DATE:20261102", "DUE;VALUE=DATE:20261102"),
+     ";VALUE=DATE:20261102", date(2026, 11, 9)),
+    (("DUE:20261102T170000Z",), ":20261102T170000Z", due_utc(11, 9)),  # no DTSTART
+])
+def test_recurring_task_all_day_or_with_due_only(dates, rid, due):
+    [t], skipped = recurring(vtodo(*dates, "RRULE:FREQ=WEEKLY;COUNT=4"),
+                             changed(rid, "STATUS:COMPLETED"))
+    assert (t.due, t.completed, skipped) == (due, False, 0)
+    assert isinstance(t.due, datetime) == isinstance(due, datetime)
+
+
+def test_recurring_task_without_due_gets_none():
+    [t], skipped = recurring(vtodo("DTSTART:20261102T090000Z", "RRULE:FREQ=WEEKLY"))
+    assert (t.due, t.completed, skipped) == (None, False, 0)
+
+
+def test_recurring_task_whose_master_dates_were_moved_forward():
+    [t], _ = recurring(vtodo("DTSTART:20261130T090000Z", "DUE:20261201T170000Z",
+                             "RRULE:FREQ=WEEKLY"))
+    assert (t.due, t.overdue) == (due_utc(12, 1), False)
+
+
+def test_old_daily_task_shows_its_first_open_occurrence():
+    [t], skipped = recurring(vtodo("DTSTART;VALUE=DATE:20100101", "DUE;VALUE=DATE:20100101",
+                                   "RRULE:FREQ=DAILY"))
+    assert (t.due, skipped) == (date(2010, 1, 1), 0)
+
+
+def test_recurring_task_with_many_completed_occurrences():
+    start = date(2025, 11, 1)
+    completed = [changed(f";VALUE=DATE:{start + timedelta(days=n):%Y%m%d}", "STATUS:COMPLETED")
+                 for n in range(390)]
+    [t], skipped = recurring(vtodo("DTSTART;VALUE=DATE:20251101", "DUE;VALUE=DATE:20251101",
+                                   "RRULE:FREQ=DAILY"), *completed)
+    assert (t.due, t.completed, skipped) == (start + timedelta(days=390), False, 0)
+
+
+# Daily since 2025: without stopping after the change, the search for an open
+# occurrence would go over MAX_OCCURRENCES.
+DAILY_2025 = vtodo("SUMMARY:W", "DESCRIPTION:d", "PRIORITY:2", "DTSTART;VALUE=DATE:20250101",
+                   "DUE;VALUE=DATE:20250101", "RRULE:FREQ=DAILY")
+
+
+def test_recurring_task_completed_from_one_occurrence_on():
+    [t], skipped = recurring(
+        DAILY_2025, changed(";RANGE=THISANDFUTURE;VALUE=DATE:20250101", "STATUS:COMPLETED"))
+    assert (t.summary, t.description, t.priority) == ("W", "d", 2)
+    assert (t.completed, skipped) == (True, 0)
+
+
+def test_recurring_task_cancelled_from_one_occurrence_on():
+    assert recurring(DAILY_2025, changed(";RANGE=THISANDFUTURE;VALUE=DATE:20250101",
+                                         "STATUS:CANCELLED")) == ([], 0)
+
+
+def test_recurring_task_changed_from_one_occurrence_on():
+    [t], _ = recurring(FOUR_WEEKS, done(2), changed(
+        ";RANGE=THISANDFUTURE:20261109T090000Z", "SUMMARY:T", "DTSTART:20261110T090000Z",
+        "DUE:20261112T170000Z"))
+    assert (t.summary, t.due, t.completed) == ("T", due_utc(11, 12), False)
+
+
+@pytest.mark.parametrize("start, due, expected", [
+    ("20261001T090000Z", "20261002T170000Z", due_utc(10, 2)),  # to before the series
+    ("20400101T090000Z", "20400102T170000Z",  # to past the searched years
+     datetime(2040, 1, 2, 17, tzinfo=timezone.utc)),
+])
+def test_recurring_task_finds_a_moved_occurrence(start, due, expected):
+    [t], skipped = recurring(
+        vtodo("DTSTART:20261102T090000Z", "DUE:20261103T170000Z", "RRULE:FREQ=WEEKLY;COUNT=2"),
+        done(2), changed(":20261109T090000Z", f"DTSTART:{start}", f"DUE:{due}"))
+    assert (t.due, t.completed, skipped) == (expected, False, 0)
+
+
+# The next occurrence is in 2035 or 2040, past the searched years: the series
+# isn't completed, so its own data is shown and the row counted.
+@pytest.mark.parametrize("repeat", [
+    "RRULE:FREQ=YEARLY;INTERVAL=10",
+    "RRULE:FREQ=YEARLY;INTERVAL=10;COUNT=3",
+    "RRULE:FREQ=YEARLY;INTERVAL=10;UNTIL=20500101",
+    "RDATE;VALUE=DATE:20400101",
+    "RDATE;VALUE=PERIOD:20400101T000000Z/20400102T000000Z",
+])
+def test_recurring_task_open_only_past_the_searched_years(repeat, caplog):
+    [t], skipped = recurring(
+        vtodo("DTSTART;VALUE=DATE:20250101", "DUE;VALUE=DATE:20250102", repeat),
+        changed(";VALUE=DATE:20250101", "STATUS:COMPLETED"))
+    assert (t.due, t.completed, skipped) == (date(2025, 1, 2), False, 1)
+    assert "no open occurrence in the searched years" in caplog.text
+
+
+@pytest.mark.parametrize("repeat", [
+    "RRULE:FREQ=WEEKLY;UNTIL=20261109T090000Z",
+    "RDATE:20261109T090000Z",
+])
+def test_recurring_task_that_has_ended_is_completed(repeat):
+    [t], skipped = recurring(vtodo("DTSTART:20261102T090000Z", repeat), done(2), done(9))
+    assert (t.completed, skipped) == (True, 0)
+
+
+@pytest.mark.parametrize("dates, repeat, reason", [
+    (("DTSTART:20261102T090000Z", "DUE:20261103T170000Z"), "RRULE:FREQ=MINUTELY",
+     f"more than {calview.MAX_OCCURRENCES} occurrences"),
+    (("DTSTART:20261102T090000Z", "DUE:20261103T170000Z"),
+     "RRULE:FREQ=DAILY;BYHOUR=" + ",".join(map(str, range(24)))
+     + ";BYMINUTE=" + ",".join(map(str, range(60)))
+     + ";BYSECOND=" + ",".join(map(str, range(60))), "recurrence rules have too many times of day"),
+    ((), "RRULE:FREQ=WEEKLY", "no DTSTART or DUE to repeat from"),
+])
+def test_recurring_task_that_cannot_be_expanded_is_kept(dates, repeat, reason, caplog):
+    [t], skipped = recurring(vtodo("SUMMARY:W", *dates, repeat), done(2))
+    assert (t.summary, t.completed, skipped) == ("W", False, 1)
+    assert t.due == (due_utc(11, 3) if dates else None)
+    assert f"can't work out the occurrences of the task in w.ics: {reason}" in caplog.text
+
+
+# recurring_ical_events would show a DUE other than the one written, so the
+# series' own is shown and the row counted.
+@pytest.mark.parametrize("dates, due", [
+    (("DTSTART:20261130T090000Z", "DUE;VALUE=DATE:20261201"), date(2026, 12, 1)),
+    (("DTSTART;VALUE=DATE:20261201", "DUE:20261202T170000Z"), due_utc(12, 2)),
+    (("DTSTART:20261130T090000Z", "DUE:20261201T020000"), datetime(2026, 12, 1, 2, tzinfo=NY)),
+    (("DTSTART;VALUE=DATE:20261202", "DUE;VALUE=DATE:20261201"), date(2026, 12, 1)),
+    (("DTSTART:20261202T090000Z", "DUE:20261201T170000Z"), due_utc(12, 1)),
+])
+def test_recurring_task_with_dates_that_do_not_fit_is_kept(dates, due, caplog):
+    [t], skipped = recurring(vtodo(*dates, "RRULE:FREQ=WEEKLY"))
+    assert (t.due, t.completed, skipped) == (due, False, 1)
+    assert isinstance(t.due, datetime) == isinstance(due, datetime)
+    assert "DUE is before DTSTART or a different kind of value" in caplog.text
+
+
+def test_recurring_task_with_a_changed_occurrence_due_before_its_start_is_kept():
+    [t], skipped = recurring(FOUR_WEEKS, done(2), changed(
+        ":20261109T090000Z", "DTSTART:20261110T090000Z", "DUE:20261105T170000Z"))
+    assert (t.due, t.completed, skipped) == (due_utc(11, 3), False, 1)
+
+
+def test_recurring_task_changed_occurrence_with_only_a_duration():
+    third = changed(":20261116T090000Z", "SUMMARY:third", "DURATION:P1D")
+    [t], skipped = recurring(FOUR_WEEKS, third)
+    assert (t.summary, t.due, skipped) == ("W", due_utc(11, 3), 0)
+    # once it is the next open one, it has no DUE, like any task with a DURATION
+    [t], skipped = recurring(FOUR_WEEKS, done(2), done(9), third)
+    assert (t.summary, t.due, skipped) == ("third", None, 0)
+
+
+def test_yearly_task_on_29_february_shows_the_next_one():
+    [t], skipped = recurring(
+        vtodo("DTSTART;VALUE=DATE:20240229", "DUE;VALUE=DATE:20240229", "RRULE:FREQ=YEARLY"),
+        changed(";VALUE=DATE:20240229", "STATUS:COMPLETED"),
+        now=datetime(2024, 3, 1, tzinfo=NY))  # almost four years before it
+    assert (t.due, t.completed, skipped) == (date(2028, 2, 29), False, 0)
+
+
+def test_recurring_task_started_long_ago_is_searched_past_now():
+    # removed by EXDATE: no changed occurrence's date reaches past the old ones
+    removed = ",".join(f"{year}0301" for year in range(2010, 2027))
+    [t], skipped = recurring(vtodo("DTSTART;VALUE=DATE:20100301", "DUE;VALUE=DATE:20100301",
+                                   "RRULE:FREQ=YEARLY", f"EXDATE;VALUE=DATE:{removed}"))
+    assert (t.due, t.completed, skipped) == (date(2027, 3, 1), False, 0)
+
+
+def test_recurring_task_starting_years_from_now():
+    [t], skipped = recurring(vtodo("DTSTART;VALUE=DATE:20400101", "DUE;VALUE=DATE:20400101",
+                                   "RRULE:FREQ=WEEKLY"))
+    assert (t.due, t.completed, skipped) == (date(2040, 1, 1), False, 0)
+
+
+def test_two_recurring_tasks_in_one_item_keep_to_their_own_occurrences():
+    # "b" is completed from its first occurrence on, long before "w" starts
+    other = [vtodo(*lines).replace("UID:w", "UID:b") for lines in (
+        ("SUMMARY:B", "DTSTART:20261001T090000Z", "DUE:20261001T170000Z", "RRULE:FREQ=DAILY"),
+        ("RECURRENCE-ID;RANGE=THISANDFUTURE:20261001T090000Z", "STATUS:COMPLETED"))]
+    rows, skipped = recurring(FOUR_WEEKS, done(2), *other)
+    assert {t.summary: (t.completed, t.due.month) for t in rows} == {
+        "W": (False, 11), "B": (True, 10)}
+    assert next(t.due for t in rows if t.summary == "W") == due_utc(11, 10)
+    assert skipped == 0
+
+
+# An open occurrence moved to after the change that completes the rest.
+@pytest.mark.parametrize("name", ["DTSTART", "DUE"])
+def test_recurring_task_moved_past_the_change_that_completes_it(name):
+    [t], skipped = recurring(
+        vtodo("SUMMARY:W", f"{name}:20261102T170000Z", "RRULE:FREQ=DAILY"),
+        changed(":20261102T170000Z", "SUMMARY:moved", f"{name}:20261201T170000Z"),
+        changed(";RANGE=THISANDFUTURE:20261103T170000Z", "STATUS:COMPLETED"))
+    assert (t.summary, t.completed, skipped) == ("moved", False, 0)
+
+
+def test_recurring_task_with_due_only_keeps_it_on_a_changed_occurrence():
+    [t], skipped = recurring(vtodo("DUE:20261102T170000Z", "RRULE:FREQ=WEEKLY;COUNT=2"),
+                             changed(":20261102T170000Z", "SUMMARY:first"))
+    assert (t.summary, t.due, skipped) == ("first", due_utc(11, 2), 0)
+
+
+def test_many_changed_occurrences_stop_at_the_time_limit(monkeypatch, caplog):
+    # each time converted takes a second of a fake clock, as if it were in a
+    # slow VTIMEZONE of the item's own
+    clock = [0.0]
+    original = calview._local
+
+    def slow_local(value, tz):
+        clock[0] += 1
+        return original(value, tz)
+
+    monkeypatch.setattr(calview, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(calview, "_local", slow_local)
+    monkeypatch.setattr(calview, "ITEM_SECONDS", 10)
+    completed = [changed(f":{datetime(2026, 1, 1, 9) + timedelta(days=n):%Y%m%dT%H%M%S}Z",
+                         "STATUS:COMPLETED") for n in range(200)]
+    [t], skipped = recurring(vtodo("SUMMARY:W", "DTSTART:20260101T090000Z",
+                                   "DUE:20260101T170000Z", "RRULE:FREQ=DAILY"), *completed)
+    assert (t.summary, t.due, skipped) == (
+        "W", datetime(2026, 1, 1, 17, tzinfo=timezone.utc), 1)
+    assert "recurrence took too long to expand" in caplog.text
+    assert clock[0] < 20  # not one conversion for each changed occurrence
+
+
+def test_passed_page_deadline_keeps_tasks_as_their_series_has_them():
+    plain = "BEGIN:VTODO\nUID:p\nDTSTAMP:20260101T000000Z\nSUMMARY:P\nEND:VTODO"
+    rows, skipped = recurring(FOUR_WEEKS, done(2), plain, deadline=time.monotonic() - 1)
+    assert [(t.summary, t.due) for t in rows] == [("W", due_utc(11, 3)), ("P", None)]
+    assert skipped == 1

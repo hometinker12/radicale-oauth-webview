@@ -24,7 +24,8 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 ## Features
 
 - **Web calendar**: month and agenda views, event details, recurring events and
-  timezones handled, color per calendar, task lists with due dates and overdue flags.
+  timezones handled, color per calendar, task lists with due dates and overdue flags
+  (a recurring task shows its next open occurrence).
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
   create and revoke app passwords with "last synced" times; timezone, week start, 12/24-hour clock.

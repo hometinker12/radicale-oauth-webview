@@ -25,7 +25,7 @@ When = Union[date, datetime]
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 MAX_SPAN_DAYS = 366
 
-# Limits on expanding events into occurrences, so that one hostile item (say
+# Limits on expanding events and tasks, so that one hostile item (say
 # RRULE:FREQ=SECONDLY) can't tie up a worker. The time limits leave room: on a
 # desktop, with an IANA time zone such as Europe/Berlin, a daily event since
 # 1900 takes about 0.2 s and an hourly one since 2000 about 1 s, and a page of
@@ -62,7 +62,7 @@ _limit = dateutil.rrule.__dict__.setdefault("_radicale_oauth_webview_limit", thr
 
 
 def page_deadline() -> float:
-    """The deadline to pass to every expand_events call for one page."""
+    """The deadline to pass to every expand_events or parse_tasks call for one page."""
     return monotonic() + PAGE_SECONDS
 
 
@@ -119,13 +119,13 @@ def _guard_rrule() -> None:
     Building rules is not checked: an item may have up to 20,000 RRULE lines
     (_check_rule_times), which takes about a second to build on a desktop.
 
-    Outside expand_events no deadline is set and nothing changes. The
+    Outside _item_deadline() no deadline is set and nothing changes. The
     wrappers are installed once per process; if this module is reloaded they
     keep raising the first copy's ExpansionLimit and reading its limits. Import
     fails if dateutil no longer has _iterinfo and its dayset methods,
     rrulebase.__init__ and between, or rruleset._iter; the rule
     attributes _dates_per_period reads are looked up per item, so if those
-    change, every item with an RRULE is skipped with a warning.
+    change, every item with an RRULE fails to expand, with a warning.
     """
     info = dateutil.rrule._iterinfo
     if getattr(info.ddayset, "_deadline_guard", False):
@@ -300,7 +300,7 @@ def _check_rule_times(cal: icalendar.Calendar) -> None:
     needed. (recurring_ical_events ignores EXRULE.) Reads the parsed rules, so
     folding and parameters are read the way icalendar reads them."""
     total = 0
-    for comp in cal.walk("VEVENT"):
+    for comp in cal.walk("VEVENT") + cal.walk("VTODO"):
         rules = comp.get("RRULE") or []
         for rule in rules if isinstance(rules, list) else [rules]:
             times = 1
@@ -312,11 +312,11 @@ def _check_rule_times(cal: icalendar.Calendar) -> None:
 
 
 def _occurrences(cal: icalendar.Calendar, range_start: datetime,
-                 range_end: datetime) -> list:
+                 range_end: datetime, component: str = "VEVENT") -> list:
     """recurring_ical_events' between(), built one occurrence at a time so the
     limits stop it early."""
     _check_rule_times(cal)
-    query = recurring_ical_events.of(cal)
+    query = recurring_ical_events.of(cal, components=(component,))
     comps: list = []
     for series in query.series:
         for occurrence in series.between(range_start, range_end):
@@ -676,8 +676,183 @@ def _task_when(comp, name: str) -> Optional[When]:
     return value
 
 
+# A recurring task is searched from its start in windows that double from
+# TASK_FIRST_WINDOW, up to TASK_SEARCH_AHEAD past now (or past a later start):
+# long enough for the next 29 February of a yearly task.
+TASK_FIRST_WINDOW = timedelta(days=31)
+TASK_SEARCH_AHEAD = timedelta(days=5 * 366)
+# Set on a VTODO without DUE: expansion gives every occurrence one.
+_NO_DUE = "X-ROWV-NO-DUE"
+
+
+def _done(comp) -> bool:
+    return _text(comp, "STATUS").upper() == "COMPLETED" or comp.get("COMPLETED") is not None
+
+
+def _cancelled(comp) -> bool:
+    return _text(comp, "STATUS").upper() == "CANCELLED"
+
+
+def _as_datetime(value: When, tz: tzinfo) -> datetime:
+    # a time in an item's own VTIMEZONE is slow to convert, and an item can
+    # have any number of changed occurrences
+    _check_deadline()
+    if isinstance(value, datetime):
+        return _local(value, tz)
+    return datetime.combine(value, time(), tz)
+
+
+def _check_dates(comp, tz: tzinfo) -> None:
+    """ValueError for a DTSTART and DUE that recurring_ical_events would
+    rewrite: it swaps a DUE before the DTSTART, turns a date next to a
+    date-time into midnight UTC, and gives a floating time the other's zone.
+    RFC 5545 allows none of these."""
+    start = getattr(comp.get("DTSTART"), "dt", None)
+    due = getattr(comp.get("DUE"), "dt", None)
+    if not isinstance(start, date) or not isinstance(due, date):
+        return
+    timed = isinstance(start, datetime)
+    if (timed != isinstance(due, datetime)
+            or (timed and (start.tzinfo is None) != (due.tzinfo is None))
+            or _as_datetime(due, tz) < _as_datetime(start, tz)):
+        raise ValueError("DUE is before DTSTART or a different kind of value")
+
+
+def _complete_override(override, master) -> None:
+    """Give a changed occurrence that has no DTSTART or DUE, such as one that
+    only sets STATUS, the dates of the occurrence it changes (only its start if
+    it has its own DURATION). recurring_ical_events would otherwise take it to
+    span 1970 to 2038."""
+    if "DTSTART" in override or "DUE" in override:
+        return
+    rid = override["RECURRENCE-ID"].dt
+    if "DTSTART" not in master:
+        override.add("DUE", rid)
+    else:
+        override.add("DTSTART", rid)
+        if "DUE" in master and "DURATION" not in override:
+            override.add("DUE", rid + (master["DUE"].dt - master["DTSTART"].dt))
+    for name in ("SUMMARY", "DESCRIPTION", "PRIORITY"):
+        if name in master and name not in override:
+            override[name] = master[name]
+
+
+def _goes_on(master, anchor: datetime, last: datetime, tz: tzinfo) -> bool:
+    """Whether an RDATE or RRULE of ``master`` has a date after ``last``. An
+    UNTIL after ``last`` counts as one."""
+    rdates = master.get("RDATE") or []
+    for prop in rdates if isinstance(rdates, list) else [rdates]:
+        for entry in prop.dts:
+            value = entry.dt[0] if isinstance(entry.dt, tuple) else entry.dt  # a period
+            if _as_datetime(value, tz) > last:
+                return True
+    rules = master.get("RRULE") or []
+    for rule in rules if isinstance(rules, list) else [rules]:
+        if rule.get("UNTIL"):
+            if _as_datetime(rule["UNTIL"][0], tz) > last:
+                return True
+        elif not rule.get("COUNT"):
+            return True
+        elif dateutil.rrule.rrulestr(rule.to_ical().decode(), dtstart=anchor).after(last):
+            return True
+    return False
+
+
+def _series_state(cal: icalendar.Calendar, master, tz: tzinfo, now: datetime):
+    """The occurrence that stands for the recurring task ``master``: the earliest
+    that is neither completed nor cancelled, else the latest completed one, else
+    None (all cancelled or removed). Raises ExpansionLimit if none is open in
+    the searched years although the series goes on after them, and ValueError
+    for dates that can't be expanded as written."""
+    _check_deadline()
+    start = master.get("DTSTART", master.get("DUE"))
+    if start is None:
+        raise ValueError("no DTSTART or DUE to repeat from")
+    anchor = _as_datetime(start.dt, tz)
+    uid = str(master.get("UID", ""))
+    comps = [c for c in cal.walk("VTODO") if str(c.get("UID", "")) == uid]
+    overrides = [c for c in comps if c.get("RECURRENCE-ID") is not None]
+    for comp in comps:
+        _check_dates(comp, tz)
+    for comp in overrides:
+        _complete_override(comp, master)
+    for comp in comps:
+        comp.pop(_NO_DUE, None)
+        if "DUE" not in comp:
+            comp[_NO_DUE] = "1"
+    # Expand this series only: another one's changes haven't been completed.
+    series = cal.copy()  # keeps the calendar's own properties
+    series.subcomponents = comps
+
+    def when(comp) -> datetime:
+        return _as_datetime(comp.get("DTSTART", comp.get("DUE")).dt, tz)
+
+    first = min(anchor, datetime(1900, 1, 1, tzinfo=tz)) - timedelta(days=1)
+    # Also past every changed occurrence, however far it was moved.
+    last = max([anchor, now] + [when(c) for c in overrides
+                                if "DTSTART" in c or "DUE" in c]) + TASK_SEARCH_AHEAD
+    # Once the latest RANGE=THISANDFUTURE change is completed or cancelled, so is
+    # every later occurrence without its own change: stop after the last change.
+    ended = False
+    future = [c for c in overrides if _this_and_future(c)]
+    if future:
+        latest = max(future, key=lambda c: _as_datetime(c["RECURRENCE-ID"].dt, tz))
+        ended = _done(latest) or _cancelled(latest)
+        if ended:
+            changed = [_as_datetime(c[name].dt, tz) for c in overrides
+                       for name in ("RECURRENCE-ID", "DTSTART", "DUE") if name in c]
+            last = min(last, max(changed) + timedelta(days=1))
+    window = TASK_FIRST_WINDOW
+    while True:
+        end = last if last - anchor <= window else anchor + window
+        found = [c for c in _occurrences(series, first, end, "VTODO") if not _cancelled(c)]
+        still_open = [c for c in found if not _done(c)]
+        if still_open or end == last:
+            break
+        window *= 2
+    if not still_open and not ended and _goes_on(master, anchor, last, tz):
+        raise ExpansionLimit("no open occurrence in the searched years")
+    chosen = (min(still_open, key=when) if still_open
+              else max(found, key=when, default=None))
+    if chosen is not None and _NO_DUE in chosen:
+        chosen.pop("DUE", None)
+    return chosen
+
+
+def _task(comp, tz: tzinfo, now: datetime) -> Task:
+    """The row for one VTODO. ValueError or OverflowError for a DUE or
+    COMPLETED that can't be shown."""
+    due = _task_when(comp, "DUE")
+    completed_at = _task_when(comp, "COMPLETED")
+    completed = _done(comp)
+    # a time near year 1 or 9999 can't be shown in every time zone
+    due = _local(due, tz) if due is not None else None
+    completed_at = _local(completed_at, tz) if completed_at is not None else None
+    if due is None:
+        overdue = False
+    elif isinstance(due, datetime):
+        overdue = due < now
+    else:
+        overdue = due < now.date()
+    try:
+        priority = int(comp.get("PRIORITY", 0))
+    except (TypeError, ValueError):
+        priority = 0
+    return Task(summary=_text(comp, "SUMMARY", "(no title)"), due=due, completed=completed,
+                completed_at=completed_at, priority=priority,
+                description=_text(comp, "DESCRIPTION"), overdue=overdue and not completed)
+
+
 def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
+                deadline: Optional[float] = None,
                 skipped: Optional[Skipped] = None) -> list[Task]:
+    """One row per task; a recurring task shows one of its occurrences.
+
+    Pass the same page_deadline() to every call for a page. A series whose
+    occurrences can't be worked out, because of a limit above or anything else,
+    is shown with the series' own data and counted in skipped.items, as is
+    every task that is left out as unreadable.
+    """
     if skipped is None:
         skipped = Skipped()
     tasks = []
@@ -687,42 +862,31 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
             skipped.items += 1
             continue
         for comp in cal.walk("VTODO"):
-            if comp.get("RECURRENCE-ID") is not None:
-                continue
-            status = _text(comp, "STATUS").upper()
-            if status == "CANCELLED":
+            if comp.get("RECURRENCE-ID") is not None or _cancelled(comp):
                 continue
             try:
-                due = _task_when(comp, "DUE")
-                completed_at = _task_when(comp, "COMPLETED")
+                task = _task(comp, tz, now)
             except ValueError as e:
                 log.warning("skipping task in %s: %s", log_safe(item), _err(e))
                 skipped.items += 1
                 continue
-            completed = status == "COMPLETED" or completed_at is not None
-            try:  # a time near year 1 or 9999 can't be shown in every time zone
-                due = _local(due, tz) if due is not None else None
-                completed_at = _local(completed_at, tz) if completed_at is not None else None
             except OverflowError as e:
                 log.warning("skipping task in %s, date out of range: %s",
                             log_safe(item), _err(e))
                 skipped.items += 1
                 continue
-            if due is None:
-                overdue = False
-            elif isinstance(due, datetime):
-                overdue = due < now
-            else:
-                overdue = due < now.date()
-            try:
-                priority = int(comp.get("PRIORITY", 0))
-            except (TypeError, ValueError):
-                priority = 0
-            tasks.append(Task(
-                summary=_text(comp, "SUMMARY", "(no title)"), due=due, completed=completed,
-                completed_at=completed_at,
-                priority=priority, description=_text(comp, "DESCRIPTION"),
-                overdue=overdue and not completed))
+            # A completed series is completed, whatever its occurrences say.
+            if not task.completed and (comp.get("RRULE") or comp.get("RDATE")):
+                try:
+                    with _item_deadline(deadline):
+                        shown = _series_state(cal, comp, tz, now)
+                    task = None if shown is None else _task(shown, tz, now)
+                except Exception as e:  # keep the row, as the series itself has it
+                    log.warning("can't work out the occurrences of the task in %s: %s",
+                                log_safe(item), _err(e))
+                    skipped.items += 1
+            if task is not None:
+                tasks.append(task)
 
     def key(t: Task):
         due = t.due
