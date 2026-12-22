@@ -44,6 +44,14 @@ MAX_LIST_TEXT = 300            # characters of summary and location kept per eve
 MAX_DAY_ENTRIES = 10_000       # per page; an event shown on three days counts three
 
 
+@dataclass
+class Skipped:
+    """What one page left out, for its notice. Pass the same object to every
+    call for the page."""
+    items: int = 0           # events and tasks that couldn't be shown
+    truncated: bool = False  # MAX_DAY_ENTRIES was reached
+
+
 class ExpansionLimit(Exception):
     """An item, or a page, went over one of the limits above."""
 
@@ -321,32 +329,40 @@ def _occurrences(cal: icalendar.Calendar, range_start: datetime,
 
 def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
                   range_start: datetime, range_end: datetime, tz: tzinfo,
-                  deadline: Optional[float] = None) -> list[Event]:
+                  deadline: Optional[float] = None,
+                  skipped: Optional[Skipped] = None) -> list[Event]:
     """Occurrences in [range_start, range_end).
 
     An item that goes over a limit above is skipped with a warning. Pass the
     same page_deadline() to every call for a page: once it passes, the
-    remaining items of the page are skipped too.
+    remaining items of the page are skipped too. Each skipped item is counted
+    once in skipped.items, however many of its occurrences are missing.
     """
+    if skipped is None:
+        skipped = Skipped()
     events = []
     items = list(items)
     for n, (item, ics) in enumerate(items):
         if deadline is not None and monotonic() > deadline:  # don't even parse the rest
             log.warning("page took too long to expand, skipping %d items from %s",
                         len(items) - n, log_safe(item))
+            skipped.items += len(items) - n
             break
         cal = _parse(ics)
         if cal is None:
+            skipped.items += 1
             continue
         try:
             with _item_deadline(deadline):
                 comps = _occurrences(cal, range_start, range_end)
         except ExpansionLimit as e:
             log.warning("skipping item %s: %s", log_safe(item), _err(e))
+            skipped.items += 1
             continue
         except Exception as e:
             log.warning("skipping item %s, recurrence expansion failed: %s",
                         log_safe(item), _err(e))
+            skipped.items += 1
             continue
         recurring = any(c.get("RRULE") or c.get("RDATE") for c in cal.walk("VEVENT"))
         # Occurrences share their property values: convert each one once, and
@@ -361,9 +377,11 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
                 texts[id(value)] = (value, str(value).strip()[:MAX_LIST_TEXT])
             return texts[id(value)][1]
 
+        unusable = False  # an occurrence without a start
         for comp in comps:
             times = event_times(comp, tz)
             if times is None:
+                unusable = True
                 continue
             start, end, all_day = times
             events.append(Event(
@@ -371,6 +389,7 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
                 all_day=all_day, location=text(comp, "LOCATION"),
                 recurring=bool(recurring), collection=coll, item=item,
                 rid=_rid_text(comp, tz)))
+        skipped.items += unusable
     return events
 
 
@@ -402,10 +421,14 @@ def _first_day(e: Event) -> date:
     return e.start if e.all_day else e.start.date()
 
 
-def _by_day(events: Iterable[Event], first: date, last: date) -> dict[date, list[Event]]:
+def _by_day(events: Iterable[Event], first: date, last: date,
+            skipped: Optional[Skipped] = None) -> dict[date, list[Event]]:
     """Each event under each day in [first, last] it covers, earliest events
     first, and at most MAX_DAY_ENTRIES in all: one event over many days times
-    many occurrences would otherwise make a page of millions of rows."""
+    many occurrences would otherwise make a page of millions of rows. Reaching
+    that sets skipped.truncated."""
+    if skipped is None:
+        skipped = Skipped()
     by_day: dict[date, list[Event]] = {}
     entries = 0
     for e in sorted(events, key=_first_day):
@@ -413,6 +436,7 @@ def _by_day(events: Iterable[Event], first: date, last: date) -> dict[date, list
             if entries == MAX_DAY_ENTRIES:
                 log.warning("page has more than %d event days, leaving out the rest",
                             MAX_DAY_ENTRIES)
+                skipped.truncated = True
                 return by_day
             by_day.setdefault(day, []).append(e)
             entries += 1
@@ -420,14 +444,15 @@ def _by_day(events: Iterable[Event], first: date, last: date) -> dict[date, list
 
 
 def build_month(year: int, month: int, week_start: int, events: Iterable[Event],
-                today: date) -> list[list[Day]]:
+                today: date, skipped: Optional[Skipped] = None) -> list[list[Day]]:
     grid_start, grid_end = month_bounds(year, month, week_start)
     days: dict[date, Day] = {}
     d = grid_start
     while d < grid_end:
         days[d] = Day(d, d.month == month, d == today)
         d += timedelta(days=1)
-    for day, day_events in _by_day(events, grid_start, grid_end - timedelta(days=1)).items():
+    by_day = _by_day(events, grid_start, grid_end - timedelta(days=1), skipped)
+    for day, day_events in by_day.items():
         days[day].events = day_events
     for day in days.values():
         day.events.sort(key=lambda e: e.sort_key)
@@ -435,8 +460,9 @@ def build_month(year: int, month: int, week_start: int, events: Iterable[Event],
     return [ordered[i:i + 7] for i in range(0, len(ordered), 7)]
 
 
-def agenda(events: Iterable[Event], first: date, last: date) -> list[tuple[date, list[Event]]]:
-    by_day = _by_day(events, first, last)
+def agenda(events: Iterable[Event], first: date, last: date,
+           skipped: Optional[Skipped] = None) -> list[tuple[date, list[Event]]]:
+    by_day = _by_day(events, first, last, skipped)
     return [(d, sorted(by_day[d], key=lambda e: e.sort_key)) for d in sorted(by_day)]
 
 
@@ -650,11 +676,15 @@ def _task_when(comp, name: str) -> Optional[When]:
     return value
 
 
-def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> list[Task]:
+def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
+                skipped: Optional[Skipped] = None) -> list[Task]:
+    if skipped is None:
+        skipped = Skipped()
     tasks = []
     for item, ics in items:
         cal = _parse(ics)
         if cal is None:
+            skipped.items += 1
             continue
         for comp in cal.walk("VTODO"):
             if comp.get("RECURRENCE-ID") is not None:
@@ -667,6 +697,7 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
                 completed_at = _task_when(comp, "COMPLETED")
             except ValueError as e:
                 log.warning("skipping task in %s: %s", log_safe(item), _err(e))
+                skipped.items += 1
                 continue
             completed = status == "COMPLETED" or completed_at is not None
             try:  # a time near year 1 or 9999 can't be shown in every time zone
@@ -675,6 +706,7 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime) -> 
             except OverflowError as e:
                 log.warning("skipping task in %s, date out of range: %s",
                             log_safe(item), _err(e))
+                skipped.items += 1
                 continue
             if due is None:
                 overdue = False

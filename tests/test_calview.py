@@ -367,7 +367,12 @@ def test_passed_page_deadline_skips_every_item(caplog, monkeypatch):
     # A second in the past: Windows clocks before Python 3.13 tick every 15 ms.
     passed = time.monotonic() - 1
     bad = ("bad.ics", "not ical")
-    assert calview.expand_events([weekly, GOOD, bad], COLL, start, end, NY, passed) == []
+    skipped = calview.Skipped()
+    assert calview.expand_events([weekly, GOOD, bad], COLL, start, end, NY, passed,
+                                 skipped) == []
+    assert skipped.items == 3
+    calview.expand_events([weekly, GOOD], COLL, start, end, NY, passed, skipped)
+    assert skipped.items == 5  # one object adds up every calendar of a page
     # Skipped before they are even parsed, with one warning.
     assert "page took too long to expand, skipping 3 items from w.ics" in caplog.text
     assert "unparsable" not in caplog.text
@@ -382,11 +387,55 @@ def test_passed_page_deadline_skips_every_item(caplog, monkeypatch):
 
     monkeypatch.setattr(calview, "_item_deadline", first_item_uses_up_the_page)
     soon = time.monotonic() + 1
-    calview.expand_events([SPIN, weekly, GOOD, bad], COLL, start, end, NY, soon)
+    skipped = calview.Skipped()
+    calview.expand_events([SPIN, weekly, GOOD, bad], COLL, start, end, NY, soon, skipped)
     assert len(calls) == 1
+    assert skipped.items == 4  # the one that used up the time, and the three after it
     assert "page took too long to expand, skipping 3 items from w.ics" in caplog.text
     assert len(calview.expand_events([weekly, GOOD], COLL, start, end, NY,
                                      calview.page_deadline())) == 6
+
+
+def test_skipped_counts_each_kind(monkeypatch):
+    start = datetime.combine(date(2026, 11, 1), datetime.min.time(), NY)
+    end = datetime.combine(date(2026, 12, 1), datetime.min.time(), NY)
+    weekly = ("w.ics", ics(vevent("w", "Weekly", "DTSTART:20261102T120000Z", extra="RRULE:FREQ=WEEKLY")))
+    many = ("many.ics", ics(vevent("m", "Many", "DTSTART:20261110T000000Z",
+                                   extra=f"RRULE:FREQ=MINUTELY;COUNT={calview.MAX_OCCURRENCES + 1}")))
+    nostart = ("n.ics", ics("BEGIN:VEVENT\nUID:n\nDTSTAMP:20260101T000000Z\nSUMMARY:N\nEND:VEVENT"))
+
+    def count(items):
+        skipped = calview.Skipped()
+        calview.expand_events(items, COLL, start, end, NY, skipped=skipped)
+        return skipped.items
+
+    assert count([weekly, GOOD]) == 0
+    assert [count([item]) for item in (("bad.ics", "not ical"), many, nostart)] == [1, 1, 1]
+    assert count([("bad.ics", "not ical"), many, weekly, nostart]) == 3
+    # An item whose occurrences have no start counts once, not once for each.
+    monkeypatch.setattr(calview, "event_times", lambda comp, tz: None)
+    assert count([weekly]) == 1
+
+
+def test_skipped_counts_tasks_left_out():
+    def todo(uid, props):
+        return ics(f"BEGIN:VTODO\nUID:{uid}\nDTSTAMP:20260101T000000Z\nSUMMARY:{uid}\n{props}\nEND:VTODO")
+
+    def count(items):
+        skipped = calview.Skipped()
+        calview.parse_tasks(items, TZ_TOKYO, NOW, skipped)
+        return skipped.items
+
+    # CANCELLED tasks are left out on purpose. Changed occurrences aren't
+    # shown yet, and aren't counted as unreadable.
+    not_counted = [("c.ics", todo("c", "STATUS:CANCELLED")),
+                   ("r.ics", todo("r", "RECURRENCE-ID:20261102T090000Z"))]
+    assert count(not_counted + [("ok.ics", todo("ok", "DUE;VALUE=DATE:20261205"))]) == 0
+    broken = [("bad.ics", "not ical"),
+              ("odd.ics", todo("odd", "DUE;VALUE=DURATION:P1D")),
+              ("far.ics", todo("far", "DUE:99991231T230000Z"))]
+    assert [count([item]) for item in broken] == [1, 1, 1]
+    assert count(broken + not_counted) == 3
 
 
 def test_deadline_is_cleared_after_a_skipped_item(monkeypatch):
@@ -409,12 +458,22 @@ def test_day_entries_per_page_are_capped(caplog, monkeypatch):
              for n in (20, 10, 15)]
     monkeypatch.setattr(calview, "MAX_DAY_ENTRIES", 5)
     events = expand(items)
-    rows = calview.agenda(events, date(2026, 11, 1), date(2026, 11, 30))
+    skipped = calview.Skipped()
+    rows = calview.agenda(events, date(2026, 11, 1), date(2026, 11, 30), skipped)
+    assert skipped == calview.Skipped(items=0, truncated=True)
     assert [(d.day, [e.summary for e in es]) for d, es in rows] == [
         (10, ["Trip10"]), (11, ["Trip10"]), (12, ["Trip10"]), (15, ["Trip15"]), (16, ["Trip15"])]
-    weeks = calview.build_month(2026, 11, 6, events, date(2026, 11, 27))
+    skipped = calview.Skipped()
+    weeks = calview.build_month(2026, 11, 6, events, date(2026, 11, 27), skipped)
     assert sum(len(d.events) for w in weeks for d in w) == 5
+    assert skipped.truncated
     assert "page has more than 5 event days" in caplog.text
+    # All 9 entries fit exactly: nothing is left out.
+    monkeypatch.setattr(calview, "MAX_DAY_ENTRIES", 9)
+    skipped = calview.Skipped()
+    calview.agenda(events, date(2026, 11, 1), date(2026, 11, 30), skipped)
+    calview.build_month(2026, 11, 6, events, date(2026, 11, 27), skipped)
+    assert not skipped.truncated
 
 
 def test_old_and_hourly_rules_still_expand():

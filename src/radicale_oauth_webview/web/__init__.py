@@ -443,12 +443,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         lines = [f".{c.css}{{--cal:{c.color}}}" for c in dav().list_collections()]
         return Response("\n".join(lines) + "\n", mimetype="text/css")
 
-    def _load_events(client: DavClient, colls, start: datetime, end: datetime):
+    def _load_events(client: DavClient, colls, start: datetime, end: datetime,
+                     skipped: calview.Skipped):
         fetched = [(c, client.events(c, start, end)) for c in colls]
         events = []
         deadline = calview.page_deadline()  # after fetching: Radicale's time doesn't count
         for c, items in fetched:
-            events += calview.expand_events(items, c, start, end, tz(), deadline)
+            events += calview.expand_events(items, c, start, end, tz(), deadline, skipped)
         return events
 
     @app.get("/calendar")
@@ -465,13 +466,15 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         client = dav()
         colls = client.list_collections()
         cals = [c for c in colls if c.events]
+        skipped = calview.Skipped()
         events = _load_events(client, cals, datetime.combine(grid_start, time(), zone),
-                              datetime.combine(grid_end, time(), zone))
+                              datetime.combine(grid_end, time(), zone), skipped)
         prev_m = date(year, month, 1) - timedelta(days=1)
         next_m = date(year, month, 28) + timedelta(days=7)
         return render_template(
             "calendar_month.html", nav="calendar", calendars=cals,
-            weeks=calview.build_month(year, month, week_start, events, today),
+            weeks=calview.build_month(year, month, week_start, events, today, skipped),
+            skipped=skipped,
             headers=calview.weekday_headers(week_start),
             title=f"{date(year, month, 1):%B %Y}",
             prev=f"{prev_m:%Y-%m}", next=f"{next_m:%Y-%m}")
@@ -492,11 +495,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         last = first + timedelta(days=59)
         client = dav()
         cals = [c for c in client.list_collections() if c.events]
+        skipped = calview.Skipped()
         events = _load_events(client, cals, datetime.combine(first, time(), zone),
-                              datetime.combine(last + timedelta(days=1), time(), zone))
+                              datetime.combine(last + timedelta(days=1), time(), zone), skipped)
         return render_template(
             "calendar_agenda.html", nav="calendar", calendars=cals,
-            days=calview.agenda(events, first, last), first=first, last=last, today=today,
+            days=calview.agenda(events, first, last, skipped), skipped=skipped,
+            first=first, last=last, today=today,
             prev=(first - timedelta(days=60)).isoformat(),
             next=(last + timedelta(days=1)).isoformat())
 
@@ -525,12 +530,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         now = datetime.now(zone)
         client = dav()
         lists = []
+        skipped = calview.Skipped()
         for c in client.list_collections():
             if c.tasks:
-                items = calview.parse_tasks(client.todos(c), zone, now)
+                items = calview.parse_tasks(client.todos(c), zone, now, skipped)
                 lists.append((c, [t for t in items if not t.completed],
                               [t for t in items if t.completed]))
-        return render_template("tasks.html", nav="tasks", lists=lists)
+        return render_template("tasks.html", nav="tasks", lists=lists, skipped=skipped)
 
     # -- settings -------------------------------------------------------------------
 

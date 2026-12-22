@@ -2,6 +2,7 @@
 {% block title %}Tasks{% endblock %}
 {% block content %}
 <div class="toolbar"><h1>Tasks</h1></div>
+{% include "_skipped.html" %}
 {% if not lists %}
 <p class="empty">You don't have any task lists yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
 {% endif %}

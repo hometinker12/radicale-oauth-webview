@@ -1715,6 +1715,66 @@ def test_page_deadline_starts_after_fetching(app, monkeypatch):
     assert b"Dentist" in c.get("/agenda?start=2026-11-20").data
 
 
+def test_pages_say_when_items_cannot_be_shown(app, monkeypatch):
+    c = signed_in(app)
+    assert c.post("/settings/preferences", data={"csrf": "tok", "timezone": "Asia/Tokyo",
+                                                 "week_start": "6"}).status_code == 302
+    make_calendar(c, "Home")
+    make_calendar(c, "Work")
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "Errands", "tasks")
+    client = dav_for(app)
+    colls = client.list_collections()
+    home, work = [x for x in colls if x.events]
+    chores, errands = [x for x in colls if x.tasks]
+    client.put_item(home, "e1.ics", EVENT)
+    client.put_item(chores, "t1.ics", TODO)
+    events = ("/calendar?month=2026-11", "/agenda?start=2026-11-20")
+
+    def page(path):
+        r = c.get(path)
+        assert r.status_code == 200
+        return r.get_data(as_text=True)
+
+    for path in (*events, "/tasks"):
+        assert "couldn't be shown" not in page(path) and "left out" not in page(path)
+
+    # Too many event days for one page, with every item readable.
+    client.put_item(home, "e2.ics", EVENT.replace("UID:e1", "UID:e2"))
+    too_many = "Some events were left out because there are too many to show.</p>"
+    with monkeypatch.context() as m:
+        m.setattr(calview, "MAX_DAY_ENTRIES", 1)
+        for path in events:
+            body = page(path)
+            assert too_many in body and "couldn't be shown" not in body
+
+    burst = EVENT.replace("UID:e1", "UID:burst").replace("SUMMARY:Dentist <b>", "SUMMARY:Burst").replace(
+        "END:VEVENT", "RRULE:FREQ=MINUTELY\r\nEND:VEVENT")
+    far = TODO.replace("UID:t1", "UID:far").replace("SUMMARY:Buy milk", "SUMMARY:Far").replace(
+        "DUE;VALUE=DATE:20991231", "DUE:99991231T230000Z")
+    client.put_item(home, "burst.ics", burst)
+    client.put_item(chores, "far.ics", far)
+    one_left_out = '<p class="flash" role="status">1 item couldn\'t be shown.</p>'
+    for path in events:
+        body = page(path)
+        assert one_left_out in body
+        assert "Dentist" in body and "Burst" not in body
+    body = page("/tasks")
+    assert one_left_out in body
+    assert "Buy milk" in body and "Far" not in body and "1 open" in body
+
+    # The count covers every calendar or task list on the page.
+    client.put_item(work, "burst2.ics", burst.replace("UID:burst", "UID:burst2"))
+    client.put_item(errands, "far2.ics", far.replace("UID:far", "UID:far2"))
+    for path in (*events, "/tasks"):
+        assert "2 items couldn't be shown." in page(path)
+
+    # Both sentences on one line.
+    monkeypatch.setattr(calview, "MAX_DAY_ENTRIES", 1)
+    for path in events:
+        assert "2 items couldn't be shown. " + too_many in page(path)
+
+
 def test_event_view_rejects_bad_item_names(app):
     c = signed_in(app)
     make_calendar(c, "Home")
