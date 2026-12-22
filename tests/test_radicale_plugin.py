@@ -4,6 +4,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -215,7 +216,8 @@ def test_username_with_misplaced_at_sign_is_refused_by_plugin_and_radicale(radic
     assert auth._login(name, svc) == name
 
 
-def test_reference_config_pads_failed_logins_only_to_the_minimum(radicale_server, tmp_path):
+def test_reference_config_pads_failed_logins_only_to_the_minimum(radicale_server, tmp_path,
+                                                                 monkeypatch):
     """A failed login is padded to failed_auth_delay_min, with no `delay` on top."""
     import base64
     import io
@@ -227,8 +229,6 @@ def test_reference_config_pads_failed_logins_only_to_the_minimum(radicale_server
 
     path = Path(__file__).resolve().parent.parent / "config" / "radicale" / "config"
     configuration = config.load([(str(path), False)])
-    # Under pytest Radicale pauses for exactly `delay`, so a small one would slip under the
-    # timing check below; check the value itself too.
     assert configuration.get("auth", "delay") == 0
     configuration.update({"storage": {"filesystem_folder": str(tmp_path / "collections")},
                           "logging": {"level": "warning"}}, "test", privileged=True)
@@ -248,15 +248,20 @@ def test_reference_config_pads_failed_logins_only_to_the_minimum(radicale_server
         return status["code"], time.monotonic() - start
 
     _, pw = radicale_server["store"].create("alice", "Phone")
+    fake_plugin_time(monkeypatch)
+    # Every pause, the plugin's and Radicale's own. The plugin's clock stands still,
+    # so it asks for its whole padding target.
+    pauses, sleep = [], time.sleep
+    monkeypatch.setattr(time, "sleep", lambda s: (pauses.append(s), sleep(s)))
     # No credentials never reach the plugin, so nothing pads the answer.
-    code, seconds = request(None)
-    assert code == 401
-    assert seconds < 0.4
+    assert request(None)[0] == 401
+    assert pauses == []
     # A wrong password is padded to the default failed_auth_delay_min of 0.5 seconds.
     wrong = "Basic " + base64.b64encode(b"alice:wrong-password").decode()
     code, seconds = request(wrong)
     assert code == 401
-    assert 0.45 <= seconds < 1.0
+    assert seconds >= 0.45
+    assert pauses == [0.5]
     right = "Basic " + base64.b64encode(f"alice:{pw}".encode()).decode()
     assert request(right)[0] == 207  # the shipped config still signs devices in
 
@@ -292,43 +297,64 @@ def timed_login(auth, login, password):
     return user, time.monotonic() - start
 
 
-def slow_once(auth, seconds):
-    """Make the next app password check take `seconds` longer, like one on a stalled disk."""
-    import time
+def fake_plugin_time(monkeypatch):
+    """Give the plugin a clock that moves only when a test moves it, so a busy machine
+    can't change how long a check seems to take. The returned object also lists the
+    pauses the plugin asks for, which are still taken."""
+    from radicale_oauth_webview import auth as plugin
 
+    clock = SimpleNamespace(now=0.0, slept=[])
+
+    def sleep(seconds):
+        clock.slept.append(seconds)
+        time.sleep(seconds)
+
+    monkeypatch.setattr(plugin, "time",
+                        SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
+def slow_once(auth, clock, seconds):
+    """Make the next app password check take `seconds` on the plugin's clock, like one
+    on a stalled disk."""
     verify, calls = auth._store.verify, []
 
     def stalled(login, password):
         if not calls:
             calls.append(login)
-            time.sleep(seconds)
+            clock.now += seconds
         return verify(login, password)
 
     auth._store.verify = stalled
 
 
-def test_failed_logins_are_padded_and_successful_ones_are_not(radicale_server):
+def test_failed_logins_are_padded_and_successful_ones_are_not(radicale_server, monkeypatch):
     _, pw = radicale_server["store"].create("alice", "Phone")
     auth = padded_auth(failed_auth_delay_min=0.3, failed_auth_delay_max=1.0)
+    clock = fake_plugin_time(monkeypatch)
     secret = radicale_server["secret"]
     for login, password in (("alice", "wrong"), ("bob", pw), ("alice\n", pw),
                             ("alice", service.service_password("x" * 40, "alice"))):
         user, seconds = timed_login(auth, login, password)
         assert user == ""
-        assert 0.28 <= seconds < 0.6
+        assert seconds >= 0.28
+    assert clock.slept == [0.3] * 4  # to the minimum, not the maximum
+    clock.slept.clear()
     for password in (pw, service.service_password(secret, "alice")):
-        user, seconds = timed_login(auth, "alice", password)
-        assert user == "alice"
-        assert seconds < 0.25
+        assert auth._login("alice", password) == "alice"
+    assert clock.slept == []
 
 
-def test_password_with_a_lone_surrogate_is_padded_like_a_wrong_one(radicale_server):
+def test_password_with_a_lone_surrogate_is_padded_like_a_wrong_one(radicale_server,
+                                                                   monkeypatch):
     _, pw = radicale_server["store"].create("alice", "Phone")
     auth = padded_auth(failed_auth_delay_min=0.3, failed_auth_delay_max=1.0)
+    clock = fake_plugin_time(monkeypatch)
     for password in ("\ud800", pw + "\udc80", service.PREFIX + "\ud800"):
         user, seconds = timed_login(auth, "alice", password)
         assert user == ""
-        assert 0.28 <= seconds < 0.6
+        assert seconds >= 0.28
+    assert clock.slept == [0.3] * 3
 
 
 def test_password_with_a_lone_surrogate_gets_401_not_500(radicale_server):
@@ -350,26 +376,35 @@ def test_password_with_a_lone_surrogate_gets_401_not_500(radicale_server):
     assert propfind_unicode_escape(b"alice:" + pw.encode()).status_code == 207
 
 
-def test_slow_failure_raises_padding_for_later_ones(radicale_server):
+def test_slow_failure_raises_padding_for_later_ones(radicale_server, monkeypatch):
     auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=1.0)
-    assert timed_login(auth, "bob", "wrong")[1] < 0.2
-    slow_once(auth, 0.3)
-    assert timed_login(auth, "alice", "wrong")[1] >= 0.28
-    assert 0.28 <= timed_login(auth, "bob", "wrong")[1] < 0.6
+    clock = fake_plugin_time(monkeypatch)
+    assert auth._login("bob", "wrong") == ""  # nothing to pad to yet
+    slow_once(auth, clock, 0.3)
+    assert auth._login("alice", "wrong") == ""  # slow enough by itself
+    assert clock.slept == []
+    user, seconds = timed_login(auth, "bob", "wrong")
+    assert user == "" and seconds >= 0.28
+    assert clock.slept == [0.3]
 
 
-@pytest.mark.parametrize("learn, padded", [(True, 0.3), (False, 0)])
-def test_failure_slower_than_the_cap(radicale_server, learn, padded):
+@pytest.mark.parametrize("learn, padding", [(True, [0.3]), (False, [])])
+def test_failure_slower_than_the_cap(radicale_server, monkeypatch, learn, padding):
     auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=0.3,
                        failed_auth_delay_learn_from_outliers=learn)
-    slow_once(auth, 0.6)
-    assert timed_login(auth, "alice", "wrong")[1] >= 0.58
-    seconds = timed_login(auth, "bob", "wrong")[1]
-    assert padded - 0.02 <= seconds < padded + 0.2
+    clock = fake_plugin_time(monkeypatch)
+    slow_once(auth, clock, 0.6)
+    assert auth._login("alice", "wrong") == ""
+    assert clock.slept == []
+    user, seconds = timed_login(auth, "bob", "wrong")
+    assert user == "" and seconds >= sum(padding) - 0.02
+    assert clock.slept == padding
 
 
-def test_zero_bounds_turn_padding_off(radicale_server):
+def test_zero_bounds_turn_padding_off(radicale_server, monkeypatch):
     auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=0)
-    slow_once(auth, 0.3)
-    timed_login(auth, "alice", "wrong")
-    assert timed_login(auth, "bob", "wrong")[1] < 0.2
+    clock = fake_plugin_time(monkeypatch)
+    slow_once(auth, clock, 0.3)
+    assert auth._login("alice", "wrong") == ""
+    assert auth._login("bob", "wrong") == ""
+    assert clock.slept == []
