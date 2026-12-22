@@ -210,8 +210,25 @@ Create an app password in **Settings → Devices**, then:
 - **Android**: [DAVx⁵](https://www.davx5.com/) → **+** → *Login with URL and user name* →
   base URL `https://dav.example.com/`, your user name, the app password. Calendars and tasks
   then appear in any calendar or tasks app (Fossify Calendar, Etar, jtx Board, Tasks.org, …).
-- **iOS / macOS**: Settings → Calendar → Accounts → Add Account → Other → CalDAV account.
-- **Thunderbird**: New Calendar → On the Network → `https://dav.example.com/`.
+- **iPhone / iPad**: calendars and contacts are two separate accounts. Settings → Apps →
+  Calendar → Calendar Accounts → Add Account → Add Other Account → CalDAV account, and
+  Settings → Apps → Contacts → Contact Accounts → Add Account → Other → Add CardDAV Account.
+  Server `dav.example.com`, your user name, the app password.
+- **Mac**: also two accounts. In Calendar, Calendar → Add Account → Other CalDAV Account; in
+  Contacts, Contacts → Add Account → Other Contacts Account (CardDAV). Account type *Manual*,
+  your user name, the app password, server address `dav.example.com`.
+- **Thunderbird**: calendars: right-click the calendar list → New Calendar → On the Network,
+  your user name, location `https://dav.example.com/` → Find Calendars → Subscribe. Address
+  books separately: Address Book tab → the new address book button → Add CardDAV Address Book,
+  same user name and location → Continue.
+
+On a single hostname (`RADICALE_URL=https://calendar.example.com/dav/`), use the path too: on
+an iPhone or iPad enter `calendar.example.com/dav/alice/` (with your user name) as the server;
+on a Mac choose account type *Advanced*, server address `calendar.example.com`, server path
+`/dav/alice/`, port 443, with SSL.
+
+Menu names differ between versions. With `RADICALE_URL` set, **Settings** shows these steps
+with your server address and user name filled in.
 
 If a client is given the web address instead, `/.well-known/caldav` there redirects to `RADICALE_URL`.
 

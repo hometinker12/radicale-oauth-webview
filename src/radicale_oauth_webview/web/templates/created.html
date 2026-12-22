@@ -10,6 +10,7 @@
     <dt>Password</dt><dd><code class="secret">{{ password }}</code></dd>
   </dl>
   <p class="muted">Dashes and capital letters are optional when typing it.</p>
+  {% include "_client_setup.html" %}
   <p><a class="button" href="{{ url_for('settings') }}#devices">Done</a></p>
 </section>
 {% endblock %}

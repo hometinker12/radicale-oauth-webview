@@ -2845,6 +2845,118 @@ def test_well_known_redirects_to_dav_host(app):
     assert c.get("/.well-known/caldav").status_code == 404
 
 
+DAVX5 = "How to set up DAVx\u2075 on Android"
+IOS = "How to set up an iPhone or iPad"
+MAC = "How to set up a Mac"
+THUNDERBIRD = "How to set up Thunderbird"
+
+
+def setup_help(page):
+    """{summary: body} of a page's setup help blocks, none of them opened."""
+    return dict(re.findall(r'<details class="help">\s*<summary>(.*?)</summary>(.*?)</details>',
+                           page, re.DOTALL))
+
+
+def new_password_page(c):
+    r = c.post("/settings/app-passwords", data={"label": "Phone", "csrf": "tok"})
+    assert r.status_code == 200
+    return r.get_data(as_text=True)
+
+
+def test_settings_shows_setup_help_for_each_client(app):
+    blocks = setup_help(signed_in(app).get("/settings").get_data(as_text=True))
+    assert list(blocks) == [DAVX5, IOS, MAC, THUNDERBIRD]
+    for summary, body in blocks.items():
+        assert "<code>alice</code>" in body, summary
+    assert "<code>https://dav.example.com/</code>" in blocks[DAVX5]
+    assert "<code>https://dav.example.com/</code>" in blocks[THUNDERBIRD]
+    assert "<code>dav.example.com</code>" in blocks[IOS]
+    assert "server address <code>dav.example.com</code>" in blocks[MAC]
+    # Both kinds of account or collection are explained.
+    assert "CalDAV" in blocks[IOS] and "Add CardDAV Account" in blocks[IOS]
+    assert "Other CalDAV Account" in blocks[MAC]
+    assert ("<strong>Contacts</strong> \u2192 <strong>Add Account</strong> \u2192 "
+            "<strong>Other Contacts Account</strong>") in blocks[MAC]
+    assert "Create an app password" in blocks[DAVX5]
+    assert "Find Calendars" in blocks[THUNDERBIRD]
+    assert "Add CardDAV Address Book" in blocks[THUNDERBIRD]
+    # At the root of its host there is no path to type in.
+    assert "<strong>Manual</strong>" in blocks[MAC] and "Advanced" not in blocks[MAC]
+    assert "/alice/" not in "".join(blocks.values())
+
+
+def test_setup_help_keeps_the_port_in_a_server_address_at_the_root(app):
+    app.config["RADICALE_URL"] = "https://dav.example.com:8443/"
+    blocks = setup_help(signed_in(app).get("/settings").get_data(as_text=True))
+    assert "<code>dav.example.com:8443</code>" in blocks[IOS]
+    # The Manual account type has no port field.
+    assert ("<strong>Manual</strong>, with server address "
+            "<code>dav.example.com:8443</code>.") in blocks[MAC]
+
+
+@pytest.mark.parametrize("url", ["https://[2001:db8::1/dav/", "https://dav.example.com]/"])
+def test_setup_help_with_unparsable_url_keeps_the_pages_working(app, caplog, url):
+    app.config["RADICALE_URL"] = url
+    c = signed_in(app)
+    r = c.get("/settings")
+    assert r.status_code == 200
+    assert list(setup_help(r.get_data(as_text=True))) == [DAVX5, THUNDERBIRD]
+    page = new_password_page(c)
+    # The one password that got stored is the one the user was shown.
+    assert re.search(r'class="secret">[a-z0-9-]+<', page)
+    assert [e.label for e in app.test_store.list("alice")] == ["Phone"]
+    blocks = setup_help(page)
+    assert list(blocks) == [DAVX5, THUNDERBIRD]
+    for body in blocks.values():
+        assert f"<code>{url}</code>" in body
+    assert "RADICALE_URL can't be parsed as a URL" in caplog.text
+
+
+@pytest.mark.parametrize("url, host, name, path, port, ssl", [
+    ("https://calendar.example.com/dav/", "calendar.example.com", "calendar.example.com",
+     "/dav/alice/", "443", "on"),
+    ("https://calendar.example.com:8443/dav", "calendar.example.com:8443",
+     "calendar.example.com", "/dav/alice/", "8443", "on"),
+    ("http://[2001:db8::1]/dav/", "[2001:db8::1]", "[2001:db8::1]", "/dav/alice/", "80", "off"),
+    ("calendar.example.com/dav/", "calendar.example.com", "calendar.example.com",
+     "/dav/alice/", "443", "on"),
+])
+def test_setup_help_with_path_url_shows_server_path(app, url, host, name, path, port, ssl):
+    app.config["RADICALE_URL"] = url
+    c = signed_in(app)
+    for page in (c.get("/settings").get_data(as_text=True), new_password_page(c)):
+        blocks = setup_help(page)
+        assert f"<code>{host}{path}</code>" in blocks[IOS]
+        assert ("<strong>Advanced</strong>, with server address <code>" + name + "</code>, "
+                f"server path <code>{path}</code>, port <code>{port}</code> and "
+                f"<strong>Use SSL</strong> {ssl}.") in blocks[MAC]
+        assert "Manual" not in blocks[MAC]
+        assert f"<code>{url}</code>" in blocks[DAVX5]
+        assert f"<code>{url}</code>" in blocks[THUNDERBIRD]
+
+
+def test_setup_help_absent_without_radicale_url(app):
+    app.config["RADICALE_URL"] = ""
+    c = signed_in(app)
+    for page in (new_password_page(c), c.get("/settings").get_data(as_text=True)):
+        assert "<details" not in page and "How to set up" not in page
+
+
+def test_created_page_has_setup_help_and_password(app):
+    page = new_password_page(signed_in(app))
+    password = re.search(r'class="secret">([a-z0-9-]+)<', page).group(1)
+    assert page.count(password) == 1
+    blocks = setup_help(page)
+    assert list(blocks) == [DAVX5, IOS, MAC, THUNDERBIRD]
+    for summary, body in blocks.items():
+        assert "<code>alice</code>" in body, summary
+        assert "dav.example.com" in body, summary
+        # That has been done by the time this page is shown.
+        assert "Create an app password" not in body, summary
+        # Following a link would leave the only page that shows the password.
+        assert "<a " not in body, summary
+
+
 def test_site_name_in_header(app):
     assert b"Test Calendar" in app.test_client().get("/").data
 

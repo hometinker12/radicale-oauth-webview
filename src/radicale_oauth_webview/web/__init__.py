@@ -14,7 +14,7 @@ Configuration (environment variables):
   LOWERCASE_USERNAMES              default: true (pair with Radicale lc_username = True)
   RADICALE_INTERNAL_URL            default: http://radicale:5232 (compose.yaml sets
                                    Radicale's fixed internal address)
-  RADICALE_URL                     public DAV URL shown for DAVx5 setup
+  RADICALE_URL                     public DAV URL shown for device setup
   DEFAULT_TIMEZONE                 default: UTC
   RADICALE_APPPASS_DB              SQLite path shared with the Radicale plugin
   SITE_NAME                        shown in the header and tab title (default: Radicale)
@@ -32,11 +32,12 @@ import secrets
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Optional, cast
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from authlib.integrations.base_client.errors import MismatchingStateError
 from authlib.integrations.flask_client import OAuth
-from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+from flask import (Flask, Response, abort, current_app, flash, g, redirect, render_template,
                    request, session, url_for)
 import requests
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -94,6 +95,27 @@ def _back_url(origin: str, at: str, default_day: date) -> tuple[str, str]:
     if not (origin == "month" and _month_arg(at)):
         at = f"{default_day:%Y-%m}"
     return url_for("calendar", month=at), "Back to calendar"
+
+
+def _setup_vars(url: str) -> dict[str, Any]:
+    """What the device setup help shows of RADICALE_URL, whole and in parts.
+
+    Only the whole address when it can't be split: a typo in it must not break the
+    pages with the help, least of all the one that shows a just-stored password.
+    """
+    try:
+        # Without "//", a value with no scheme would be read as a path.
+        parts = urlsplit(url if "//" in url else f"//{url}")
+    except ValueError:
+        # The exception's text can quote a password written into the address.
+        current_app.logger.warning("RADICALE_URL can't be parsed as a URL; leaving out "
+                                   "the iPhone, iPad and Mac setup help")
+        return dict(radicale_url=url)
+    name, colon, port = parts.netloc.rpartition(":")
+    if not (colon and port.isdigit()):  # no port; an IPv6 address has colons too
+        name, port = parts.netloc, "80" if parts.scheme == "http" else "443"
+    return dict(radicale_url=url, dav_host=parts.netloc, dav_name=name, dav_port=port,
+                dav_ssl=parts.scheme != "http", dav_path=parts.path.rstrip("/") + "/")
 
 
 def time_now() -> int:
@@ -610,8 +632,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return render_template(
             "settings.html", nav="settings", collections=dav().list_collections(),
             entries=store.list(user()), prefs=prefs(), timezones=timezones,
-            current_tz=str(tz()), radicale_url=app.config["RADICALE_URL"],
-            label_max=MAX_LABEL_LEN, name_max=MAX_COLLECTION_NAME)
+            current_tz=str(tz()), label_max=MAX_LABEL_LEN, name_max=MAX_COLLECTION_NAME,
+            **_setup_vars(app.config["RADICALE_URL"]))
 
     def _form_name(current: str = "") -> Optional[str]:
         """The submitted collection name, or None to leave ``current`` as it is stored."""
@@ -696,7 +718,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             abort(400, "Your session expired. Go back, reload the page and try again.")
         audit("app-password-create", user(), id=entry.id, label=entry.label)
         return render_template("created.html", nav="settings", entry=entry, password=password,
-                               radicale_url=app.config["RADICALE_URL"])
+                               **_setup_vars(app.config["RADICALE_URL"]))
 
     @app.get("/settings/app-passwords/<entry_id>/revoke")
     @login_required

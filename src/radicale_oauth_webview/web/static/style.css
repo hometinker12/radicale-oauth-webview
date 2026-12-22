@@ -125,7 +125,7 @@ td.actions a { margin-left: 12px; }
 .grid-form label:has(input[type="color"]) { flex: 0 0 auto; }
 .stack { display: flex; flex-direction: column; gap: 14px; }
 .buttons { display: flex; gap: 16px; align-items: center; }
-.help { margin-top: 14px; }
+.help { margin-top: 14px; overflow-wrap: anywhere; }
 .help ol { margin: 8px 0 0; padding-left: 20px; }
 code.secret { font-size: 1.3rem; letter-spacing: .03em; user-select: all; }
 

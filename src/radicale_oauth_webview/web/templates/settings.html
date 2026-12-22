@@ -66,17 +66,7 @@
     <label>Device name <input name="label" required maxlength="{{ label_max }}" placeholder="e.g. Pixel 9 (DAVx⁵)"></label>
     <button type="submit">Create password</button>
   </form>
-  {% if radicale_url %}
-  <details class="help">
-    <summary>How to set up DAVx⁵ on Android</summary>
-    <ol>
-      <li>Create a password above and keep the page open.</li>
-      <li>In DAVx⁵ tap <strong>+</strong> → <strong>Login with URL and user name</strong>.</li>
-      <li>Base URL <code>{{ radicale_url }}</code>, user name <code>{{ user }}</code>, and the new password.</li>
-      <li>Pick the calendars, task lists and address books to sync.</li>
-    </ol>
-  </details>
-  {% endif %}
+  {% include "_client_setup.html" %}
 </section>
 
 <section class="card" id="preferences">

@@ -25,6 +25,10 @@ All notable changes to this project are documented here. The format follows
 - Released images now have a signed build attestation on GitHub, so you can check with
   `gh attestation verify` that this repository's release workflow built the digest you
   pin; see README.md.
+- Settings and the new-password page explain setup for iPhone, iPad, Mac and Thunderbird,
+  besides DAVx⁵, with your server address and user name filled in (shown when
+  `RADICALE_URL` is set). If that value can't be parsed as a URL, the iPhone, iPad and Mac
+  steps are left out and a warning is logged.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that
