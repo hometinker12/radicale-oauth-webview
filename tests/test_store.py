@@ -67,14 +67,35 @@ def test_last_used_throttled(store, monkeypatch):
     _, pw = store.create("alice", "Phone")
     now = [1_000_000]
     monkeypatch.setattr(store_mod.time, "time", lambda: now[0])
-    store.verify("alice", pw)
+    store.mark_used(store.verify("alice", pw))
     assert store.list("alice")[0].last_used_at == 1_000_000
     now[0] += 10
-    store.verify("alice", pw)
+    store.mark_used(store.verify("alice", pw))
     assert store.list("alice")[0].last_used_at == 1_000_000
     now[0] += store_mod.LAST_USED_RESOLUTION
-    store.verify("alice", pw)
+    store.mark_used(store.verify("alice", pw))
     assert store.list("alice")[0].last_used_at == now[0]
+
+
+def test_verify_does_not_write(store):
+    entry, pw = store.create("alice", "Phone")
+    assert store.verify("alice", pw) == entry.id
+    assert store.list("alice")[0].last_used_at is None
+
+
+def test_mark_used_leaves_a_revoked_password_alone(store):
+    # A password revoked between verify() and mark_used().
+    entry, _ = store.create("alice", "Phone")
+    store.revoke(entry.id)
+    store.mark_used(entry.id)
+    assert store.list("alice", include_revoked=True)[0].last_used_at is None
+
+
+def test_mark_used_ignores_an_unknown_id(store):
+    # Such as a row prune_revoked() deleted after verify() returned its id.
+    store.create("alice", "Phone")
+    store.mark_used("no-such-id")
+    assert store.list("alice")[0].last_used_at is None
 
 
 @pytest.mark.parametrize("username", ["", "../etc", "a/b", "a b", ".hidden", "x" * 200,

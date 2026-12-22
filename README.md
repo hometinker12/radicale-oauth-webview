@@ -288,9 +288,9 @@ there, to the slowest one since it started, with no maximum.
 
 Like `delay`, each padded request holds one of `[server] max_connections` while it waits.
 With 20 connections, 40 failing requests a second fill them all at the 0.5 second
-minimum. One check slower than the maximum, such as an SQLite lock wait of up to 10
-seconds, raises the padding to 3 seconds until Radicale restarts, and then about 7 a
-second are enough, well within the Traefik example's rate limit. On Radicale newer than
+minimum. One check slower than the maximum, for example on a stalled disk or an
+overloaded host, raises the padding to 3 seconds until Radicale restarts, and then about 7
+a second are enough, well within the Traefik example's rate limit. On Radicale newer than
 3.9.2, `failed_auth_delay_min = 0` and a low `failed_auth_delay_max` (or
 `failed_auth_delay_learn_from_outliers = False`) keep failed logins short.
 

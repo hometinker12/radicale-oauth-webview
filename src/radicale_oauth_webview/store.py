@@ -30,6 +30,8 @@ GROUP_LEN = 4  # 24 symbols * log2(31) ~= 119 bits of entropy
 
 # Only write last_used_at when it is older than this (CalDAV sync is chatty).
 LAST_USED_RESOLUTION = 300
+# A login waits for that write, so give up soon when another process holds the lock.
+MARK_USED_TIMEOUT = 0.25
 
 USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 MAX_LABEL_LEN = 64
@@ -137,13 +139,13 @@ class Store:
             c.executescript(SCHEMA)
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
+    def _conn(self, timeout: float = 10) -> Iterator[sqlite3.Connection]:
         # One short-lived connection per operation: Radicale and gunicorn are
         # multi-threaded/multi-process and sqlite connections are not shared.
-        c = sqlite3.connect(self.path, timeout=10)
+        c = sqlite3.connect(self.path, timeout=timeout)
         c.row_factory = sqlite3.Row
         try:
-            c.execute("PRAGMA busy_timeout=10000")
+            c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
             yield c
             c.commit()
         finally:
@@ -260,19 +262,38 @@ class Store:
                       " ON CONFLICT(username) DO UPDATE SET key = excluded.key",
                       (username, secrets.token_urlsafe(32)))
 
-    def verify(self, username: str, password: str) -> bool:
+    def verify(self, username: str, password: str) -> Optional[str]:
+        """The id of the user's active app password that matches, or None.
+
+        Only reads, so another process's write lock doesn't hold up a login.
+        mark_used() records the use.
+        """
         if not username or not password:
-            return False
-        now = int(time.time())
+            return None
         with self._conn() as c:
             row = c.execute(
-                "SELECT id, username, last_used_at FROM app_passwords"
+                "SELECT id, username FROM app_passwords"
                 " WHERE hash = ? AND revoked_at IS NULL",
                 (digest(password),)).fetchone()
-            if row is None or row["username"] != username:
-                return False
+        if row is None or row["username"] != username:
+            return None
+        return row["id"]
+
+    def mark_used(self, entry_id: str) -> None:
+        """Set last_used_at, unless it is recent or the password is revoked.
+
+        Raises sqlite3.Error when it can't, such as while the database stays
+        locked for MARK_USED_TIMEOUT.
+        """
+        now = int(time.time())
+        with self._conn(timeout=MARK_USED_TIMEOUT) as c:
+            # Read first: even an UPDATE that matches no row takes the write lock.
+            row = c.execute("SELECT last_used_at FROM app_passwords WHERE id = ?",
+                            (entry_id,)).fetchone()
+            if row is None:
+                return
             last = row["last_used_at"]
             if last is None or now - last >= LAST_USED_RESOLUTION:
-                c.execute("UPDATE app_passwords SET last_used_at = ? WHERE id = ?",
-                          (now, row["id"]))
-        return True
+                c.execute("UPDATE app_passwords SET last_used_at = ?"
+                          " WHERE id = ? AND revoked_at IS NULL",
+                          (now, entry_id))

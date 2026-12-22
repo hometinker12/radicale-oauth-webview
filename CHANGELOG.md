@@ -14,6 +14,10 @@ All notable changes to this project are documented here. The format follows
   when you use `--build`; see README.md.
 
 ### Fixed
+- A correct app password is accepted while another process holds the database's write
+  lock. When the "last synced" time was due for an update, the login used to wait 10
+  seconds and then fail. Recording that time now waits at most about a quarter of a
+  second for the lock, and a failure to record it is logged as a warning.
 - A login whose password Radicale decoded to text that cannot be encoded as UTF-8 (a
   lone surrogate) now fails like a wrong password, with 401 after the failed-login
   padding. A client could cause this by naming a charset such as `unicode_escape` or

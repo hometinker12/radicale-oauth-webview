@@ -99,8 +99,15 @@ class Auth(auth.BaseAuth):
         if password.startswith(service.PREFIX):
             return login if service.verify(self._service_secret, login, password) else ""
         try:
-            ok = self._store.verify(login, password)
+            entry_id = self._store.verify(login, password)
         except sqlite3.Error as e:
             logger.error("app password database error: %s", e)
             return ""
-        return login if ok else ""
+        if entry_id is None:
+            return ""
+        try:
+            self._store.mark_used(entry_id)
+        except sqlite3.Error as e:
+            # The password is right; failing to record its use doesn't change that.
+            logger.warning("can't record the last use of an app password: %s", e)
+        return login

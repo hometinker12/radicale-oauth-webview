@@ -1,6 +1,9 @@
 """The plugin inside a real Radicale over HTTP, and its _login check called directly."""
 
 import re
+import sqlite3
+import time
+from contextlib import closing
 
 import pytest
 import requests
@@ -45,6 +48,44 @@ def test_wrong_or_revoked_password_denied(radicale_server):
     assert propfind(radicale_server, "/alice/", "bob", pw) == 401
     radicale_server["store"].revoke(entry.id)
     assert propfind(radicale_server, "/alice/", "alice", pw) == 401
+
+
+def test_login_survives_a_locked_database(radicale_server, caplog):
+    store = radicale_server["store"]
+    _, pw = store.create("alice", "Phone")
+
+    def warnings():
+        return [r for r in caplog.records
+                if r.levelname == "WARNING" and "can't record" in r.getMessage()]
+
+    with closing(sqlite3.connect(radicale_server["db"])) as other:
+        other.execute("BEGIN IMMEDIATE")  # another process holds the write lock
+        start = time.monotonic()
+        assert propfind(radicale_server, "/alice/", "alice", pw) == 207
+        assert time.monotonic() - start < 1.5
+        assert propfind(radicale_server, "/alice/", "alice", "wrong") == 401
+        assert store.list("alice")[0].last_used_at is None
+    assert len(warnings()) == 1
+    assert pw not in caplog.text and pw.replace("-", "") not in caplog.text
+
+    assert propfind(radicale_server, "/alice/", "alice", pw) == 207
+    assert store.list("alice")[0].last_used_at is not None
+    # A recent last use needs no write, so a lock is not even noticed.
+    with closing(sqlite3.connect(radicale_server["db"])) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert propfind(radicale_server, "/alice/", "alice", pw) == 207
+    assert len(warnings()) == 1
+
+
+def test_database_error_on_lookup_refuses_the_login(radicale_server, monkeypatch):
+    _, pw = radicale_server["store"].create("alice", "Phone")
+    auth = padded_auth(failed_auth_delay_min=0, failed_auth_delay_max=0)
+
+    def broken(login, password):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(auth._store, "verify", broken)
+    assert auth._check("alice", pw) == ""
 
 
 def test_owner_only_still_enforced(radicale_server):
@@ -252,7 +293,7 @@ def timed_login(auth, login, password):
 
 
 def slow_once(auth, seconds):
-    """Make the next app password check take `seconds` longer, like one lock wait."""
+    """Make the next app password check take `seconds` longer, like one on a stalled disk."""
     import time
 
     verify, calls = auth._store.verify, []
