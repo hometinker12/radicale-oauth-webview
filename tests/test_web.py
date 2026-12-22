@@ -1383,15 +1383,18 @@ def _csrf_state(app):
     return {
         "passwords": store.list("alice", include_revoked=True),
         "settings": store.get_settings("alice"),
+        "hidden": store.hidden_calendars("alice"),
         "session_key": store.session_key("alice"),
         "collections": [(x.id, x.name, x.color) for x in dav_for(app).list_collections()],
     }
 
 
 # Every POST route: the form fields of a valid request, and the part of the
-# state that request changes.
+# state that request changes. A field "<collection_id>" is sent as Home's id.
 CSRF_ROUTES = {
     "/logout": ({}, "session_key"),
+    "/calendar/visibility": ({"listed": "<collection_id>", "from": "month", "at": "2026-11"},
+                             "hidden"),
     "/settings/collections": ({"kind": "calendar", "name": "Work", "color": "#00ff00"},
                               "collections"),
     "/settings/collections/<collection_id>": ({"name": "Renamed", "color": "#0000ff"},
@@ -1439,6 +1442,7 @@ def test_csrf_required_on_every_post(app, rule):
     entry, _ = app.test_store.create("alice", "Laptop")
     home = dav_for(app).list_collections()[0]
     url = rule.replace("<collection_id>", home.id).replace("<entry_id>", entry.id)
+    data = {k: home.id if v == "<collection_id>" else v for k, v in data.items()}
     before = _csrf_state(app)
 
     # The token goes missing, wrong or near-miss, in every body encoding, or
@@ -2200,6 +2204,175 @@ def test_month_agenda_and_event_views(app):
 
     css = c.get("/collections.css")
     assert css.mimetype == "text/css" and f".{cal.css}{{--cal:#ff0000}}".encode() in css.data
+
+
+def two_calendars(app):
+    """alice signed in, with an event in each of her calendars Home and Work."""
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    make_calendar(c, "Work")
+    client = dav_for(app)
+    home, work = client.list_collections()
+    client.put_item(home, "e1.ics", EVENT)
+    client.put_item(work, "e2.ics", EVENT.replace("UID:e1", "UID:e2").replace("Dentist", "Standup"))
+    return c, home, work
+
+
+_LEGEND_BOX = (r'<input type="checkbox" name="show" value="([^"]*)"( checked)?>'
+               r'<span class="dot [^"]*"></span>([^<]*)</label>')
+
+
+def legend(client, url):
+    """{calendar name: whether its box is checked} in the legend of a month or agenda page."""
+    page = client.get(url).get_data(as_text=True)
+    return {html.unescape(name): bool(checked)
+            for _, checked, name in re.findall(_LEGEND_BOX, page)}
+
+
+def update_legend(client, url, *show):
+    """Send the legend's form on url as a browser would, with the named calendars checked."""
+    page = client.get(url).get_data(as_text=True)
+    action, form = re.search(r'<form method="post" action="(/calendar/visibility)">(.*?)</form>',
+                             page, re.S).groups()
+    data = {}
+    for name, value in re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', form):
+        data.setdefault(name, []).append(html.unescape(value))
+    data["show"] = [html.unescape(value) for value, _, name in re.findall(_LEGEND_BOX, form)
+                    if html.unescape(name) in show]
+    return client.post(action, data=data)
+
+
+def test_hidden_calendar_leaves_month_and_agenda_until_shown_again(app):
+    c, _, _ = two_calendars(app)
+    month, agenda = "/calendar?month=2026-11", "/agenda?start=2026-11-20"
+    assert legend(c, month) == legend(c, agenda) == {"Home": True, "Work": True}
+    empty = "/agenda?start=2027-06-01"  # 60 days without any event
+    all_of_them = "Nothing scheduled in these 60 days."
+    shown_only = "Nothing scheduled in these 60 days in the calendars shown."
+    assert all_of_them in c.get(empty).get_data(as_text=True)
+
+    r = update_legend(c, month, "Work")
+    assert r.status_code == 302 and r.headers["Location"] == month
+    for url in (month, agenda):
+        page = c.get(url).get_data(as_text=True)
+        assert "Standup" in page and "Dentist" not in page
+        assert legend(c, url) == {"Home": False, "Work": True}
+    assert shown_only in c.get(empty).get_data(as_text=True)
+
+    # With nothing checked, both stay in the legend to be turned back on.
+    r = update_legend(c, agenda)
+    assert r.status_code == 302 and r.headers["Location"] == agenda
+    for url in (month, agenda):
+        page = c.get(url).get_data(as_text=True)
+        assert "Standup" not in page and "Dentist" not in page
+        assert legend(c, url) == {"Home": False, "Work": False}
+    assert shown_only in c.get(agenda).get_data(as_text=True)
+
+    assert update_legend(c, agenda, "Home", "Work").status_code == 302
+    for url in (month, agenda):
+        page = c.get(url).get_data(as_text=True)
+        assert "Standup" in page and "Dentist" in page
+        assert legend(c, url) == {"Home": True, "Work": True}
+    assert all_of_them in c.get(empty).get_data(as_text=True)
+    # A hidden calendar that has since been deleted doesn't count.
+    app.test_store.set_hidden_calendars("alice", {"deleted-since"})
+    assert all_of_them in c.get(empty).get_data(as_text=True)
+
+
+def test_hidden_calendar_is_not_fetched(app, monkeypatch):
+    c, _, work = two_calendars(app)
+    assert update_legend(c, "/calendar?month=2026-11", "Work").status_code == 302
+    fetched = []
+    events = DavClient.events
+
+    def spy(self, coll, start, end):
+        fetched.append(coll.id)
+        return events(self, coll, start, end)
+
+    monkeypatch.setattr(DavClient, "events", spy)
+    assert c.get("/calendar?month=2026-11").status_code == 200
+    assert c.get("/agenda?start=2026-11-20").status_code == 200
+    assert fetched == [work.id, work.id]
+
+
+def test_only_listed_calendars_the_user_has_are_stored_as_hidden(app):
+    c, home, _ = two_calendars(app)
+    make_calendar(c, "Chores", "tasks")
+    chores = next(x for x in dav_for(app).list_collections() if x.tasks)
+    make_calendar(signed_in(app, "bob"), "Bob's")
+    bobs = dav_for(app, "bob").list_collections()[0]
+    month = "/calendar?month=2026-11"
+    app.test_store.set_hidden_calendars("alice", {"deleted-since"})
+    assert legend(c, month) == {"Home": True, "Work": True}
+
+    # Work isn't listed, as if it had been created after the page was loaded.
+    r = c.post("/calendar/visibility", data={
+        "csrf": "tok", "from": "month", "at": "2026-11",
+        "listed": [home.id, chores.id, bobs.id, "no-such-id", "../bob"]})
+    assert r.status_code == 302
+    assert app.test_store.hidden_calendars("alice") == {home.id}
+    assert app.test_store.hidden_calendars("bob") == set()
+    assert legend(c, month) == {"Home": False, "Work": True}
+
+
+def test_hidden_calendar_the_form_did_not_list_stays_hidden(app):
+    # As if Work had been created and hidden elsewhere after this page was loaded.
+    c, home, work = two_calendars(app)
+    app.test_store.set_hidden_calendars("alice", {work.id})
+    r = c.post("/calendar/visibility", data={
+        "csrf": "tok", "from": "month", "at": "2026-11",
+        "listed": home.id, "show": home.id})
+    assert r.status_code == 302
+    assert app.test_store.hidden_calendars("alice") == {work.id}
+    assert legend(c, "/calendar?month=2026-11") == {"Home": True, "Work": False}
+
+
+def test_hidden_calendars_are_per_user_even_with_the_same_id(app):
+    # A device picks its calendar's id, so two users can have the same one. This one
+    # holds an entity, which only comes back unchanged if the form escapes it.
+    for user in ("alice", "bob"):
+        client = dav_for(app, user)
+        client._request("MKCALENDAR", client.home + "team%20%26amp%3B%20co/", ok=(201,))
+        coll = client.list_collections()[0]
+        client.update_collection(coll, "Team", None)
+        client.put_item(coll, "e1.ics", EVENT)
+    alice, bob = signed_in(app), signed_in(app, "bob")
+    month = "/calendar?month=2026-11"
+    page = alice.get(month).data
+    for field in (b"listed", b"show"):
+        assert b'name="' + field + b'" value="team &amp;amp; co"' in page
+
+    assert update_legend(alice, month).status_code == 302
+    assert app.test_store.hidden_calendars("alice") == {"team &amp; co"}
+    assert app.test_store.hidden_calendars("bob") == set()
+    assert b"Dentist" not in alice.get(month).data
+    assert b"Dentist" in bob.get(month).data
+    assert legend(bob, month) == {"Team": True}
+
+    assert update_legend(bob, month, "Team").status_code == 302
+    assert app.test_store.hidden_calendars("bob") == set()
+    assert app.test_store.hidden_calendars("alice") == {"team &amp; co"}
+    assert legend(alice, month) == {"Team": False}
+
+
+@pytest.mark.parametrize("form, location", [
+    ({"from": "month", "at": "2027-02"}, "/calendar?month=2027-02"),
+    ({"from": "agenda", "at": "2026-10-20"}, "/agenda?start=2026-10-20"),
+    ({}, "/calendar?month=2026-11"),
+    ({"from": "https://example.com/", "at": "2027-02"}, "/calendar?month=2026-11"),
+    ({"from": "month", "at": "//example.com"}, "/calendar?month=2026-11"),
+    ({"from": "agenda", "at": "https://example.com/"}, "/calendar?month=2026-11"),
+])
+def test_visibility_form_returns_to_its_view(app, monkeypatch, form, location):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 15, 12, tzinfo=tz)
+
+    monkeypatch.setattr(web, "datetime", Clock)
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()))  # for the session's age
+    r = signed_in(app).post("/calendar/visibility", data={"csrf": "tok", **form})
+    assert r.status_code == 302 and r.headers["Location"] == location
 
 
 @pytest.mark.parametrize("month", ["2026-05\n", "\uff12\uff10\uff12\uff16-\uff10\uff15"])

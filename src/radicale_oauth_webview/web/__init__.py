@@ -87,7 +87,7 @@ def _day_arg(text: str) -> Optional[date]:
 
 
 def _back_url(origin: str, at: str, default_day: date) -> tuple[str, str]:
-    """(address, label) of the link from an event back to the view it came from.
+    """(address, label) of the way back to the month or agenda view a request names.
 
     Only the two view names count and url_for() builds the address, so nothing in
     the request can point the link elsewhere. Otherwise it is default_day's month.
@@ -559,18 +559,22 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         client = dav()
         colls = client.list_collections()
         cals = [c for c in colls if c.events]
+        hidden = store.hidden_calendars(user())
         skipped = calview.Skipped()
-        events = _load_events(client, cals, datetime.combine(grid_start, time(), zone),
+        events = _load_events(client, [c for c in cals if c.id not in hidden],
+                              datetime.combine(grid_start, time(), zone),
                               datetime.combine(grid_end, time(), zone), skipped)
         prev_m = date(year, month, 1) - timedelta(days=1)
         next_m = date(year, month, 28) + timedelta(days=7)
+        month_at = f"{year:04d}-{month:02d}"
         return render_template(
-            "calendar_month.html", nav="calendar", calendars=cals,
+            "calendar_month.html", nav="calendar", calendars=cals, hidden=hidden,
+            legend_from="month", legend_at=month_at,
             weeks=calview.build_month(year, month, week_start, events, today, skipped),
             skipped=skipped,
             headers=calview.weekday_headers(week_start),
             title=f"{date(year, month, 1):%B %Y}",
-            month_at=f"{year:04d}-{month:02d}",
+            month_at=month_at,
             # None, which url_for() leaves out, opens the agenda at today.
             agenda_start=(None if (year, month) == (today.year, today.month)
                           else date(year, month, 1).isoformat()),
@@ -585,15 +589,33 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         last = first + timedelta(days=59)
         client = dav()
         cals = [c for c in client.list_collections() if c.events]
+        hidden = store.hidden_calendars(user())
         skipped = calview.Skipped()
-        events = _load_events(client, cals, datetime.combine(first, time(), zone),
+        events = _load_events(client, [c for c in cals if c.id not in hidden],
+                              datetime.combine(first, time(), zone),
                               datetime.combine(last + timedelta(days=1), time(), zone), skipped)
         return render_template(
-            "calendar_agenda.html", nav="calendar", calendars=cals,
+            "calendar_agenda.html", nav="calendar", calendars=cals, hidden=hidden,
+            legend_from="agenda", legend_at=first.isoformat(),
             days=calview.agenda(events, first, last, skipped), skipped=skipped,
             first=first, last=last, today=today,
             prev=(first - timedelta(days=60)).isoformat(),
             next=(last + timedelta(days=1)).isoformat())
+
+    @app.post("/calendar/visibility")
+    @login_required
+    def set_visibility():
+        # Change only what the form listed: a calendar it didn't, such as one created
+        # since the page was loaded, stays hidden or visible as it was. Ids of
+        # calendars the user doesn't have are dropped.
+        listed = set(request.form.getlist("listed"))
+        unchecked = listed - set(request.form.getlist("show"))
+        current = {c.id for c in dav().list_collections() if c.events}
+        unlisted = store.hidden_calendars(user()) - listed
+        store.set_hidden_calendars(user(), current & (unchecked | unlisted))
+        back, _ = _back_url(request.form.get("from", ""), request.form.get("at", ""),
+                            datetime.now(tz()).date())
+        return redirect(back)
 
     @app.get("/event")
     @login_required

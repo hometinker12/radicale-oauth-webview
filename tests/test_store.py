@@ -66,6 +66,32 @@ def test_session_keys(store):
     assert store.session_key("carol")
 
 
+def test_hidden_calendars_are_replaced_per_user(store):
+    assert store.hidden_calendars("alice") == set()
+    store.set_hidden_calendars("alice", {"a", "b"})
+    store.set_hidden_calendars("bob", {"a"})
+    store.set_hidden_calendars("alice", {"b", "c"})
+    assert store.hidden_calendars("alice") == {"b", "c"}
+    assert store.hidden_calendars("bob") == {"a"}
+    store.set_hidden_calendars("alice", set())
+    assert store.hidden_calendars("alice") == set()
+    assert store.hidden_calendars("bob") == {"a"}
+
+
+def test_hidden_calendars_are_replaced_all_or_nothing(store):
+    store.set_hidden_calendars("alice", {"a"})
+    c = sqlite3.connect(store.path)
+    try:
+        with c:  # the new row is refused, after the old ones were deleted
+            c.execute("CREATE TRIGGER refuse BEFORE INSERT ON hidden_calendars"
+                      " BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    finally:
+        c.close()
+    with pytest.raises(sqlite3.IntegrityError, match="refused"):
+        store.set_hidden_calendars("alice", {"b"})
+    assert store.hidden_calendars("alice") == {"a"}
+
+
 def test_last_used_throttled(store, monkeypatch):
     _, pw = store.create("alice", "Phone")
     now = [1_000_000]
@@ -437,7 +463,7 @@ def test_new_database_is_at_the_latest_version(tmp_path):
     version, objects = _schema(path)
     assert version == len(store_mod.MIGRATIONS)
     assert {"app_passwords", "idx_app_passwords_username", "user_settings",
-            "web_sessions"} <= {name for _, name, _ in objects}
+            "web_sessions", "hidden_calendars"} <= {name for _, name, _ in objects}
     Store(path)
     assert _schema(path) == (version, objects)
 
@@ -525,6 +551,20 @@ def test_database_from_before_read_only_is_migrated(tmp_path):
     assert [(e.id, e.read_only) for e in store.list()] == [("a1", False)]
     entry, ro = store.create("alice", "Display", read_only=True)
     assert store.access("alice", ro) == (entry.id, True)
+
+
+def test_version_1_database_gets_hidden_calendars(tmp_path, monkeypatch):
+    path = str(tmp_path / "apppass.db")
+    saved = store_mod.UserSettings("Europe/Paris", 0, True)
+    with monkeypatch.context() as m:
+        m.setattr(store_mod, "MIGRATIONS", store_mod.MIGRATIONS[:1])
+        Store(path).save_settings("alice", saved)
+    assert _schema(path)[0] == 1
+    store = Store(path)
+    assert _schema(path)[0] == len(store_mod.MIGRATIONS)
+    store.set_hidden_calendars("alice", {"a"})
+    assert store.hidden_calendars("alice") == {"a"}
+    assert store.get_settings("alice") == saved
 
 
 def test_second_start_takes_no_write_lock(tmp_path):
@@ -827,16 +867,20 @@ def _set_revoked_at(db, entry_id, when):
 
 
 def _user_with_everything(store, username):
-    """Two app passwords (one revoked), saved settings and a session key."""
+    """Two app passwords (one revoked), saved settings, two hidden calendars and a
+    session key."""
     _, password = store.create(username, "Phone")
     old, _ = store.create(username, "Old phone")
     store.revoke(old.id)
     store.save_settings(username, store_mod.UserSettings("Europe/Paris", 0, True))
+    store.set_hidden_calendars(username, {"a", "b"})
     return password, store.session_key(username, create=True)
 
 
-_EVERYTHING = {"app_passwords": 2, "user_settings": 1, "web_sessions": 1}
-_NOTHING = {"app_passwords": 0, "user_settings": 0, "web_sessions": 0}
+_EVERYTHING = {"app_passwords": 2, "user_settings": 1, "hidden_calendars": 2,
+               "web_sessions": 1}
+_NOTHING = {"app_passwords": 0, "user_settings": 0, "hidden_calendars": 0,
+            "web_sessions": 0}
 
 
 def test_cli_delete_user(tmp_path, capsys):
@@ -851,6 +895,7 @@ def test_cli_delete_user(tmp_path, capsys):
         "deleted for alice:\n"
         "  app password entries: 2\n"
         "  display settings:     1\n"
+        "  hidden calendars:     2\n"
         "  web session key:      1\n"
         "Calendars and address books are not deleted: they stay in"
         " data/collections/collection-root/alice/.\n")
@@ -861,6 +906,7 @@ def test_cli_delete_user(tmp_path, capsys):
     assert store.user_rows("bob") == _EVERYTHING
     assert store.list("bob", include_revoked=True) == bob_entries
     assert store.get_settings("bob") == store_mod.UserSettings("Europe/Paris", 0, True)
+    assert store.hidden_calendars("bob") == {"a", "b"}
     assert store.session_key("bob") == bob_key
     assert store.verify("bob", bobs)
 
@@ -875,6 +921,7 @@ def test_cli_delete_user_without_yes_deletes_nothing(tmp_path, capsys):
     assert captured.out.startswith("would delete for alice:\n"
                                    "  app password entries: 2\n"
                                    "  display settings:     1\n"
+                                   "  hidden calendars:     2\n"
                                    "  web session key:      1\n")
     assert "data/collections/collection-root/alice/" in captured.out
     assert captured.err == "error: nothing was deleted; add --yes to delete\n"
@@ -905,7 +952,8 @@ def test_cli_delete_user_refuses_an_unknown_or_invalid_name(
     assert store.verify("alice", password)
 
 
-@pytest.mark.parametrize("left", ["web_sessions", "user_settings", "app_passwords"])
+@pytest.mark.parametrize("left", ["web_sessions", "user_settings", "hidden_calendars",
+                                  "app_passwords"])
 def test_cli_delete_user_with_rows_in_only_one_table(tmp_path, left):
     db = str(tmp_path / "cli.db")
     store = Store(db)
@@ -913,6 +961,8 @@ def test_cli_delete_user_with_rows_in_only_one_table(tmp_path, left):
         store.session_key("alice", create=True)
     elif left == "user_settings":
         store.save_settings("alice", store_mod.UserSettings("Europe/Paris"))
+    elif left == "hidden_calendars":
+        store.set_hidden_calendars("alice", {"a"})
     else:  # created with the CLI, then revoked
         store.create("alice", "Phone")
         store.revoke_all("alice")

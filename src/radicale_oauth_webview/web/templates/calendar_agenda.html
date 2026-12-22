@@ -34,6 +34,6 @@
   {% endfor %}
 </ol>
 {% elif calendars %}
-<p class="empty">Nothing scheduled in these 60 days.</p>
+<p class="empty">Nothing scheduled in these 60 days{% if calendars | selectattr('id', 'in', hidden) | first %} in the calendars shown{% endif %}.</p>
 {% endif %}
 {% endblock %}

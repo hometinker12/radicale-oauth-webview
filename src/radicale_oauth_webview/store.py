@@ -1,10 +1,10 @@
-"""SQLite store for per-device app passwords, settings and web session keys.
+"""SQLite store for per-device app passwords, user settings and web session keys.
 
 Shared by the Radicale auth plugin (access, mark_used) and the web app/CLI (create, list,
-revoke; the web app also keeps settings and session keys here). App passwords
-are long random secrets generated here, so they are stored as SHA-256 digests:
-a slow KDF (bcrypt/argon2) adds nothing against a ~119-bit secret and would
-make every CalDAV request expensive.
+revoke; the web app also keeps settings, hidden calendars and session keys
+here). App passwords are long random secrets generated here, so they are stored
+as SHA-256 digests: a slow KDF (bcrypt/argon2) adds nothing against a ~119-bit
+secret and would make every CalDAV request expensive.
 """
 
 from __future__ import annotations
@@ -88,6 +88,15 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ("ALTER TABLE app_passwords ADD COLUMN expires_at INTEGER",),
     # 1 for a password that may read but not write.
     ("ALTER TABLE app_passwords ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",),
+    (
+        """
+        CREATE TABLE IF NOT EXISTS hidden_calendars (
+            username      TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+            PRIMARY KEY (username, collection_id)
+        )
+        """,
+    ),
 )
 
 
@@ -218,7 +227,7 @@ class UserSettings:
 
 class Store:
     # Every table with rows that belong to a user; delete_user() empties them all.
-    _USER_TABLES = ("app_passwords", "user_settings", "web_sessions")
+    _USER_TABLES = ("app_passwords", "user_settings", "hidden_calendars", "web_sessions")
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path or db_path()
@@ -344,6 +353,20 @@ class Store:
                 " timezone = excluded.timezone, week_start = excluded.week_start,"
                 " clock24 = excluded.clock24",
                 (username, settings.timezone, settings.week_start, int(settings.clock24)))
+
+    def hidden_calendars(self, username: str) -> set[str]:
+        """The ids of the calendars the user left out of the month and agenda views."""
+        with self._conn() as c:
+            return {row["collection_id"] for row in c.execute(
+                "SELECT collection_id FROM hidden_calendars WHERE username = ?",
+                (username,))}
+
+    def set_hidden_calendars(self, username: str, collection_ids: set[str]) -> None:
+        """Replace which of the user's calendars are hidden, in one transaction."""
+        with self._conn() as c:
+            c.execute("DELETE FROM hidden_calendars WHERE username = ?", (username,))
+            c.executemany("INSERT INTO hidden_calendars (username, collection_id)"
+                          " VALUES (?, ?)", [(username, cid) for cid in collection_ids])
 
     def session_key(self, username: str, create: bool = False) -> Optional[str]:
         """The key every web session of the user carries, or None if it has none.

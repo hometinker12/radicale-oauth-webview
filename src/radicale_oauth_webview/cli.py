@@ -68,7 +68,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("username")
 
     p = sub.add_parser("delete-user", help="delete a former user's app password entries,"
-                                           " display settings and web session key")
+                                           " display settings, hidden calendar"
+                                           " choices and web session key")
     p.add_argument("username")
     p.add_argument("--yes", action="store_true",
                    help="delete; without it, only show what would be deleted")
@@ -165,6 +166,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"{'deleted' if args.yes else 'would delete'} for {args.username}:")
         print(f"  app password entries: {counts['app_passwords']}")
         print(f"  display settings:     {counts['user_settings']}")
+        print(f"  hidden calendars:     {counts['hidden_calendars']}")
         print(f"  web session key:      {counts['web_sessions']}")
         print("Calendars and address books are not deleted: they stay in"
               f" data/collections/collection-root/{args.username}/.")

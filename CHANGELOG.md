@@ -26,9 +26,9 @@ All notable changes to this project are documented here. The format follows
   images as before. Compose can't build an image named by digest, so leave them unset
   when you use `--build`; see README.md.
 - `radicale-apppass delete-user USERNAME --yes` deletes a former user's app password
-  entries, display settings and web session key, which also stops their devices syncing
-  and ends their web sessions. Without `--yes` it only shows what would be deleted.
-  Calendars and address books are not touched.
+  entries, display settings, hidden calendar choices and web session key, which also
+  stops their devices syncing and ends their web sessions. Without `--yes` it only shows
+  what would be deleted. Calendars and address books are not touched.
 - The web app logs an `audit action=...` line for sign-ins, refused sign-ins, sign-outs,
   app passwords created and revoked, and collections created, renamed and deleted. See
   README.md. The warning for a sign-in error sent back to `/callback` now escapes quotes,
@@ -43,6 +43,7 @@ All notable changes to this project are documented here. The format follows
   `RADICALE_URL` is set). If that value can't be parsed as a URL, the iPhone, iPad and Mac
   steps are left out and a warning is logged.
 - The week can start on Saturday.
+- Show or hide calendars in the month and agenda views; the choice is saved per user.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

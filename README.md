@@ -25,7 +25,8 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 
 - **Web calendar**: month and agenda views, event details, recurring events and
   timezones handled, color per calendar, task lists with due dates and overdue flags
-  (a recurring task shows its next open occurrence).
+  (a recurring task shows its next open occurrence). Show or hide calendars in the month
+  and agenda views; the choice is saved per user.
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
   create and revoke app passwords, optionally expiring or read-only, with "last synced"
@@ -102,9 +103,9 @@ Month view on a phone:
      step 1, and the OIDC client secret at the identity provider, if you use one), move
      `data/apppass/apppass.db*` out of `data/` (as root or uid 1000) and never restore
      them, and run `docker compose up -d`. A new, empty database is created: every app
-     password and web session ends, display settings are reset, and users create new
-     app passwords. Docker access on the host amounts to root on it, so treat the host,
-     and any backups kept on it, as compromised.
+     password and web session ends, display settings and hidden calendar choices are
+     reset, and users create new app passwords. Docker access on the host amounts to
+     root on it, so treat the host, and any backups kept on it, as compromised.
 - **Web app**: authorization code flow with PKCE; claim → username mapping rejects unsafe
   names and unverified emails; optional group allow-list; CSRF token on every POST
   (a POST without a signed-in session is refused before its body is read); request bodies
@@ -388,8 +389,8 @@ after restoring).
 
 `delete-user USERNAME --yes` is for a user who has left. It deletes all of their rows in
 the app password database (`data/apppass/apppass.db`): app password entries, revoked and
-expired ones included (so their history is gone from `list --all`), display settings and web
-session key.
+expired ones included (so their history is gone from `list --all`), display settings, hidden
+calendar choices and web session key.
 Their devices stop syncing and their web sessions end. Without `--yes` it deletes nothing,
 shows how many rows there are and exits with status 2. Calendars and address books are not
 touched; see [Removing a user](#removing-a-user).
@@ -448,8 +449,8 @@ one reverse proxy.
    sessions and revokes all of their app passwords, so their devices stop syncing at once.
    Without it, their devices keep syncing, and a web session that is already open lasts up
    to 12 hours. Run it after step 1, or the user can sign in again and create new ones.
-3. `revoke-user` leaves their display settings, a web session key and the revoked app
-   password entries (device names, dates and password digests) in
+3. `revoke-user` leaves their display settings, hidden calendar choices, a web session key
+   and the revoked app password entries (device names, dates and password digests) in
    `data/apppass/apppass.db`. To delete those rows, run
    `docker compose exec radicale /app/bin/radicale-apppass delete-user alice --yes`. It
    also ends their web sessions and device logins, so if you don't need the record of
