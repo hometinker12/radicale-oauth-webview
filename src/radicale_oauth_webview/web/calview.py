@@ -19,6 +19,7 @@ import icalendar
 from icalendar.timezone import tzp
 import recurring_ical_events
 
+from radicale_oauth_webview.web import edits
 from radicale_oauth_webview.web.dav import Collection
 from radicale_oauth_webview.web.logsafe import log_safe
 
@@ -770,6 +771,7 @@ class Task:
     overdue: bool
     item: str = ""
     editable: bool = False  # whether the page may offer to complete or reopen it
+    rid: str = ""  # the occurrence shown, of a repeating task that is editable
 
 
 def _task_when(comp, name: str) -> Optional[When]:
@@ -796,6 +798,13 @@ TASK_FIRST_WINDOW = timedelta(days=31)
 TASK_SEARCH_AHEAD = timedelta(days=5 * 366)
 # Set on a VTODO without DUE: expansion gives every occurrence one.
 _NO_DUE = "X-ROWV-NO-DUE"
+# Set on a changed occurrence, to its position among the item's VTODOs, so that
+# the occurrence a row shows says which VTODO describes it, if any does.
+_SOURCE = "X-ROWV-SOURCE"
+
+
+def _repeats(comp) -> bool:
+    return "RRULE" in comp or "RDATE" in comp
 
 
 def _done(comp) -> bool:
@@ -850,15 +859,19 @@ def _complete_override(override, master) -> None:
             override[name] = master[name]
 
 
+def _rdates(comp) -> Iterator[When]:
+    """The dates and times in a component's RDATEs; of a period, its start."""
+    rdates = comp.get("RDATE") or []
+    for prop in rdates if isinstance(rdates, list) else [rdates]:
+        for entry in prop.dts:
+            yield entry.dt[0] if isinstance(entry.dt, tuple) else entry.dt
+
+
 def _goes_on(master, anchor: datetime, last: datetime, tz: tzinfo) -> bool:
     """Whether an RDATE or RRULE of ``master`` has a date after ``last``. An
     UNTIL after ``last`` counts as one."""
-    rdates = master.get("RDATE") or []
-    for prop in rdates if isinstance(rdates, list) else [rdates]:
-        for entry in prop.dts:
-            value = entry.dt[0] if isinstance(entry.dt, tuple) else entry.dt  # a period
-            if _as_datetime(value, tz) > last:
-                return True
+    if any(_as_datetime(value, tz) > last for value in _rdates(master)):
+        return True
     rules = master.get("RRULE") or []
     for rule in rules if isinstance(rules, list) else [rules]:
         if rule.get("UNTIL"):
@@ -883,6 +896,10 @@ def _series_state(cal: icalendar.Calendar, master, tz: tzinfo, now: datetime):
         raise ValueError("no DTSTART or DUE to repeat from")
     anchor = _as_datetime(start.dt, tz)
     uid = str(master.get("UID", ""))
+    for index, comp in enumerate(cal.walk("VTODO")):
+        comp.pop(_SOURCE, None)
+        if "RECURRENCE-ID" in comp:
+            comp[_SOURCE] = str(index)
     # A bare list: icalendar types c["..."] as any property type, most without .dt.
     comps: list = [c for c in cal.walk("VTODO") if str(c.get("UID", "")) == uid]
     overrides = [c for c in comps if c.get("RECURRENCE-ID") is not None]
@@ -926,8 +943,14 @@ def _series_state(cal: icalendar.Calendar, master, tz: tzinfo, now: datetime):
         window *= 2
     if not still_open and not ended and _goes_on(master, anchor, last, tz):
         raise ExpansionLimit("no open occurrence in the searched years")
-    chosen = (min(still_open, key=when) if still_open
-              else max(found, key=when, default=None))
+    # Moved occurrences can share a time, and the library's order for them varies
+    # from one parse to the next: the original date decides, so that the page and
+    # a change to it choose the same one.
+    def place(comp) -> tuple[datetime, datetime]:
+        return when(comp), _as_datetime(comp["RECURRENCE-ID"].dt, tz)
+
+    chosen = (min(still_open, key=place) if still_open
+              else max(found, key=place, default=None))
     if chosen is not None and _NO_DUE in chosen:
         chosen.pop("DUE", None)
     return chosen
@@ -957,6 +980,122 @@ def _task(comp, tz: tzinfo, now: datetime) -> Task:
                 description=_text(comp, "DESCRIPTION"), overdue=overdue and not completed)
 
 
+def _one_task(cal: icalendar.Calendar, todos: list) -> bool:
+    """Whether the item's VTODOs all sit directly in the calendar and are one
+    task: one without RECURRENCE-ID and changed occurrences of it."""
+    direct = {id(part) for part in cal.subcomponents}
+    return (all(id(todo) in direct for todo in todos)
+            and sum("RECURRENCE-ID" not in todo for todo in todos) == 1
+            and len({str(todo.get("UID", "")) for todo in todos}) == 1)
+
+
+def _takes_changes(cal: icalendar.Calendar, todos: list) -> bool:
+    """Whether a repeating task in this item can be changed, as far as the other
+    VTODOs go. It looks at all of them: ask once per item, not once per row."""
+    # A change "to this and all later occurrences" also describes later ones,
+    # which a new changed occurrence copied from the series would not take over.
+    # A RECURRENCE-ID given twice can't be read.
+    return _one_task(cal, todos) and not any(
+        "RECURRENCE-ID" in t and (isinstance(t["RECURRENCE-ID"], list) or _this_and_future(t))
+        for t in todos)
+
+
+def _written_as(value: When, like: When) -> When:
+    """``value`` as the same kind of date or time as ``like``, and in its zone, to
+    be written the way ``like`` is. ValueError if it can't be."""
+    if not isinstance(like, datetime):
+        if isinstance(value, datetime):
+            raise ValueError("a time in a series of dates")
+        return value
+    if not isinstance(value, datetime) or (value.tzinfo is None) != (like.tzinfo is None):
+        raise ValueError("not the kind of time the series has")
+    return value if like.tzinfo is None else value.astimezone(like.tzinfo)
+
+
+def _has_times(master) -> bool:
+    """Whether an RDATE or RRULE of a series gives times of day, rather than
+    only dates."""
+    if any(isinstance(value, datetime) for value in _rdates(master)):
+        return True
+    rules = master.get("RRULE") or []
+    return any(any(part in rule for part in ("BYHOUR", "BYMINUTE", "BYSECOND"))
+               or str(rule.get("FREQ", [""])[0]).upper() in ("HOURLY", "MINUTELY", "SECONDLY")
+               for rule in (rules if isinstance(rules, list) else [rules]))
+
+
+def _change_target(cal: icalendar.Calendar, master, shown,
+                   tz: tzinfo) -> Optional[edits.Occurrence]:
+    """Where a change to the row that shows ``shown`` for the recurring task
+    ``master`` goes, or None if the web app can't make it. Only for an item that
+    _takes_changes()."""
+    if shown is master:  # a completed series
+        return edits.Occurrence(
+            "", next(i for i, t in enumerate(cal.walk("VTODO")) if t is master))
+    rid = _rid_text(shown, tz)
+    if not rid:
+        return None
+    start, due = master.get("DTSTART"), master.get("DUE")
+    anchor = master.get("DTSTART", due).dt
+    # In a series of dates, expansion turns a time into its date, which a changed
+    # occurrence for that date, old or new, would then not replace.
+    if not isinstance(anchor, datetime) and _has_times(master):
+        return None
+    if _SOURCE in shown:
+        return edits.Occurrence(rid, int(shown[_SOURCE]))
+    try:
+        return edits.Occurrence(
+            rid, None,
+            recurrence_id=_written_as(shown["RECURRENCE-ID"].dt, anchor),
+            start=None if start is None else _written_as(shown["DTSTART"].dt, start.dt),
+            due=None if due is None else _written_as(shown["DUE"].dt, due.dt))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _repeating_row(cal: icalendar.Calendar, master, takes_changes: bool, tz: tzinfo,
+                   now: datetime, deadline: Optional[float]
+                   ) -> tuple[Optional[Task], Optional[edits.Occurrence]]:
+    """The row for the recurring task ``master``, None to leave it out, and where
+    a change to that row goes, None if the web app can't make one. Raises if the
+    occurrences can't be worked out. ``takes_changes`` is _takes_changes() of the
+    item."""
+    with _item_deadline(deadline):
+        _check_deadline()  # a completed series has no search that would check it
+        # A completed series is completed, whatever its occurrences say.
+        shown = master if _done(master) else _series_state(cal, master, tz, now)
+        if shown is None:
+            return None, None
+        target = _change_target(cal, master, shown, tz) if takes_changes else None
+        return _task(shown, tz, now), target
+
+
+def task_occurrence(item: str, ics: str, tz: tzinfo, now: datetime,
+                    deadline: float) -> Optional[edits.Occurrence]:
+    """The occurrence that a change to the item's recurring task is for: the one
+    its row shows on a page made with the same ``tz`` and ``now``.
+
+    None for an item without a recurring task, which is changed as it is.
+    edits.NotEditable if the page offers no change for the series.
+    """
+    cal = _parse(ics)
+    if cal is None:
+        return None
+    master = next((t for t in cal.walk("VTODO") if "RECURRENCE-ID" not in t), None)
+    if master is None or not _repeats(master):
+        return None
+    target = None
+    if not _cancelled(master):
+        try:
+            takes_changes = _takes_changes(cal, cal.walk("VTODO"))
+            target = _repeating_row(cal, master, takes_changes, tz, now, deadline)[1]
+        except Exception as e:
+            log.warning("can't work out the occurrences of the task in %s: %s",
+                        log_safe(item), _err(e))
+    if target is None:
+        raise edits.NotEditable("this repeating task can't be changed")
+    return target
+
+
 def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
                 deadline: Optional[float] = None,
                 skipped: Optional[Skipped] = None) -> list[Task]:
@@ -978,10 +1117,10 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
         todos = cal.walk("VTODO")
         # A change goes to the VTODO directly under VCALENDAR: with a second one,
         # nested or not, a row's button could change another task than the row's.
-        # Changing one occurrence of a repeating task isn't supported.
+        # For a repeating task, _takes_changes() and _change_target() decide instead.
         editable = (len(todos) == 1 and any(part is todos[0] for part in cal.subcomponents)
-                    and not any(name in todos[0]
-                                for name in ("RRULE", "RDATE", "RECURRENCE-ID")))
+                    and "RECURRENCE-ID" not in todos[0])
+        takes_changes = _takes_changes(cal, todos)
         for comp in todos:
             if comp.get("RECURRENCE-ID") is not None or _cancelled(comp):
                 continue
@@ -997,18 +1136,19 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
                             log_safe(item), _err(e))
                 skipped.items += 1
                 continue
-            # A completed series is completed, whatever its occurrences say.
-            if not task.completed and (comp.get("RRULE") or comp.get("RDATE")):
+            target, can_change = None, editable
+            if _repeats(comp):
+                can_change = False
                 try:
-                    with _item_deadline(deadline):
-                        shown = _series_state(cal, comp, tz, now)
-                    task = None if shown is None else _task(shown, tz, now)
+                    task, target = _repeating_row(cal, comp, takes_changes, tz, now, deadline)
                 except Exception as e:  # keep the row, as the series itself has it
                     log.warning("can't work out the occurrences of the task in %s: %s",
                                 log_safe(item), _err(e))
                     skipped.items += 1
             if task is not None:
-                task.item, task.editable = item, editable
+                if target is not None:
+                    can_change, task.rid = True, target.rid
+                task.item, task.editable = item, can_change
                 tasks.append(task)
 
     def key(t: Task):

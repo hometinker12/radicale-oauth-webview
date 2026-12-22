@@ -813,18 +813,28 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             raise DavConflict(f"{coll.href}{item} is not the version the form was made from")
         return item, ics, etag
 
-    def _change_task(change: Callable[[str, datetime], str], action: str, done: str):
+    def _change_task(change: Callable[[str, datetime, Optional[edits.Occurrence]], str],
+                     action: str, done: str):
         client = dav()
         coll = collection_or_404(client, request.form.get("c", ""))
         if not coll.tasks:
             abort(404)
         item, ics, etag = _item_form(client, coll)
+        zone = tz()
         try:
-            changed = change(ics, datetime.now(timezone.utc))
+            # Of a repeating task, only the occurrence its row showed is changed.
+            with calview.expansion_turn() as deadline:
+                occurrence = calview.task_occurrence(item, ics, zone, datetime.now(zone),
+                                                     deadline)
+                # The item can be the same and show another occurrence, say after a
+                # change of time zone.
+                if occurrence is not None and occurrence.rid != request.form.get("rid", ""):
+                    raise DavConflict(f"{coll.href}{item} now shows another occurrence")
+                changed = change(ics, datetime.now(timezone.utc), occurrence)
         except LookupError:
             abort(404)
         except edits.NotEditable:
-            abort(400, "Repeating tasks can't be changed here yet. Use your tasks app.")
+            abort(400, "This repeating task can't be changed here. Use your tasks app.")
         client.put_item(coll, item, changed, etag)  # refused if it changed since the read
         audit(action, user(), collection=coll.id, item=item)
         flash(done)

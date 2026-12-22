@@ -35,7 +35,7 @@ from authlib.integrations.base_client.errors import OAuthError
 from flask import Request
 from werkzeug.test import EnvironBuilder, run_wsgi_app
 
-from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
+from radicale_oauth_webview.web import calview, create_app, fmt_clock, icaledit, username_from_claims
 from radicale_oauth_webview.web.dav import (DavClient, DavConflict, DavError, DavNotFound,
                                             clean_color)
 from radicale_oauth_webview import service, web
@@ -3167,6 +3167,22 @@ def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
         # Waiting for Radicale in a turn would hold up every other calendar page.
         assert requested and not any(requested), path
 
+    client.put_item(chores, "w.ics", series("DUE;VALUE=DATE:20990105", _WEEKLY))
+    fields = next(f for _, f, _ in task_forms(c) if f["i"] == "w.ics")
+    parsed.clear()
+    requested.clear()
+    read_lines = icaledit.parse
+
+    def watched_lines(text):
+        parsed.append(calview._turn_lock.locked())
+        return read_lines(text)
+
+    with monkeypatch.context() as m:
+        m.setattr(icaledit, "parse", watched_lines)
+        assert c.post("/tasks/complete", data=fields).status_code == 302
+    assert len(parsed) == 2 and all(parsed)  # to find the occurrence, and to change it
+    assert requested and not any(requested)
+
 
 def test_turn_deadline_starts_when_the_turn_does():
     deadlines, holding = [], threading.Event()
@@ -3663,31 +3679,266 @@ def test_task_write_refuses_bad_input(app, action, target, status):
     assert [client.get_item(coll, name) for coll, name in items] == before
 
 
-_REPEAT = "DTSTART;VALUE=DATE:20990105\r\n"
-_WEEKLY = TODO.replace("DUE;VALUE=DATE:20991231\r\n",
-                       _REPEAT + "RRULE:FREQ=WEEKLY;COUNT=3\r\n")
 _OVERRIDE = ("BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Moved\r\n"
              "RECURRENCE-ID;VALUE=DATE:20990105\r\nDUE;VALUE=DATE:20990106\r\nEND:VTODO\r\n")
 
 
 @pytest.mark.parametrize("ics, status", [
-    (_WEEKLY, 400),
-    (TODO.replace("DUE;VALUE=DATE:20991231\r\n", _REPEAT + "RDATE;VALUE=DATE:20990112\r\n"), 400),
-    (with_props(_WEEKLY, "STATUS:COMPLETED"), 400),  # listed as completed: no Reopen
-    # A changed occurrence is enough, with or without the task it changes.
+    # A changed occurrence of a task that doesn't repeat, with or without that task.
     (TODO.replace("END:VCALENDAR", _OVERRIDE + "END:VCALENDAR"), 400),
     ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\n" + _OVERRIDE + "END:VCALENDAR\r\n", 404),
-], ids=["rrule", "rdate", "completed series", "override", "override alone"])
-def test_recurring_task_has_no_complete_button_and_post_is_refused(app, ics, status):
+], ids=["override", "override alone"])
+def test_task_with_a_changed_occurrence_only_has_no_button(app, ics, status):
     c, client, lst = task_list(app, {"t1.ics": ics})
     assert task_forms(c) == []
     before, etag = client.get_item_with_etag(lst, "t1.ics")
     for action in ("/tasks/complete", "/tasks/reopen"):
         r = c.post(action, data={"csrf": "tok", "c": lst.id, "i": "t1.ics", "etag": etag})
         assert r.status_code == status, action
-        if status == 400:
-            assert b"Repeating tasks" in r.data
     assert client.get_item(lst, "t1.ics") == before
+
+
+def series(*lines, changed=()):
+    """A recurring task with these lines, and a changed occurrence for each list
+    of lines in ``changed``."""
+    todos = "".join(
+        "\r\n".join(["BEGIN:VTODO", "UID:w", "DTSTAMP:20260101T000000Z", *own,
+                     "END:VTODO", ""])
+        for own in [["SUMMARY:Water plants", *lines], *changed])
+    return f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\n{todos}END:VCALENDAR\r\n"
+
+
+def series_parts(ics):
+    """(the series' VTODO, its changed occurrences in the order of their RECURRENCE-ID)."""
+    todos = re.findall(r"BEGIN:VTODO\r\n.*?END:VTODO\r\n", ics, re.S)
+    [master] = [t for t in todos if not prop_values(t, "RECURRENCE-ID")]
+    return master, sorted((t for t in todos if t != master),
+                          key=lambda t: prop_values(t, "RECURRENCE-ID")[0].rpartition(":")[2])
+
+
+def open_due(client):
+    """The due date of each open task, as the tasks page shows it."""
+    body = client.get("/tasks").get_data(as_text=True).split("<details>")[0]
+    return re.findall(r'<span class="due">(?:Overdue \S+ )?\w{3}, (\w{3} \d+, \d{4})', body)
+
+
+def press(client, label):
+    """Send the one task form of the page, which must be a ``label`` button."""
+    [(action, fields, shown)] = task_forms(client)
+    assert shown == f"{label} Water plants"
+    assert client.post(action, data=fields).status_code == 302
+
+
+def date_lines(todo):
+    return sorted(line for line in todo.split("\r\n")
+                  if re.split("[;:]", line)[0] in ("RECURRENCE-ID", "DTSTART", "DUE",
+                                                   "DURATION", "RRULE", "RDATE"))
+
+
+_DUBLIN = ";TZID=Europe/Dublin:"
+_WEEKLY = "RRULE:FREQ=WEEKLY;COUNT=3"
+
+
+@pytest.mark.parametrize("lines, before, expected", [
+    pytest.param(
+        ["DUE;VALUE=DATE:20990105", _WEEKLY], "Jan 5, 2099",
+        [(["RECURRENCE-ID;VALUE=DATE:20990105", "DUE;VALUE=DATE:20990105"], "Jan 12, 2099"),
+         (["RECURRENCE-ID;VALUE=DATE:20990112", "DUE;VALUE=DATE:20990112"], "Jan 19, 2099")],
+        id="all day, DUE only"),
+    pytest.param(
+        ["DTSTART;VALUE=DATE:20990105", "RDATE;VALUE=DATE:20990112",
+         "DUE;VALUE=DATE:20990106"], "Jan 6, 2099",
+        [(["RECURRENCE-ID;VALUE=DATE:20990105", "DTSTART;VALUE=DATE:20990105",
+           "DUE;VALUE=DATE:20990106"], "Jan 13, 2099")],
+        id="RDATE"),
+    # Summer time starts on 2026-03-29: the times stay the same on the wall.
+    pytest.param(
+        [f"DTSTART{_DUBLIN}20260321T090000", f"DUE{_DUBLIN}20260322T170000", _WEEKLY],
+        "Mar 22, 2026",
+        [([f"RECURRENCE-ID{_DUBLIN}20260321T090000", f"DTSTART{_DUBLIN}20260321T090000",
+           f"DUE{_DUBLIN}20260322T170000"], "Mar 29, 2026"),
+         ([f"RECURRENCE-ID{_DUBLIN}20260328T090000", f"DTSTART{_DUBLIN}20260328T090000",
+           f"DUE{_DUBLIN}20260329T170000"], "Apr 5, 2026")],
+        id="time zone across a DST change"),
+    # No DUE: the rows show none, and the next one is told by what it writes.
+    pytest.param(
+        ["DTSTART:20990105T090000Z", "DURATION:P1D", _WEEKLY], None,
+        [(["RECURRENCE-ID:20990105T090000Z", "DTSTART:20990105T090000Z", "DURATION:P1D"], None),
+         (["RECURRENCE-ID:20990112T090000Z", "DTSTART:20990112T090000Z", "DURATION:P1D"], None)],
+        id="DURATION"),
+    pytest.param(
+        ["DTSTART:20990105T090000Z", "DUE:20990106T170000Z", _WEEKLY], "Jan 6, 2099",
+        [(["RECURRENCE-ID:20990105T090000Z", "DTSTART:20990105T090000Z",
+           "DUE:20990106T170000Z"], "Jan 13, 2099")],
+        id="UTC"),
+])
+def test_complete_recurring_task_completes_the_shown_occurrence(app, lines, before, expected):
+    c, client, lst = task_list(app, {"w.ics": series(*lines)})
+    master = series_parts(client.get_item(lst, "w.ics"))[0]
+    assert open_due(c) == ([before] if before else [])
+    for n, (dates, after) in enumerate(expected):
+        press(c, "Complete")
+        stored_master, changed = series_parts(client.get_item(lst, "w.ics"))
+        assert stored_master == master  # its RRULE as it was, and no STATUS
+        assert len(changed) == n + 1
+        assert date_lines(changed[n]) == sorted(dates)
+        assert prop_values(changed[n], "STATUS") == ["COMPLETED"]
+        assert prop_values(changed[n], "PERCENT-COMPLETE") == ["100"]
+        assert len(prop_values(changed[n], "COMPLETED")) == 1
+        assert open_due(c) == ([after] if after else [])
+
+
+def test_completed_occurrence_keeps_the_alarm_and_other_properties(app, caplog):
+    alarm = ["BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER;RELATED=END:-PT15M",
+             "DESCRIPTION:Reminder", "END:VALARM"]
+    kept = ['X-FOO;X-PARAM="a;b:c":kept as it is', "PRIORITY:2", "DESCRIPTION:All of them"]
+    c, client, lst = task_list(app, {"w.ics": series(
+        "DUE;VALUE=DATE:20990105", _WEEKLY, "SEQUENCE:4", "STATUS:IN-PROCESS",
+        "PERCENT-COMPLETE:40", "EXDATE;VALUE=DATE:20990119", "EXRULE:FREQ=YEARLY;COUNT=1",
+        *kept, *alarm)})
+    master = series_parts(client.get_item(lst, "w.ics"))[0]
+    press(c, "Complete")
+    stored_master, [done] = series_parts(client.get_item(lst, "w.ics"))
+    assert stored_master == master
+    for line in ["SUMMARY:Water plants", "UID:w", *kept]:
+        assert line + "\r\n" in done, line
+    [copied] = re.findall(r"BEGIN:VALARM\r\n.*?END:VALARM", done, re.S)
+    assert sorted(copied.split("\r\n")) == sorted(alarm)  # Radicale sorts the lines
+    assert prop_values(done, "SEQUENCE") == ["5"]
+    assert prop_values(done, "STATUS") == ["COMPLETED"]
+    assert prop_values(done, "EXDATE") == []
+    assert prop_values(done, "EXRULE") == []
+    assert task_audit(caplog) == [
+        f'audit action=task-complete user="alice" collection="{lst.id}" item="w.ics"']
+
+
+def test_complete_recurring_task_edits_the_changed_occurrence(app):
+    c, client, lst = task_list(app, {"w.ics": series(
+        "DUE;VALUE=DATE:20990105", _WEEKLY, changed=[[
+            "RECURRENCE-ID;VALUE=DATE:20990105", "SUMMARY:Water plants",
+            "DUE;VALUE=DATE:20990107", "X-MINE:only here"]])})
+    master = series_parts(client.get_item(lst, "w.ics"))[0]
+    assert open_due(c) == ["Jan 7, 2099"]
+    press(c, "Complete")
+    stored_master, [done] = series_parts(client.get_item(lst, "w.ics"))  # no second one
+    assert stored_master == master
+    assert date_lines(done) == ["DUE;VALUE=DATE:20990107", "RECURRENCE-ID;VALUE=DATE:20990105"]
+    assert "X-MINE:only here" in done
+    assert prop_values(done, "STATUS") == ["COMPLETED"]
+    assert open_due(c) == ["Jan 12, 2099"]
+
+
+def test_last_occurrence_completes_the_series_and_reopen_brings_it_back(app, caplog):
+    c, client, lst = task_list(app, {"w.ics": series(
+        "DUE;VALUE=DATE:20990105", "RRULE:FREQ=WEEKLY;COUNT=2")})
+    press(c, "Complete")
+    press(c, "Complete")
+    body = c.get("/tasks").get_data(as_text=True)
+    assert "0 open" in body and "1 completed" in body
+
+    press(c, "Reopen")
+    assert open_due(c) == ["Jan 12, 2099"]
+    _, [first, last] = series_parts(client.get_item(lst, "w.ics"))
+    assert prop_values(first, "STATUS") == ["COMPLETED"]  # stays done
+    assert prop_values(last, "STATUS") == ["NEEDS-ACTION"]
+    assert prop_values(last, "COMPLETED") == []
+    assert [line.split()[1] for line in task_audit(caplog)] == [
+        "action=task-complete", "action=task-complete", "action=task-reopen"]
+
+
+def test_reopen_completed_series(app):
+    c, client, lst = task_list(app, {"w.ics": series(
+        "DUE;VALUE=DATE:20990105", _WEEKLY, "STATUS:COMPLETED")})
+    press(c, "Reopen")
+    master, changed = series_parts(client.get_item(lst, "w.ics"))
+    assert changed == [] and prop_values(master, "STATUS") == ["NEEDS-ACTION"]
+    assert prop_values(master, "RRULE") == ["FREQ=WEEKLY;COUNT=3"]
+    assert open_due(c) == ["Jan 5, 2099"]
+
+
+def test_complete_recurring_task_twice_from_one_page_is_409(app, caplog):
+    c, client, lst = task_list(app, {"w.ics": series("DUE;VALUE=DATE:20990105", _WEEKLY)})
+    [(action, fields, _)] = task_forms(c)
+    assert c.post(action, data=fields).status_code == 302
+    after = client.get_item(lst, "w.ics")
+    r = c.post(action, data=fields)
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    assert client.get_item(lst, "w.ics") == after
+    assert len(task_audit(caplog)) == 1
+
+
+def test_complete_task_showing_another_occurrence_than_its_form_is_409(app, caplog):
+    c, client, lst = task_list(app, {"w.ics": series("DTSTART:20990105T090000Z", _WEEKLY)})
+    [(action, fields, _)] = task_forms(c)
+    # The same item and ETag, but the form names the time in the zone it was made for.
+    assert c.post("/settings/preferences", data={
+        "csrf": "tok", "timezone": "Asia/Tokyo", "week_start": "0"}).status_code == 302
+    before = client.get_item(lst, "w.ics")
+    r = c.post(action, data=fields)
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    assert client.get_item(lst, "w.ics") == before
+    assert task_audit(caplog) == []
+
+
+@pytest.mark.parametrize("ics, rows", [
+    pytest.param(series("DTSTART:20261102T090000Z", "RRULE:FREQ=MINUTELY",
+                        changed=[["RECURRENCE-ID:20261102T090000Z", "STATUS:COMPLETED"]]),
+                 1, id="over a limit"),
+    pytest.param(series("DUE;VALUE=DATE:20990105", _WEEKLY, changed=[[
+        "RECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20990112", "SUMMARY:Later"]]),
+        1, id="this and future"),
+    pytest.param(series("DUE;VALUE=DATE:20990105", _WEEKLY, "STATUS:COMPLETED", changed=[[
+        "RECURRENCE-ID;RANGE=THISANDFUTURE;VALUE=DATE:20990112", "SUMMARY:Later"]]),
+        1, id="completed, with this and future"),
+    # The changed occurrence is open by its own STATUS: only the series' rules it out.
+    pytest.param(series("DUE;VALUE=DATE:20990105", _WEEKLY, "STATUS:CANCELLED", changed=[[
+        "RECURRENCE-ID;VALUE=DATE:20990105", "DUE;VALUE=DATE:20990105",
+        "STATUS:NEEDS-ACTION"]]), 0, id="cancelled"),
+    # A change goes to a VTODO directly in the calendar, found by its position:
+    # one held by another would shift the positions. FIRST's button would
+    # otherwise complete SECOND.
+    pytest.param(series(
+        "DUE;VALUE=DATE:20990105", _WEEKLY, "BEGIN:VTODO", "UID:w",
+        "DTSTAMP:20260101T000000Z", "SUMMARY:Inner", "RECURRENCE-ID;VALUE=DATE:20990119",
+        "DUE;VALUE=DATE:20990119", "END:VTODO",
+        changed=[["SUMMARY:First", "RECURRENCE-ID;VALUE=DATE:20990105",
+                  "DUE;VALUE=DATE:20990105"],
+                 ["SUMMARY:Second", "RECURRENCE-ID;VALUE=DATE:20990112",
+                  "DUE;VALUE=DATE:20990112"]]), 1, id="nested changed occurrence"),
+    pytest.param(series(
+        "DUE;VALUE=DATE:20990105", _WEEKLY, "BEGIN:VTODO", "UID:w",
+        "DTSTAMP:20260101T000000Z", "SUMMARY:Inner", "RECURRENCE-ID;VALUE=DATE:20990105",
+        "DUE;VALUE=DATE:20990105", "END:VTODO"), 1, id="only a nested changed occurrence"),
+])
+def test_recurring_task_that_cannot_be_changed_has_no_button(app, ics, rows):
+    c, client, lst = task_list(app, {"w.ics": ics})
+    body = c.get("/tasks").get_data(as_text=True)
+    assert body.count('class="what"') == rows
+    assert task_forms(c) == []
+    before, etag = client.get_item_with_etag(lst, "w.ics")
+    for action in ("/tasks/complete", "/tasks/reopen"):
+        for rid in ("", "2099-01-05"):
+            r = c.post(action, data={"csrf": "tok", "c": lst.id, "i": "w.ics", "etag": etag,
+                                     "rid": rid})
+            assert r.status_code == 400 and b"This repeating task" in r.data, (action, rid)
+    assert client.get_item(lst, "w.ics") == before
+
+
+def test_open_occurrence_cannot_be_reopened(app):
+    c, client, lst = task_list(app, {"w.ics": series("DUE;VALUE=DATE:20990105", _WEEKLY)})
+    [(_, fields, _)] = task_forms(c)
+    before = client.get_item(lst, "w.ics")
+    assert c.post("/tasks/reopen", data=fields).status_code == 400
+    assert client.get_item(lst, "w.ics") == before
+
+
+def test_recurring_task_is_not_changed_when_out_of_time(app, monkeypatch):
+    c, client, lst = task_list(app, {"w.ics": series("DUE;VALUE=DATE:20990105", _WEEKLY)})
+    [(action, fields, _)] = task_forms(c)
+    before = client.get_item(lst, "w.ics")
+    monkeypatch.setattr(calview, "page_deadline", lambda: time.monotonic() - 1)
+    assert c.post(action, data=fields).status_code == 400
+    assert client.get_item(lst, "w.ics") == before
 
 
 def test_task_holding_another_task_has_no_button(app):

@@ -50,8 +50,8 @@ All notable changes to this project are documented here. The format follows
   2 MiB to the web app.
 - Search events by title, location and description, from one year back to two years ahead.
 - Mark tasks done and reopen them in the web view. A change made on a device in the meantime
-  is kept and reported. Repeating tasks have no button. Each change is logged as an
-  `audit action=...` line.
+  is kept and reported. Marking a recurring task done completes only the occurrence shown.
+  Each change is logged as an `audit action=...` line.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

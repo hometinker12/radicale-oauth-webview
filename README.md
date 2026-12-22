@@ -46,9 +46,11 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
   removing a user's access, settings and app password entries.
 
-In the web view you can mark tasks done and reopen them (not repeating tasks). Events are
-read-only there for now; you edit them, and everything else about tasks, in your calendar
-apps.
+In the web view you can mark tasks done and reopen them. Marking a repeating task done
+completes only the occurrence shown. Reopen appears once the whole series is completed; until
+then, undo it in a task app. Some repeating tasks have no button, such as one with a change to
+"this and all later occurrences". Events are read-only there for now; you edit them, and
+everything else about tasks, in your calendar apps.
 
 ## Screenshots
 

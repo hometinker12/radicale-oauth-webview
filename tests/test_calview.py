@@ -13,7 +13,7 @@ from dateutil.rrule import rrulestr
 from packaging.requirements import Requirement
 from radicale.item import read_components
 
-from radicale_oauth_webview.web import calview, icaledit
+from radicale_oauth_webview.web import calview, edits, icaledit
 from radicale_oauth_webview.web.dav import Collection
 
 NY = ZoneInfo("America/New_York")
@@ -1305,6 +1305,171 @@ def test_recurring_task_that_cannot_be_expanded_is_kept(dates, repeat, reason, c
     assert (t.summary, t.completed, skipped) == ("W", False, 1)
     assert t.due == (due_utc(11, 3) if dates else None)
     assert f"can't work out the occurrences of the task in w.ics: {reason}" in caplog.text
+
+
+def complete_shown(*todos):
+    """The item after completing the occurrence its row shows."""
+    item = ics(*todos)
+    occurrence = calview.task_occurrence("w.ics", item, NY, TASK_NOW, calview.page_deadline())
+    return edits.complete_task(item, TASK_NOW, occurrence)
+
+
+def added_dates(stored):
+    """The date lines of the last VTODO, the one that completing added."""
+    last = stored.split("BEGIN:VTODO\r\n")[-1].split("\r\n")
+    return [line for line in last if re.split("[;:]", line)[0] in ("RECURRENCE-ID", "DTSTART", "DUE")]
+
+
+DUBLIN = ";TZID=Europe/Dublin:"
+
+
+@pytest.mark.parametrize("todos, expected", [
+    pytest.param(
+        [vtodo("DTSTART:20261102T090000", "DUE:20261103T170000", "RRULE:FREQ=WEEKLY")],
+        ["RECURRENCE-ID:20261102T090000", "DTSTART:20261102T090000", "DUE:20261103T170000"],
+        id="floating"),
+    pytest.param(
+        [vtodo(f"DTSTART{DUBLIN}20261102T090000", "DUE;TZID=Europe/Paris:20261103T170000",
+               "RRULE:FREQ=WEEKLY")],
+        [f"RECURRENCE-ID{DUBLIN}20261102T090000", f"DTSTART{DUBLIN}20261102T090000",
+         "DUE;TZID=Europe/Paris:20261103T170000"],
+        id="DUE in its own zone"),
+    # An added date in another zone is written in the series' zone.
+    pytest.param(
+        [vtodo(f"DTSTART{DUBLIN}20261102T090000", "RDATE;TZID=America/New_York:20261109T040000"),
+         changed(f"{DUBLIN}20261102T090000", "STATUS:COMPLETED")],
+        [f"RECURRENCE-ID{DUBLIN}20261109T090000", f"DTSTART{DUBLIN}20261109T090000"],
+        id="RDATE in another zone"),
+    # The app's own marker, sent by a client, doesn't pick the VTODO to change.
+    pytest.param(
+        [vtodo("DUE:20261102T090000Z", "RRULE:FREQ=WEEKLY", "X-ROWV-SOURCE:0")],
+        ["RECURRENCE-ID:20261102T090000Z", "DUE:20261102T090000Z"],
+        id="marker in the item"),
+])
+def test_completed_occurrence_is_written_as_the_series_is(todos, expected):
+    stored = complete_shown(*todos)
+    assert stored.count("BEGIN:VTODO") == len(todos) + 1
+    assert sorted(added_dates(stored)) == sorted(expected)
+    # The row has moved on from the occurrence.
+    [before], _ = recurring(*todos)
+    [after] = calview.parse_tasks([("w.ics", stored)], NY, TASK_NOW)
+    assert (after.completed, after.rid) != (before.completed, before.rid)
+
+
+@pytest.mark.parametrize("repeat", [
+    "RDATE:20261109T100000Z",
+    "RRULE:FREQ=DAILY;BYHOUR=9,17",
+    "RRULE:FREQ=DAILY;BYHOUR=9",
+    "RRULE:FREQ=DAILY;BYMINUTE=30",
+    "RRULE:FREQ=DAILY;BYSECOND=30",
+    "RRULE:FREQ=WEEKLY;BYHOUR=8,20",
+    "RRULE:FREQ=HOURLY;INTERVAL=12",
+    "RRULE:FREQ=MINUTELY;INTERVAL=720",
+    "RRULE:FREQ=SECONDLY;INTERVAL=43200",
+])
+def test_series_of_dates_with_times_is_not_editable(repeat):
+    # Expansion gives such a time as its date, which no changed occurrence replaces.
+    item = vtodo("DTSTART;VALUE=DATE:20261102", repeat)
+    # with the next occurrence still to be added, or changed by the item already
+    for todos in ([item], [item, changed(";VALUE=DATE:20261102", "STATUS:NEEDS-ACTION")]):
+        [t], skipped = recurring(*todos)
+        assert (t.completed, t.editable, skipped) == (False, False, 0)
+        with pytest.raises(edits.NotEditable):
+            complete_shown(*todos)
+
+
+@pytest.mark.parametrize("todos", [
+    pytest.param([FOUR_WEEKS, FOUR_WEEKS.replace("UID:w", "UID:b")], id="two series"),
+    pytest.param([FOUR_WEEKS, FOUR_WEEKS.replace("SUMMARY:W", "SUMMARY:V")],
+                 id="two series of one UID"),
+    pytest.param([FOUR_WEEKS, done(2).replace("UID:w", "UID:b")],
+                 id="a changed occurrence of another task"),
+])
+def test_item_holding_more_than_one_task_is_not_editable(todos):
+    # Radicale refuses to store such an item.
+    rows, skipped = recurring(*todos)
+    assert rows and skipped == 0
+    assert [(t.editable, t.rid) for t in rows] == [(False, "")] * len(rows)
+    with pytest.raises(edits.NotEditable):
+        complete_shown(*todos)
+
+
+@pytest.mark.parametrize("first, moved, rid", [
+    # The earliest open occurrence: March and April are moved before February.
+    pytest.param("RRULE:FREQ=MONTHLY",
+                 [(";VALUE=DATE:20261102", "20261102", "STATUS:COMPLETED"),
+                  (";VALUE=DATE:20270102", "20261120", "STATUS:NEEDS-ACTION"),
+                  (";VALUE=DATE:20261202", "20261120", "STATUS:NEEDS-ACTION")],
+                 "2026-12-02", id="open"),
+    # The latest completed one, in a series that has ended.
+    pytest.param("RRULE:FREQ=MONTHLY;COUNT=3",
+                 [(";VALUE=DATE:20261102", "20270320", "STATUS:COMPLETED"),
+                  (";VALUE=DATE:20261202", "20270320", "STATUS:COMPLETED"),
+                  (";VALUE=DATE:20270102", "20270102", "STATUS:COMPLETED")],
+                 "2026-12-02", id="completed"),
+])
+def test_occurrences_moved_to_one_time_are_chosen_the_same_way(monkeypatch, first, moved, rid):
+    todos = [vtodo("DUE;VALUE=DATE:20261102", first),
+             *(changed(original, f"DUE;VALUE=DATE:{due}", status)
+               for original, due, status in moved)]
+    occurrences = calview._occurrences
+    # the library's order for moved occurrences differs from one parse to the next
+    for order in (list, lambda found: list(reversed(found))):
+        monkeypatch.setattr(calview, "_occurrences",
+                            lambda *args, order=order: order(occurrences(*args)))
+        [t], skipped = recurring(*todos)
+        assert (t.rid, skipped) == (rid, 0)
+
+
+def test_recurrence_id_given_twice_in_a_completed_series_gives_no_button():
+    rid = "RECURRENCE-ID:20261109T090000Z"
+    [t], skipped = recurring(
+        vtodo("DTSTART:20261102T090000Z", "RRULE:FREQ=WEEKLY", "STATUS:COMPLETED"),
+        vtodo(rid, rid))
+    assert (t.completed, t.editable, skipped) == (True, False, 0)
+
+
+def completed_series(count):
+    """A completed repeating task holding ``count`` more of them."""
+    lines = ("DTSTART:20261102T090000Z", "RRULE:FREQ=WEEKLY", "STATUS:COMPLETED")
+    inner = "\n".join([vtodo(*lines)] * count)
+    return vtodo(*lines, inner)
+
+
+def test_item_of_many_completed_series_is_looked_over_once(monkeypatch):
+    walks = []
+    walk = icalendar.Calendar.walk
+
+    def counted(self, *args, **kwargs):
+        walks.append(1)
+        return walk(self, *args, **kwargs)
+
+    monkeypatch.setattr(icalendar.Calendar, "walk", counted)
+    counts = []
+    for count in (2, 20):
+        walks.clear()
+        rows, skipped = recurring(completed_series(count))
+        assert (len(rows), skipped) == (count + 1, 0)
+        assert not any(t.editable for t in rows)
+        counts.append(len(walks))
+    assert counts[0] == counts[1]  # not once more for each row
+
+
+def test_passed_page_deadline_gives_a_completed_series_no_button():
+    item = vtodo("DTSTART:20261102T090000Z", "RRULE:FREQ=WEEKLY", "STATUS:COMPLETED")
+    [t], skipped = recurring(item, deadline=time.monotonic() - 1)
+    assert (t.completed, t.editable, skipped) == (True, False, 1)
+    with pytest.raises(edits.NotEditable):
+        calview.task_occurrence("w.ics", ics(item), NY, TASK_NOW, time.monotonic() - 1)
+
+
+def test_recurring_task_with_times_the_series_cannot_hold_is_not_editable():
+    # The added date is in UTC, so every occurrence gets a zone the series lacks.
+    item = vtodo("DTSTART:20261102T090000", "RDATE:20261109T090000Z")
+    [t], skipped = recurring(item)
+    assert (t.editable, t.rid, skipped) == (False, "", 0)
+    with pytest.raises(edits.NotEditable):
+        complete_shown(item)
 
 
 # recurring_ical_events would show a DUE other than the one written, so the

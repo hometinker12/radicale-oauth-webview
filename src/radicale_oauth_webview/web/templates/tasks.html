@@ -13,6 +13,7 @@
   <input type="hidden" name="c" value="{{ coll.id }}">
   <input type="hidden" name="i" value="{{ t.item }}">
   <input type="hidden" name="etag" value="{{ etags[t.item] }}">
+  <input type="hidden" name="rid" value="{{ t.rid }}">
   <button type="submit" class="button ghost" aria-label="{{ label }} {{ t.summary }}">{{ label }}</button>
 </form>
 {% endif %}
