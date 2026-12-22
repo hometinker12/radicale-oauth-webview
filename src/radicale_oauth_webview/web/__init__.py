@@ -734,6 +734,23 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         flash(f"Deleted “{coll.name}”.")
         return redirect(url_for("settings"))
 
+    @app.get("/settings/collections/<collection_id>/export")
+    @login_required
+    def export_collection(collection_id: str):
+        client = dav()
+        coll = collection_or_404(client, collection_id)
+        stem, suffix, mimetype = (("contacts", "vcf", "text/vcard") if coll.contacts
+                                  else ("calendar", "ics", "text/calendar"))
+        # A fixed pattern: no name that a user or a device chose goes into a header.
+        filename = f"{stem}-{datetime.now(tz()).date().isoformat()}.{suffix}"
+        try:
+            data = client.export_collection(coll)
+        except DavNotFound:  # deleted since it was looked up
+            abort(404)
+        return Response(data,
+                        content_type=f"{mimetype}; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
     def keeps_from_writing(password: str) -> bool:
         """Whether Radicale accepts this read-only password and grants it no write
         privilege on the user's home."""

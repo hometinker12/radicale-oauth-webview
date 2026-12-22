@@ -29,6 +29,7 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   and agenda views; the choice is saved per user.
   Works on phones. No JavaScript.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
+  export each one as an `.ics` or `.vcf` file;
   create and revoke app passwords, optionally expiring or read-only, with "last synced"
   times; timezone, week start (Saturday, Sunday or Monday), 12/24-hour clock.
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).

@@ -19,7 +19,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +39,7 @@ from radicale_oauth_webview.web.dav import (DavClient, DavConflict, DavError, Da
 from radicale_oauth_webview import service, web
 from radicale_oauth_webview import store as store_mod
 from radicale_oauth_webview.cli import main as cli_main
-from radicale_oauth_webview.store import Store
+from radicale_oauth_webview.store import Store, UserSettings
 
 BASE_CFG = {
     "SECRET_KEY": "k" * 40,
@@ -129,6 +129,8 @@ def test_anonymous_redirected_to_login(app):
     c = app.test_client()
     assert b"Sign in" in c.get("/").data
     assert c.get("/calendar").status_code == 302
+    r = c.get("/settings/collections/anything/export")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
     assert c.post("/settings/collections", data={"csrf": "tok"}).status_code == 400
 
 
@@ -1632,6 +1634,58 @@ def test_wrong_confirmation_deletes_nothing(app):
     assert "SUMMARY:Dentist" in dav_for(app).get_item(coll, "e1.ics")
 
 
+def test_export_gives_each_kind_of_collection_as_a_file(app, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # New Year's Day in Tokyo, still December 31 in New York and in UTC.
+            return datetime(2026, 12, 31, 20, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(web, "datetime", Clock)
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()))  # for the session's age
+    c = signed_in(app)
+    app.test_store.save_settings("alice", UserSettings("Asia/Tokyo", 6, False))
+    # A name that would end the filename parameter if it got into the header.
+    make_calendar(c, 'x-evil"; filename="bad.exe \u00e9')
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    client = dav_for(app)
+    colls = client.list_collections()
+    cal = next(x for x in colls if x.events)
+    lst = next(x for x in colls if x.tasks)
+    book = next(x for x in colls if x.contacts)
+    client.put_item(cal, "e1.ics", EVENT)
+    client.put_item(cal, "e2.ics", EVENT.replace("UID:e1", "UID:e2").replace("Dentist", "Lunch"))
+    client.put_item(lst, "t1.ics", TODO)
+    client.put_item(lst, "t2.ics", TODO.replace("UID:t1", "UID:t2").replace("milk", "bread"))
+    for uid, name in (("c1", "Carol Example"), ("c2", "Dan Example")):
+        client._request("PUT", f"{book.href}{uid}.vcf",
+                        f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\n"
+                        "N:Example;;;;\r\nEND:VCARD\r\n".encode(),
+                        ok=(201, 204), content_type="text/vcard; charset=utf-8")
+
+    settings = c.get("/settings").data
+    for coll, content_type, filename, held in (
+            (cal, "text/calendar", "calendar-2027-01-01.ics",
+             [b"BEGIN:VCALENDAR", b"SUMMARY:Dentist", b"SUMMARY:Lunch"]),
+            (lst, "text/calendar", "calendar-2027-01-01.ics",
+             [b"BEGIN:VCALENDAR", b"SUMMARY:Buy milk", b"SUMMARY:Buy bread"]),
+            (book, "text/vcard", "contacts-2027-01-01.vcf",
+             [b"BEGIN:VCARD", b"FN:Carol Example", b"FN:Dan Example"])):
+        url = f"/settings/collections/{coll.id}/export"
+        assert f'<a href="{url}">Export</a>'.encode() in settings
+        r = c.get(url)
+        assert r.status_code == 200
+        assert r.headers["Content-Type"] == content_type + "; charset=utf-8"
+        assert r.headers["Content-Disposition"] == f'attachment; filename="{filename}"'
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+        assert r.headers["Cache-Control"] == "no-store"
+        assert not any("evil" in value or "bad.exe" in value for _, value in r.headers)
+        assert r.data.startswith(held[0])
+        for text in held:
+            assert text in r.data, (filename, text)
+
+
 def test_radicale_requests_ignore_proxy_settings(app, monkeypatch):
     # A proxy from the environment would receive every request to Radicale that
     # NO_PROXY doesn't exclude, Authorization header included.
@@ -1741,6 +1795,56 @@ def test_dav_client_does_not_follow_redirects(status, call):
         thread.join(5)
     assert seen == []
     assert error is not None and "redirect" in str(error)
+
+
+def test_dav_export_waits_longer_than_other_requests():
+    body = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+    release = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_PROPFIND(self):
+            release.wait(10)  # no answer while the client is waiting
+
+        def do_GET(self):
+            time.sleep(0.6)  # longer than the client's own timeout
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = DavClient(f"http://127.0.0.1:{server.server_port}", "alice", "secret",
+                           timeout=0.2)
+        with pytest.raises(DavError, match="Timeout"):
+            client.list_collections()
+        release.set()
+        assert client.export_collection(SimpleNamespace(href="/alice/cal/")) == body
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_dav_export_allows_60_seconds_and_other_requests_15(monkeypatch):
+    seen = {}
+
+    def request(self, method, url, **kwargs):
+        seen[method] = kwargs["timeout"]
+        return SimpleNamespace(status_code=207 if method == "PROPFIND" else 200,
+                               content=b'<multistatus xmlns="DAV:"/>')
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    client = DavClient("http://192.0.2.1", "alice", "secret")
+    client.list_collections()
+    client.export_collection(SimpleNamespace(href="/alice/cal/"))
+    assert seen == {"PROPFIND": 15, "GET": 60}
 
 
 def _one_event(app):
@@ -1982,6 +2086,11 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
                          {"confirm_name": "Bob's secret contacts"}, {"confirm_name": ""}):
                 r = alice.post(path, data={"csrf": "tok", **form})
                 assert r.status_code == 404, (path, form)
+        for path in (f"/settings/collections/{quoted}/export",
+                     f"/settings/collections/{cid}/export"):
+            r = alice.get(path)
+            assert r.status_code == 404, path
+            assert b"Bobs-private" not in r.data, path
         assert _snapshot(app, "bob") == before, cid
 
     # Alice's own collection with item names that climb into bob's.
@@ -2001,6 +2110,8 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
         assert b"Bobs-private" not in r.data, item
     # Her own event is still served, so the 404s above are not just a broken route.
     assert alice.get("/event", query_string={"c": mine.id, "i": "own.ics"}).status_code == 200
+    r = alice.get(f"/settings/collections/{mine.id}/export")
+    assert r.status_code == 200 and b"Dentist" in r.data and b"Bobs-private" not in r.data
 
     assert _snapshot(app, "bob") == before
     pages_hide_bobs_data()
@@ -2988,6 +3099,45 @@ def test_event_other_radicale_failure_is_still_502(app, monkeypatch):
     monkeypatch.setattr(requests.Session, "request", request)
     r = c.get("/event", query_string={"c": mine.id, "i": "x.ics"})
     assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+
+
+def test_export_of_a_calendar_deleted_meanwhile_is_404_not_a_file(app, monkeypatch, caplog):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+    real = requests.Session.request
+
+    def request(self, method, url, **kwargs):
+        if method == "GET":  # a phone deletes it between the lookup and the GET
+            assert real(self, "DELETE", url, timeout=10).status_code == 200
+        return real(self, method, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = c.get(f"/settings/collections/{mine.id}/export")
+    assert r.status_code == 404 and b"Calendar server unavailable" not in r.data
+    assert "Content-Disposition" not in r.headers
+    assert "calendar server error" not in caplog.text
+    assert dav_for(app, "alice").list_collections() == []
+
+
+def test_export_radicale_failure_is_502_not_a_file(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Mine")
+    mine = dav_for(app, "alice").list_collections()[0]
+
+    class Resp:
+        status_code = 500
+        content = b"server says no"
+
+    real = requests.Session.request
+
+    def request(self, method, *a, **k):
+        return Resp() if method == "GET" else real(self, method, *a, **k)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    r = c.get(f"/settings/collections/{mine.id}/export")
+    assert r.status_code == 502 and b"Calendar server unavailable" in r.data
+    assert "Content-Disposition" not in r.headers and b"server says no" not in r.data
 
 
 def test_dav_error_log_is_escaped_and_bounded(app, monkeypatch, caplog):

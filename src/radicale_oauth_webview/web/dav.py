@@ -28,6 +28,7 @@ KINDS = ("calendar", "tasks", "addressbook")
 # DAV privileges (RFC 3744) that allow any change.
 _WRITE_PRIVILEGES = ("all", "write", "write-content", "write-properties", "bind", "unbind")
 ETAG_RE = re.compile(r'"[0-9a-f]{64}"')  # the form Radicale sends
+EXPORT_TIMEOUT = 60  # seconds; Radicale joins every item before it answers
 
 
 class DavError(Exception):
@@ -37,7 +38,7 @@ class DavError(Exception):
 
 
 class DavNotFound(DavError):
-    """The server answered 404 for an item that was asked for by name."""
+    """The server answered 404 for an item or collection that was asked for."""
 
 
 class DavConflict(DavError):
@@ -124,7 +125,8 @@ class DavClient:
     def _request(self, method: str, href: str, body: Optional[bytes] = None,
                  depth: Optional[str] = None, ok: tuple = (200, 201, 204, 207),
                  content_type: str = 'application/xml; charset="utf-8"',
-                 headers: Optional[dict] = None) -> requests.Response:
+                 headers: Optional[dict] = None,
+                 timeout: Optional[float] = None) -> requests.Response:
         headers = dict(headers or {})
         if body is not None:
             headers["Content-Type"] = content_type
@@ -132,8 +134,8 @@ class DavClient:
             headers["Depth"] = depth
         try:
             resp = self.session.request(method, self.base + href, data=body,
-                                        headers=headers, timeout=self.timeout,
-                                        allow_redirects=False)
+                                        headers=headers, allow_redirects=False,
+                                        timeout=self.timeout if timeout is None else timeout)
         except requests.RequestException as e:
             raise DavError(f"cannot reach calendar server: {e.__class__.__name__}") from e
         if 300 <= resp.status_code < 400:
@@ -259,6 +261,13 @@ class DavClient:
 
     def delete_collection(self, coll: Collection) -> None:
         self._request("DELETE", coll.href, ok=(200, 204))
+
+    def export_collection(self, coll: Collection) -> bytes:
+        """The whole collection as the one iCalendar or vCard file Radicale makes of it."""
+        resp = self._request("GET", coll.href, ok=(200, 404), timeout=EXPORT_TIMEOUT)
+        if resp.status_code == 404:
+            raise DavNotFound(f"GET {coll.href} failed: HTTP 404", status=404)
+        return resp.content
 
     # -- items --------------------------------------------------------------
 

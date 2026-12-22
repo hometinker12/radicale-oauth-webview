@@ -44,6 +44,7 @@ All notable changes to this project are documented here. The format follows
   steps are left out and a warning is logged.
 - The week can start on Saturday.
 - Show or hide calendars in the month and agenda views; the choice is saved per user.
+- Export a calendar, task list or address book from Settings, as an `.ics` or `.vcf` file.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that
