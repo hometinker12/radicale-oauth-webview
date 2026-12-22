@@ -1,4 +1,4 @@
-"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,prune}."""
+"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,delete-user,prune}."""
 
 import argparse
 import sys
@@ -22,6 +22,13 @@ def _shown(text: str) -> str:
     versions can hold controls, bidi controls or a username with a trailing newline."""
     return "".join(ch if ch.isprintable() and ch != "\\"
                    else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
+def _unknown_user(username: str) -> int:
+    # Usernames are stored as signed in, lowercased by default.
+    print(f"error: {username} has no app passwords and has never signed in"
+          " (check the spelling and case)", file=sys.stderr)
+    return 1
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -54,6 +61,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("revoke-user", help="revoke all of a user's app passwords"
                                            " and sign out their web sessions")
     p.add_argument("username")
+
+    p = sub.add_parser("delete-user", help="delete a former user's app password entries,"
+                                           " display settings and web session key")
+    p.add_argument("username")
+    p.add_argument("--yes", action="store_true",
+                   help="delete; without it, only show what would be deleted")
 
     p = sub.add_parser("prune", help="delete app passwords revoked a while ago")
     p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
@@ -117,16 +130,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         known = (store.list(args.username, include_revoked=True)
                  or store.session_key(args.username) is not None)
         if not known:
-            # Usernames are stored as signed in, lowercased by default.
-            print(f"error: {args.username} has no app passwords and has never signed in"
-                  " (check the spelling and case)", file=sys.stderr)
-            return 1
+            return _unknown_user(args.username)
         # Sessions first: a request that adds an app password checks the key
         # again afterwards and revokes its own password if it changed.
         store.end_sessions(args.username)
         count = store.revoke_all(args.username)
         print(f"revoked {count} app password{'' if count == 1 else 's'};"
               " web sessions signed out")
+    elif args.cmd == "delete-user":
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        counts = store.user_rows(args.username)
+        if not any(counts.values()):
+            return _unknown_user(args.username)
+        if args.yes:
+            counts = store.delete_user(args.username)
+        print(f"{'deleted' if args.yes else 'would delete'} for {args.username}:")
+        print(f"  app password entries: {counts['app_passwords']}")
+        print(f"  display settings:     {counts['user_settings']}")
+        print(f"  web session key:      {counts['web_sessions']}")
+        print("Calendars and address books are not deleted: they stay in"
+              f" data/collections/collection-root/{args.username}/.")
+        if not args.yes:
+            print("error: nothing was deleted; add --yes to delete", file=sys.stderr)
+            return 2
     elif args.cmd == "prune":
         try:
             count = store.prune_revoked(args.older_than)

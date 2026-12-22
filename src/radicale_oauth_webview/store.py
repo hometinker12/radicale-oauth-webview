@@ -186,6 +186,9 @@ class UserSettings:
 
 
 class Store:
+    # Every table with rows that belong to a user; delete_user() empties them all.
+    _USER_TABLES = ("app_passwords", "user_settings", "web_sessions")
+
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path or db_path()
         directory = os.path.dirname(self.path)
@@ -318,6 +321,25 @@ class Store:
             c.execute("INSERT INTO web_sessions (username, key) VALUES (?, ?)"
                       " ON CONFLICT(username) DO UPDATE SET key = excluded.key",
                       (username, secrets.token_urlsafe(32)))
+
+    def user_rows(self, username: str) -> dict[str, int]:
+        """How many rows each table holds for the user, revoked app passwords included."""
+        with self._conn() as c:
+            return {table: c.execute(f"SELECT COUNT(*) FROM {table} WHERE username = ?",
+                                     (username,)).fetchone()[0]
+                    for table in self._USER_TABLES}
+
+    def delete_user(self, username: str) -> dict[str, int]:
+        """Delete all of the user's rows in one transaction; returns how many per table.
+
+        Their app passwords stop working, and their web sessions end because the
+        session key is gone.
+        """
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            return {table: c.execute(f"DELETE FROM {table} WHERE username = ?",
+                                     (username,)).rowcount
+                    for table in self._USER_TABLES}
 
     def verify(self, username: str, password: str) -> Optional[str]:
         """The id of the user's active app password that matches, or None.

@@ -32,7 +32,7 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 - **Radicale plugin**: accepts only app passwords (and the web app's signed credential).
   No fork of Radicale; it's loaded as `[auth] type = radicale_oauth_webview.auth`.
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
-  removing a user's access.
+  removing a user's access, settings and app password entries.
 
 Event and task editing happens in your calendar apps; the web view is read-only for now.
 
@@ -302,6 +302,7 @@ docker compose exec radicale /app/bin/radicale-apppass create alice "Laptop"
 docker compose exec radicale /app/bin/radicale-apppass list
 docker compose exec radicale /app/bin/radicale-apppass revoke <id>
 docker compose exec radicale /app/bin/radicale-apppass revoke-user alice
+docker compose exec radicale /app/bin/radicale-apppass delete-user alice --yes
 docker compose exec radicale /app/bin/radicale-apppass prune --older-than 365
 ```
 
@@ -322,6 +323,13 @@ A backup restores the rows as they were when it was taken, so pruned rows come b
 restoring one from before a revocation makes that password work again (revoke it again
 after restoring).
 
+`delete-user USERNAME --yes` is for a user who has left. It deletes all of their rows in
+the app password database (`data/apppass/apppass.db`): app password entries, active and
+revoked (so their history is gone from `list --all`), display settings and web session key.
+Their devices stop syncing and their web sessions end. Without `--yes` it deletes nothing,
+shows how many rows there are and exits with status 2. Calendars and address books are not
+touched; see [Removing a user](#removing-a-user).
+
 ## Removing a user
 
 1. Remove or disable the user at the identity provider, or take them out of the groups in
@@ -331,12 +339,16 @@ after restoring).
    sessions and revokes all of their app passwords, so their devices stop syncing at once.
    Without it, their devices keep syncing, and a web session that is already open lasts up
    to 12 hours. Run it after step 1, or the user can sign in again and create new ones.
-3. Their calendars and address books stay in `data/collections/collection-root/alice/`.
-   Delete that directory to remove them (the files belong to uid 1000, so this may need
-   `sudo`). Their display settings, a web session key, and the revoked app password entries
-   (device names, dates and password digests) stay in `data/apppass/apppass.db`;
-   `prune --older-than DAYS` removes the revoked entries after a while, and no command
-   removes the settings and key. Don't give the name to someone else; see [Security model](#security-model).
+3. `revoke-user` leaves their display settings, a web session key and the revoked app
+   password entries (device names, dates and password digests) in
+   `data/apppass/apppass.db`. To delete those rows, run
+   `docker compose exec radicale /app/bin/radicale-apppass delete-user alice --yes`. It
+   also ends their web sessions and device logins, so if you don't need the record of
+   their devices, you can run it in place of step 2 (likewise after step 1).
+4. Their calendars and address books stay in `data/collections/collection-root/alice/`;
+   no command removes them. Delete that directory to remove them (the files belong to uid
+   1000, so this may need `sudo`). Don't give the name to someone else; see
+   [Security model](#security-model).
 
 ## Backups
 
@@ -386,9 +398,10 @@ start. An older image still works with a database that a newer one has migrated,
 migrations only add to it.
 A backup holds the app passwords as they were when it was taken. If one was
 revoked after that, restoring makes it work again, so after a restore revoke it again with
-`radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. See
-[Admin CLI](#admin-cli) for the commands and for what pruning does to a restore. If you
-restore because a secret was exposed, rotate it as described under
+`radicale-apppass revoke <id>`, or `revoke-user alice` for a user who has left. A restore
+also brings back rows that `delete-user` removed, so run `delete-user alice --yes` again for
+a user you deleted. See [Admin CLI](#admin-cli) for the commands and for what pruning does
+to a restore. If you restore because a secret was exposed, rotate it as described under
 [Security model](#security-model). Keep backups as protected as `data/`: they contain
 the password digests and the web session key.
 

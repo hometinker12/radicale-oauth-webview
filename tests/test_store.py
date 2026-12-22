@@ -528,6 +528,7 @@ def test_cli_create_prints_the_password_when_the_console_cannot_encode_the_label
     (["create", "al\udcffice", "Phone"], "username"),
     (["revoke", "\udcff"], "id"),
     (["revoke-user", "al\udcffice"], "username"),
+    (["delete-user", "al\udcffice", "--yes"], "username"),
     (["list", "al\udcffice"], "username"),
 ])
 def test_cli_refuses_arguments_that_are_not_valid_text(tmp_path, capsys, argv, what):
@@ -568,6 +569,132 @@ def _set_revoked_at(db, entry_id, when):
         conn.execute("UPDATE app_passwords SET revoked_at = ? WHERE id = ?",
                      (when, entry_id))
     conn.close()
+
+
+def _user_with_everything(store, username):
+    """Two app passwords (one revoked), saved settings and a session key."""
+    _, password = store.create(username, "Phone")
+    old, _ = store.create(username, "Old phone")
+    store.revoke(old.id)
+    store.save_settings(username, store_mod.UserSettings("Europe/Paris", 0, True))
+    return password, store.session_key(username, create=True)
+
+
+_EVERYTHING = {"app_passwords": 2, "user_settings": 1, "web_sessions": 1}
+_NOTHING = {"app_passwords": 0, "user_settings": 0, "web_sessions": 0}
+
+
+def test_cli_delete_user(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    alices, _ = _user_with_everything(store, "alice")
+    bobs, bob_key = _user_with_everything(store, "bob")
+    bob_entries = store.list("bob", include_revoked=True)
+    assert cli_main(["--db", db, "delete-user", "alice", "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "deleted for alice:\n"
+        "  app password entries: 2\n"
+        "  display settings:     1\n"
+        "  web session key:      1\n"
+        "Calendars and address books are not deleted: they stay in"
+        " data/collections/collection-root/alice/.\n")
+    assert captured.err == ""
+    assert store.user_rows("alice") == _NOTHING
+    assert not store.verify("alice", alices)
+    # bob is untouched.
+    assert store.user_rows("bob") == _EVERYTHING
+    assert store.list("bob", include_revoked=True) == bob_entries
+    assert store.get_settings("bob") == store_mod.UserSettings("Europe/Paris", 0, True)
+    assert store.session_key("bob") == bob_key
+    assert store.verify("bob", bobs)
+
+
+def test_cli_delete_user_without_yes_deletes_nothing(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    password, key = _user_with_everything(store, "alice")
+    entries = store.list("alice", include_revoked=True)
+    assert cli_main(["--db", db, "delete-user", "alice"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out.startswith("would delete for alice:\n"
+                                   "  app password entries: 2\n"
+                                   "  display settings:     1\n"
+                                   "  web session key:      1\n")
+    assert "data/collections/collection-root/alice/" in captured.out
+    assert captured.err == "error: nothing was deleted; add --yes to delete\n"
+    assert store.user_rows("alice") == _EVERYTHING
+    assert store.list("alice", include_revoked=True) == entries
+    assert store.get_settings("alice") == store_mod.UserSettings("Europe/Paris", 0, True)
+    assert store.session_key("alice") == key
+    assert store.verify("alice", password)
+
+
+@pytest.mark.parametrize("yes", [[], ["--yes"]])
+@pytest.mark.parametrize("username, code, error", [
+    ("alcie", 1, "alcie has no app passwords and has never signed in"),
+    ("Alice", 1, "Alice has no app passwords and has never signed in"),
+    ("../x", 2, "invalid username"),
+])
+def test_cli_delete_user_refuses_an_unknown_or_invalid_name(
+        tmp_path, capsys, username, code, error, yes):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    password, key = _user_with_everything(store, "alice")
+    assert cli_main(["--db", db, "delete-user", username] + yes) == code
+    captured = capsys.readouterr()
+    assert error in captured.err
+    assert captured.out == ""
+    assert store.user_rows("alice") == _EVERYTHING
+    assert store.session_key("alice") == key
+    assert store.verify("alice", password)
+
+
+@pytest.mark.parametrize("left", ["web_sessions", "user_settings", "app_passwords"])
+def test_cli_delete_user_with_rows_in_only_one_table(tmp_path, left):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    if left == "web_sessions":  # signed in and changed nothing
+        store.session_key("alice", create=True)
+    elif left == "user_settings":
+        store.save_settings("alice", store_mod.UserSettings("Europe/Paris"))
+    else:  # created with the CLI, then revoked
+        store.create("alice", "Phone")
+        store.revoke_all("alice")
+    assert cli_main(["--db", db, "delete-user", "alice", "--yes"]) == 0
+    assert store.user_rows("alice") == _NOTHING
+
+
+def test_delete_user_covers_every_table_with_a_username(tmp_path):
+    db = str(tmp_path / "cli.db")
+    Store(db)
+    c = sqlite3.connect(db)
+    try:
+        tables = [name for name, in c.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")]
+        per_user = {table for table in tables
+                    if any(column[1] == "username"
+                           for column in c.execute(f"PRAGMA table_info({table})"))}
+    finally:
+        c.close()
+    # A migration that adds a table with a username column must add it to the tuple.
+    assert per_user == set(Store._USER_TABLES)
+
+
+def test_delete_user_is_all_or_nothing(tmp_path):
+    db = str(tmp_path / "cli.db")
+    store = Store(db)
+    _user_with_everything(store, "alice")
+    c = sqlite3.connect(db)
+    try:
+        with c:  # the last table refuses its delete
+            c.execute("CREATE TRIGGER refuse BEFORE DELETE ON web_sessions"
+                      " BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    finally:
+        c.close()
+    with pytest.raises(sqlite3.IntegrityError, match="refused"):
+        store.delete_user("alice")
+    assert store.user_rows("alice") == _EVERYTHING
 
 
 def test_cli_prune_removes_only_old_revoked_rows(tmp_path, capsys):

@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
   can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the
   images as before. Compose can't build an image named by digest, so leave them unset
   when you use `--build`; see README.md.
+- `radicale-apppass delete-user USERNAME --yes` deletes a former user's app password
+  entries, display settings and web session key, which also stops their devices syncing
+  and ends their web sessions. Without `--yes` it only shows what would be deleted.
+  Calendars and address books are not touched.
 
 ### Changed
 - The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits

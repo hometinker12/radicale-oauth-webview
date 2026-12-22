@@ -389,6 +389,31 @@ def test_revoke_user_ends_web_sessions_and_device_sync(app):
     assert bob.get("/calendar").status_code == 200
 
 
+def test_delete_user_ends_web_sessions_and_device_sync(app):
+    r = app.radicale
+    _, pw = app.test_store.create("alice", "Phone")
+    _, bobs = app.test_store.create("bob", "Phone")
+    alice, bob = signed_in(app), signed_in(app, "bob")
+
+    def propfind(user, password):
+        return requests.request("PROPFIND", f"{r['url']}/{user}/", auth=(user, password),
+                                headers={"Depth": "0"}, timeout=10).status_code
+
+    assert propfind("alice", pw) == 207
+    assert alice.get("/settings").status_code == 200
+    bob_key = app.test_store.session_key("bob")
+    assert cli_main(["--db", r["db"], "delete-user", "alice", "--yes"]) == 0
+    assert propfind("alice", pw) == 401
+    resp = alice.get("/calendar")
+    assert resp.status_code == 302 and resp.headers["Location"] == "/"
+    # Nothing that request or the refused device did brought a row back.
+    assert not any(app.test_store.user_rows("alice").values())
+    # bob keeps both.
+    assert app.test_store.session_key("bob") == bob_key
+    assert propfind("bob", bobs) == 207
+    assert bob.get("/calendar").status_code == 200
+
+
 def test_app_password_over_the_limit_is_refused(app, monkeypatch):
     monkeypatch.setattr(store_mod, "MAX_APP_PASSWORDS", 2)
     c = signed_in(app)
