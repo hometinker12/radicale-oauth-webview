@@ -54,10 +54,7 @@
         <td class="muted">{{ e.created_at | ts }}</td>
         <td class="muted">{{ e.last_used_at | ts }}</td>
         <td class="actions">
-          <form method="post" action="{{ url_for('revoke_app_password', entry_id=e.id) }}">
-            <input type="hidden" name="csrf" value="{{ csrf }}">
-            <button type="submit" class="danger small">Revoke</button>
-          </form>
+          <a class="danger" href="{{ url_for('confirm_revoke_app_password', entry_id=e.id) }}">Revoke</a>
         </td>
       </tr>
     {% endfor %}

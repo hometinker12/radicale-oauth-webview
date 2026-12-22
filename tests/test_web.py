@@ -2556,6 +2556,84 @@ def test_cannot_revoke_other_users_password(app):
     assert app.test_store.verify("bob", pw)
 
 
+def _propfind_status(app, password, user="alice"):
+    return requests.request("PROPFIND", f"{app.radicale['url']}/{user}/", auth=(user, password),
+                            headers={"Depth": "0"}, timeout=10).status_code
+
+
+def test_revoke_confirmation_page_shows_device(app):
+    c = signed_in(app)
+    entry, _ = app.test_store.create("alice", "Pixel 9")
+    db = sqlite3.connect(app.radicale["db"])
+    with db:
+        db.execute("UPDATE app_passwords SET created_at = ?, last_used_at = ? WHERE id = ?",
+                   (int(datetime.fromisoformat("2026-03-01T15:30:00+00:00").timestamp()),
+                    int(datetime.fromisoformat("2026-04-02T19:05:00+00:00").timestamp()),
+                    entry.id))
+    db.close()
+    url = f"/settings/app-passwords/{entry.id}/revoke"
+    r = c.get(url)
+    assert r.status_code == 200
+    page = r.get_data(as_text=True)
+    assert "Revoke \u201cPixel 9\u201d?" in page
+    # In the user's time zone, which is the server default here.
+    assert "<dt>Created</dt><dd>Sun, Mar 1, 2026 10:30am</dd>" in page
+    assert "<dt>Last synced</dt><dd>Thu, Apr 2, 2026 3:05pm</dd>" in page
+    assert "<p>The device using this password will stop syncing. This can't be undone.</p>" in page
+    assert f'<form method="post" action="{url}"' in page
+    # Look inside this form only: the sign-out form has an identical token field.
+    form = page.split(f'<form method="post" action="{url}"', 1)[1].split("</form>", 1)[0]
+    assert '<input type="hidden" name="csrf" value="tok">' in form
+    assert '<a href="/settings#devices">Cancel</a>' in page
+
+
+def test_get_revoke_page_revokes_nothing(app):
+    c = signed_in(app)
+    entry, password = app.test_store.create("alice", "Phone")
+    url = f"/settings/app-passwords/{entry.id}/revoke"
+    assert c.get(url).status_code == 200
+    assert app.test_store.list("alice", include_revoked=True) == [entry]
+    assert _propfind_status(app, password) == 207
+    # The page's form posts to the same address, and that does revoke.
+    assert c.post(url, data={"csrf": "tok"}).status_code == 302
+    assert app.test_store.list("alice") == []
+    assert _propfind_status(app, password) == 401
+
+
+def test_revoke_confirmation_is_404_for_other_users_entry(app):
+    entry, password = app.test_store.create("alice", "Alice phone")
+    url = f"/settings/app-passwords/{entry.id}/revoke"
+    r = signed_in(app, "bob").get(url)
+    assert r.status_code == 404 and b"Alice phone" not in r.data
+    assert app.test_store.list("alice", include_revoked=True) == [entry]
+    assert app.test_store.verify("alice", password)
+    r = app.test_client().get(url)
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+
+    alice = signed_in(app)
+    assert alice.get(url).status_code == 200
+    assert alice.get("/settings/app-passwords/nosuchid/revoke").status_code == 404
+    app.test_store.revoke(entry.id)
+    assert alice.get(url).status_code == 404
+
+
+def test_revoke_confirmation_escapes_label(app):
+    entry, _ = app.test_store.create("alice", "<img src=x>")
+    r = signed_in(app).get(f"/settings/app-passwords/{entry.id}/revoke")
+    assert r.status_code == 200
+    assert b"<img" not in r.data
+    assert "Revoke \u201c&lt;img src=x&gt;\u201d?" in r.get_data(as_text=True)
+
+
+def test_settings_links_to_revoke_confirmation(app):
+    c = signed_in(app)
+    entry, _ = app.test_store.create("alice", "Phone")
+    page = c.get("/settings").get_data(as_text=True)
+    url = f"/settings/app-passwords/{entry.id}/revoke"
+    assert f'<a class="danger" href="{url}">Revoke</a>' in page
+    assert f'action="{url}"' not in page
+
+
 def test_well_known_redirects_to_dav_host(app):
     c = app.test_client()
     for path in ("/.well-known/caldav", "/.well-known/carddav"):

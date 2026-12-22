@@ -24,6 +24,8 @@ All notable changes to this project are documented here. The format follows
   only.
 
 ### Changed
+- Revoking an app password in Settings now asks for confirmation first, on a page that
+  shows the device's name and when it was created and last synced.
 - The event page's back link returns to the month or agenda you came from, and the month
   page's Agenda link opens at the first day of the month you are viewing, or at today for
   the current month.

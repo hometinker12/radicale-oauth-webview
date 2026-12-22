@@ -689,6 +689,15 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return render_template("created.html", nav="settings", entry=entry, password=password,
                                radicale_url=app.config["RADICALE_URL"])
 
+    @app.get("/settings/app-passwords/<entry_id>/revoke")
+    @login_required
+    def confirm_revoke_app_password(entry_id: str):
+        # Only the user's active entries: another user's id or a revoked one is a 404.
+        entry = next((e for e in store.list(user()) if e.id == entry_id), None)
+        if entry is None:
+            abort(404)
+        return render_template("revoke_confirm.html", nav="settings", entry=entry)
+
     @app.post("/settings/app-passwords/<entry_id>/revoke")
     @login_required
     def revoke_app_password(entry_id: str):
