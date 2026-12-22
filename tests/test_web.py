@@ -925,6 +925,18 @@ def test_release_workflow_keeps_docker_hub_secrets_in_the_push_job():
     assert "needs.release.outputs.created" in docker["if"]
 
 
+def test_dependabot_leaves_dateutil_major_updates_alone():
+    # pyproject.toml caps python-dateutil below 3 for calview's recurrence guard.
+    root = Path(__file__).parent.parent
+    config = yaml.safe_load((root / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    pip = [entry for entry in config["updates"] if entry["package-ecosystem"] == "pip"]
+    assert sorted(entry["directory"] for entry in pip) == ["/", "/docker"]
+    for entry in pip:
+        assert {"dependency-name": "python-dateutil",
+                "update-types": ["version-update:semver-major"]} in entry.get("ignore", []), \
+            entry["directory"]
+
+
 DEFAULT_RADICALE = "hometinker12/radicale-oauth-webview-radicale"
 DEFAULT_WEB = "hometinker12/radicale-oauth-webview-web"
 

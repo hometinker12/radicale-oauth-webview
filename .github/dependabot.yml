@@ -5,11 +5,19 @@ updates:
     target-branch: dev
     schedule: { interval: weekly }
     commit-message: { prefix: build, include: scope }
+    ignore:
+      # The recurrence guard is written against 2.x; see pyproject.toml.
+      - dependency-name: python-dateutil
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: pip
     directory: /docker
     target-branch: dev
     schedule: { interval: weekly }
     commit-message: { prefix: build, include: scope }
+    ignore:
+      # The recurrence guard is written against 2.x; see pyproject.toml.
+      - dependency-name: python-dateutil
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /docker
     target-branch: dev
