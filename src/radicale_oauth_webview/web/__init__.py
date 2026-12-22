@@ -63,6 +63,39 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _month_arg(text: str) -> Optional[tuple[int, int]]:
+    """(year, month) for YYYY-MM in the years the views allow, else None."""
+    m = _MONTH_RE.fullmatch(text)
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    return (year, month) if 1 <= month <= 12 and 1900 <= year <= 2200 else None
+
+
+def _day_arg(text: str) -> Optional[date]:
+    """The date for YYYY-MM-DD in the years the views allow, else None."""
+    if not _DAY_RE.fullmatch(text):
+        return None
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        return None
+    return day if 1900 <= day.year <= 2200 else None
+
+
+def _back_url(origin: str, at: str, default_day: date) -> tuple[str, str]:
+    """(address, label) of the link from an event back to the view it came from.
+
+    Only the two view names count and url_for() builds the address, so nothing in
+    the request can point the link elsewhere. Otherwise it is default_day's month.
+    """
+    if origin == "agenda" and _day_arg(at):
+        return url_for("agenda", start=at), "Back to agenda"
+    if not (origin == "month" and _month_arg(at)):
+        at = f"{default_day:%Y-%m}"
+    return url_for("calendar", month=at), "Back to calendar"
+
+
 def time_now() -> int:
     """Seconds since the epoch; a function so tests can move the clock."""
     return int(datetime.now(timezone.utc).timestamp())
@@ -325,10 +358,12 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return fmt_range(e.start, e.end, e.all_day, prefs().clock24)
 
     @app.template_global()
-    def event_url(e) -> str:
+    def event_url(e, origin: str, at: str) -> str:
+        """The event's page, with the view and position to go back to."""
         start = e.start.isoformat()
+        back: dict[str, Any] = {"from": origin, "at": at}  # "from" can't be a keyword
         return url_for("event", c=e.collection.id, i=e.item, start=start,
-                       rid=e.rid or None)
+                       rid=e.rid or None, **back)
 
     @app.after_request
     def security_headers(resp: Response):
@@ -478,10 +513,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def calendar():
         zone = tz()
         today = datetime.now(zone).date()
-        m = _MONTH_RE.fullmatch(request.args.get("month", ""))
-        year, month = (int(m.group(1)), int(m.group(2))) if m else (today.year, today.month)
-        if not (1 <= month <= 12 and 1900 <= year <= 2200):
-            year, month = today.year, today.month
+        year, month = _month_arg(request.args.get("month", "")) or (today.year, today.month)
         week_start = prefs().week_start
         grid_start, grid_end = calview.month_bounds(year, month, week_start)
         client = dav()
@@ -498,6 +530,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             skipped=skipped,
             headers=calview.weekday_headers(week_start),
             title=f"{date(year, month, 1):%B %Y}",
+            month_at=f"{year:04d}-{month:02d}",
+            # None, which url_for() leaves out, opens the agenda at today.
+            agenda_start=(None if (year, month) == (today.year, today.month)
+                          else date(year, month, 1).isoformat()),
             prev=f"{prev_m:%Y-%m}", next=f"{next_m:%Y-%m}")
 
     @app.get("/agenda")
@@ -505,14 +541,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def agenda():
         zone = tz()
         today = datetime.now(zone).date()
-        try:
-            if not _DAY_RE.fullmatch(request.args.get("start", "")):
-                raise ValueError("start is not YYYY-MM-DD")
-            first = date.fromisoformat(request.args["start"])
-        except ValueError:
-            first = today
-        if not 1900 <= first.year <= 2200:  # the years the month view allows
-            first = today
+        first = _day_arg(request.args.get("start", "")) or today
         last = first + timedelta(days=59)
         client = dav()
         cals = [c for c in client.list_collections() if c.events]
@@ -541,8 +570,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                                           request.args.get("rid"))
         if detail is None:
             abort(404)
-        back = url_for("calendar", month=f"{detail.start:%Y-%m}")
-        return render_template("event.html", nav="calendar", e=detail, coll=coll, back=back,
+        back, back_label = _back_url(request.args.get("from", ""),
+                                     request.args.get("at", ""), detail.start)
+        return render_template("event.html", nav="calendar", e=detail, coll=coll,
+                               back=back, back_label=back_label,
                                when_text=fmt_range(detail.start, detail.end, detail.all_day,
                                                    prefs().clock24))
 

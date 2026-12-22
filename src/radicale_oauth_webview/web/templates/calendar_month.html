@@ -9,7 +9,7 @@
   <span class="spacer"></span>
   <div class="segmented">
     <a href="{{ url_for('calendar') }}" aria-current="page">Month</a>
-    <a href="{{ url_for('agenda') }}">Agenda</a>
+    <a href="{{ url_for('agenda', start=agenda_start) }}">Agenda</a>
   </div>
 </div>
 {% include "_legend.html" %}
@@ -23,7 +23,7 @@
       <td class="{% if not day.in_month %}out{% endif %}{% if day.is_today %} today{% endif %}">
         <a class="daynum" href="{{ url_for('agenda', start=day.date.isoformat()) }}">{{ day.date.day }}</a>
         {% for e in day.events[:4] %}
-        <a class="chip {{ e.collection.css }}{% if e.all_day %} allday{% endif %}" href="{{ event_url(e) }}" title="{{ e.summary }}">
+        <a class="chip {{ e.collection.css }}{% if e.all_day %} allday{% endif %}" href="{{ event_url(e, 'month', month_at) }}" title="{{ e.summary }}">
           {%- if not e.all_day %}<span class="t">{{ e.start | clock }}</span> {% endif %}{{ e.summary -}}
         </a>
         {% endfor %}

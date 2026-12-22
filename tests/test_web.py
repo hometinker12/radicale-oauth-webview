@@ -2329,6 +2329,100 @@ def test_event_view_rejects_bad_item_names(app):
     assert c.get("/event?c=nope&i=a.ics").status_code == 404
 
 
+def agenda_link(client, url):
+    return re.search(rb'<a href="([^"]*)">Agenda</a>', client.get(url).data).group(1)
+
+
+def back_link(client, url, **kwargs):
+    """(href, text) of an event page's link back to the calendar."""
+    page = client.get(url, **kwargs)
+    assert page.status_code == 200
+    assert b"example.com" not in page.data and b"<script" not in page.data
+    return re.search(rb'<a href="([^"]*)">\xe2\x80\xb9 ([^<]*)</a>', page.data).groups()
+
+
+def test_agenda_link_opens_first_day_of_shown_month(app, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 15, 12, tzinfo=tz)
+
+    monkeypatch.setattr(web, "datetime", Clock)
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()))  # for the session's age
+    c = signed_in(app)
+    assert agenda_link(c, "/calendar?month=2027-02") == b"/agenda?start=2027-02-01"
+    # The same month of another year is not the current month.
+    assert agenda_link(c, "/calendar?month=2025-11") == b"/agenda?start=2025-11-01"
+    assert agenda_link(c, "/calendar?month=2026-11") == b"/agenda"
+    assert agenda_link(c, "/calendar") == b"/agenda"
+
+
+def test_event_back_returns_to_shown_month(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT.replace(
+        "DTEND;TZID=America/New_York:20261127T160000",
+        "DTEND;TZID=America/New_York:20261202T160000"))
+    # It starts in November; opened from December, the link goes back to December.
+    for month in (b"2026-12", b"2026-11"):
+        href = event_href(c.get(f"/calendar?month={month.decode()}").data)
+        assert back_link(c, href) == (b"/calendar?month=" + month, b"Back to calendar")
+
+
+def test_event_back_returns_to_agenda_position(app):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    href = event_href(c.get("/agenda?start=2026-10-20").data)
+    assert back_link(c, href) == (b"/agenda?start=2026-10-20", b"Back to agenda")
+
+
+@pytest.mark.parametrize("query", [
+    {}, {"from": "agenda"}, {"from": "month"}, {"at": "2026-12"}, {"at": "2026-12-01"}])
+def test_event_back_falls_back_without_parameters(app, query):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    cal = dav_for(app).list_collections()[0]
+    dav_for(app).put_item(cal, "e1.ics", EVENT)
+    url = "/event?" + urlencode({"c": cal.id, "i": "e1.ics", **query})
+    assert back_link(c, url) == (b"/calendar?month=2026-11", b"Back to calendar")
+
+
+@pytest.mark.parametrize("origin, at", [
+    ("https://example.com/", "2026-12"),
+    ("settings", "2026-12"),
+    ("settings", "2026-12-01"),
+    ("month", "https://example.com/"),
+    ("agenda", "https://example.com/"),
+    ("month", "//example.com"),
+    ("agenda", "//example.com"),
+    ("month", "<script>"),
+    ("agenda", "<script>"),
+    ("month", "2026-13"),
+    ("month", "1899-12"),
+    ("month", "2201-01"),
+    ("month", "2026-12\n"),
+    ("month", "2026-12-01"),
+    ("agenda", "2026-12"),
+    ("agenda", "2026-02-30"),
+    ("agenda", "20261201"),
+    ("agenda", "2026-12-01\n"),
+    ("agenda", "1899-12-31"),
+    ("agenda", "2201-01-01"),
+])
+def test_event_back_ignores_hostile_values(app, origin, at):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    cal = dav_for(app).list_collections()[0]
+    dav_for(app).put_item(cal, "e1.ics", EVENT)
+    url = "/event?" + urlencode({"c": cal.id, "i": "e1.ics", "from": origin, "at": at})
+    referer = {"Referer": "https://example.com/"}
+    assert back_link(c, url, headers=referer) == (b"/calendar?month=2026-11",
+                                                  b"Back to calendar")
+
+
 def test_tasks_view(app):
     c = signed_in(app)
     make_calendar(c, "Chores", "tasks")
