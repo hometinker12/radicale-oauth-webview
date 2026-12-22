@@ -80,6 +80,11 @@ All notable changes to this project are documented here. The format follows
 - Building the Radicale image no longer downloads an unpinned setuptools from PyPI; it
   installs the build backend from the hashed pins in `docker/requirements-build.txt`,
   as the web image does.
+- The web image serves requests with four threads in each of its two workers, so a few
+  requests waiting on Radicale or the identity provider no longer block other users or
+  the health check (each worker handles four at a time). Calendar data is read one
+  request at a time in each worker, and a worker that takes more than 30 seconds to read
+  it is restarted.
 
 ## [0.1.3] - 2026-12-12
 

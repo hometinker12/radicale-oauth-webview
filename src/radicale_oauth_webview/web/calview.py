@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import calendar as pycal
+import faulthandler
 import logging
 import re
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -33,7 +35,8 @@ MAX_SPAN_DAYS = 366
 # VTIMEZONE definition (Outlook's "Customized Time Zone") is much slower,
 # because dateutil looks up each time in such a zone by scanning its rules
 # from their start. The limits count wall-clock time, so a slow or busy host
-# reaches them sooner.
+# reaches them sooner. expansion_turn() keeps the threads of one process from
+# expanding at once; rendering in other threads can still slow a turn a little.
 MAX_OCCURRENCES = 2000         # per item in the requested range
 MAX_DATES_PER_PERIOD = 20_000  # bound on the dates one pass may build (counted
                                # conservatively), and on BYHOUR x BYMINUTE x
@@ -42,6 +45,7 @@ ITEM_SECONDS = 2.0             # per item
 PAGE_SECONDS = 5.0             # shared by every item of one page
 MAX_LIST_TEXT = 300            # characters of summary and location kept per event
 MAX_DAY_ENTRIES = 10_000       # per page; an event shown on three days counts three
+TURN_SECONDS = 30.0            # a turn held this long ends the process
 
 
 @dataclass
@@ -62,8 +66,36 @@ _limit = dateutil.rrule.__dict__.setdefault("_radicale_oauth_webview_limit", thr
 
 
 def page_deadline() -> float:
-    """The deadline to pass to every expand_events or parse_tasks call for one page."""
+    """The deadline to pass to every expand_events or parse_tasks call for one page;
+    expansion_turn() yields it."""
     return monotonic() + PAGE_SECONDS
+
+
+_turn_lock = threading.Lock()
+
+
+@contextmanager
+def expansion_turn() -> Iterator[float]:
+    """Take this process's turn to read calendar data; yields the page deadline.
+
+    Parse and expand only inside a turn. The limits above count wall-clock time,
+    so threads doing this at once would share the interpreter, reach them several
+    times sooner and leave items out. The deadline starts when the turn does: the
+    wait for it doesn't count. Keep requests to other servers outside the turn,
+    and don't take a turn inside one, which would never start.
+
+    Some work has no limit (such as the rules of a VTIMEZONE), and with threads
+    gunicorn's --timeout doesn't end a single request. So a turn held for
+    TURN_SECONDS ends the whole process, printing every thread's stack to stderr,
+    and gunicorn starts a new worker.
+    """
+    with _turn_lock:
+        # sys.__stderr__: it needs a real file, which a replaced sys.stderr may lack
+        faulthandler.dump_traceback_later(TURN_SECONDS, exit=True, file=sys.__stderr__)
+        try:
+            yield page_deadline()
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
 
 def _check_deadline() -> None:

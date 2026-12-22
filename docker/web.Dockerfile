@@ -52,7 +52,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
 # failing log handler can't print a header or the query from them.
 # (With a --logger-class, gunicorn no longer switches to its statsd logger by
 # itself when --statsd-host is set.)
+# Four threads in each worker (gthread), so a few requests waiting on Radicale or
+# the identity provider don't block the others (a worker whose threads are all
+# busy still accepts connections, which then wait for it); calendar data is still
+# read one request at a time (calview.expansion_turn). --keep-alive 0 keeps one
+# request per connection, as before: threads would otherwise turn keep-alive on.
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "2", \
+     "--threads", "4", "--keep-alive", "0", \
      "--access-logfile", "-", \
      "--logger-class", "radicale_oauth_webview.web.accesslog.AccessLogger", \
      "--access-logformat", "%(h)s %(l)s %(u)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(f)s\" \"%(a)s\"", \

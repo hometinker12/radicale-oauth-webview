@@ -2095,6 +2095,162 @@ def test_pages_say_when_items_cannot_be_shown(app, monkeypatch):
         assert "2 items couldn't be shown. " + too_many in page(path)
 
 
+def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app)
+    colls = client.list_collections()
+    home, = [x for x in colls if x.events]
+    chores, = [x for x in colls if x.tasks]
+    client.put_item(home, "e1.ics", EVENT)
+    client.put_item(chores, "t1.ics", TODO)
+    parse, request = calview._parse, DavClient._request
+    parsed, requested = [], []  # whether a turn was held at each call
+
+    def watched_parse(ics):
+        parsed.append(calview._turn_lock.locked())
+        return parse(ics)
+
+    def watched_request(self, *args, **kwargs):
+        requested.append(calview._turn_lock.locked())
+        return request(self, *args, **kwargs)
+
+    monkeypatch.setattr(calview, "_parse", watched_parse)
+    monkeypatch.setattr(DavClient, "_request", watched_request)
+    for path, shown in (("/calendar?month=2026-11", "Dentist"),
+                        ("/agenda?start=2026-11-20", "Dentist"),
+                        (f"/event?c={home.id}&i=e1.ics", "Dentist"),
+                        ("/tasks", "Buy milk")):
+        parsed.clear()
+        requested.clear()
+        r = c.get(path)
+        assert r.status_code == 200 and shown in r.get_data(as_text=True), path
+        assert parsed and all(parsed), path
+        # Waiting for Radicale in a turn would hold up every other calendar page.
+        assert requested and not any(requested), path
+
+
+def test_turn_deadline_starts_when_the_turn_does():
+    deadlines, holding = [], threading.Event()
+
+    def second():
+        holding.wait(10)
+        with calview.expansion_turn() as deadline:
+            deadlines.append(deadline)
+
+    thread = threading.Thread(target=second, daemon=True)
+    thread.start()
+    with calview.expansion_turn():
+        holding.set()
+        time.sleep(0.5)
+        assert deadlines == []  # one turn at a time
+        released = time.monotonic()
+    thread.join(10)
+    assert len(deadlines) == 1 and deadlines[0] >= released + calview.PAGE_SECONDS
+
+
+@pytest.mark.parametrize("body, code, out", [
+    # held too long
+    ("with calview.expansion_turn():\n    time.sleep(20)\nprint('alive')\n", 1, ""),
+    # left in time, normally or by an exception: nothing ends the process later
+    ("with calview.expansion_turn():\n    pass\ntime.sleep(2)\nprint('alive')\n", 0, "alive"),
+    ("try:\n    with calview.expansion_turn():\n        raise KeyError\n"
+     "except KeyError:\n    time.sleep(2)\nprint('alive')\n", 0, "alive"),
+])
+def test_turn_held_too_long_ends_the_process(body, code, out):
+    script = ("import time\nfrom radicale_oauth_webview.web import calview\n"
+              "calview.TURN_SECONDS = 1\n" + body)
+    r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                       timeout=60)
+    assert (r.returncode, r.stdout.strip()) == (code, out), r.stderr
+    assert ("Timeout" in r.stderr) == (code == 1), r.stderr
+
+
+@gunicorn_only
+def test_web_image_answers_healthz_while_pages_wait_for_radicale(tmp_path, app):
+    release, waiting = threading.Event(), []
+
+    class StalledRadicale(BaseHTTPRequestHandler):
+        def do_PROPFIND(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            waiting.append(self.path)
+            release.wait(30)
+            body = b'<multistatus xmlns="DAV:"/>'
+            self.send_response(207)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), StalledRadicale)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    cmd = _web_image_gunicorn_cmd()
+    cmd[cmd.index("--bind") + 1] = f"127.0.0.1:{port}"
+    env = {**os.environ, "HOME": str(tmp_path), "WEB_SECRET_KEY": app.config["SECRET_KEY"],
+           "RADICALE_APPPASS_SERVICE_SECRET": app.radicale["secret"],
+           "OIDC_ISSUER": "https://idp.invalid/", "OIDC_CLIENT_ID": "calendar",
+           "RADICALE_APPPASS_DB": app.radicale["db"],
+           "RADICALE_INTERNAL_URL": f"http://127.0.0.1:{stub.server_port}"}
+    cookie = app.session_interface.get_signing_serializer(app).dumps(
+        {"user": "alice", "since": int(time.time()), "csrf": "tok",
+         "key": app.test_store.session_key("alice", create=True)})
+    base = f"http://127.0.0.1:{port}"
+    http_client = requests.Session()
+    http_client.trust_env = False  # no proxy from the environment
+    log = tmp_path / "gunicorn.log"
+    with log.open("wb") as out:
+        server = subprocess.Popen([sys.executable, "-m", "gunicorn", *cmd[1:]], env=env,
+                                  stdout=out, stderr=subprocess.STDOUT)
+    statuses = []
+
+    def open_page():
+        statuses.append(http_client.get(base + "/calendar", cookies={"cal_session": cookie},
+                                        timeout=60).status_code)
+
+    pages = [threading.Thread(target=open_page, daemon=True) for _ in range(3)]
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                http_client.get(base + "/healthz", timeout=5)
+                break
+            except requests.ConnectionError:
+                assert server.poll() is None and time.monotonic() < deadline, log.read_text()
+                time.sleep(0.1)
+        for page in pages:
+            page.start()
+        deadline = time.monotonic() + 10
+        while len(waiting) < 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # More pages wait for Radicale than there are workers...
+        assert len(waiting) == 3, log.read_text()
+        # ...and the health check is still answered at once.
+        health = http_client.get(base + "/healthz", timeout=2)
+        assert health.text == "ok"
+        # One request per connection, as with the sync workers.
+        assert health.headers["Connection"] == "close"
+        assert statuses == []
+        release.set()
+        for page in pages:
+            page.join(30)
+        assert statuses == [200, 200, 200], log.read_text()
+    finally:
+        release.set()
+        server.terminate()
+        try:
+            server.wait(40)
+        finally:
+            server.kill()
+            stub.shutdown()
+            stub.server_close()
+
+
 def test_event_view_rejects_bad_item_names(app):
     c = signed_in(app)
     make_calendar(c, "Home")

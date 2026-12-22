@@ -466,9 +466,11 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                      skipped: calview.Skipped):
         fetched = [(c, client.events(c, start, end)) for c in colls]
         events = []
-        deadline = calview.page_deadline()  # after fetching: Radicale's time doesn't count
-        for c, items in fetched:
-            events += calview.expand_events(items, c, start, end, tz(), deadline, skipped)
+        zone = tz()
+        # After fetching: Radicale's time doesn't count against the page.
+        with calview.expansion_turn() as deadline:
+            for c, items in fetched:
+                events += calview.expand_events(items, c, start, end, zone, deadline, skipped)
         return events
 
     @app.get("/calendar")
@@ -533,8 +535,10 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             ics = client.get_item(coll, request.args.get("i", ""))
         except (ValueError, DavNotFound):
             abort(404)
-        detail = calview.event_detail(ics, tz(), request.args.get("start"),
-                                      request.args.get("rid"))
+        zone = tz()
+        with calview.expansion_turn():
+            detail = calview.event_detail(ics, zone, request.args.get("start"),
+                                          request.args.get("rid"))
         if detail is None:
             abort(404)
         back = url_for("calendar", month=f"{detail.start:%Y-%m}")
@@ -549,13 +553,13 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         now = datetime.now(zone)
         client = dav()
         fetched = [(c, client.todos(c)) for c in client.list_collections() if c.tasks]
-        deadline = calview.page_deadline()  # after fetching, as for events
         skipped = calview.Skipped()
         lists = []
-        for c, todos in fetched:
-            items = calview.parse_tasks(todos, zone, now, deadline, skipped)
-            lists.append((c, [t for t in items if not t.completed],
-                          [t for t in items if t.completed]))
+        with calview.expansion_turn() as deadline:  # after fetching, as for events
+            for c, todos in fetched:
+                items = calview.parse_tasks(todos, zone, now, deadline, skipped)
+                lists.append((c, [t for t in items if not t.completed],
+                              [t for t in items if t.completed]))
         return render_template("tasks.html", nav="tasks", lists=lists, skipped=skipped)
 
     # -- settings -------------------------------------------------------------------
