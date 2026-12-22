@@ -76,9 +76,15 @@ jobs:
     # Starts the reference deployment with images built from this checkout, waits for
     # both containers to be healthy, and signs in to Radicale with a new app password.
     # The OIDC values are placeholders: the web app doesn't contact the identity
-    # provider until someone signs in.
+    # provider until someone signs in. It runs on a native runner for each platform
+    # release.yml publishes, so an image that fails to build or start on arm64 fails
+    # here and not during a release.
     needs: test
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
       IMAGE_PREFIX: radicale-oauth-webview  # not the published name compose.yaml defaults to

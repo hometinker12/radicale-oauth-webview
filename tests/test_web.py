@@ -1025,6 +1025,33 @@ def test_ci_starts_the_compose_stack_it_builds():
     assert 'test "$wrong" = 401' in login
 
 
+def test_release_publishes_the_platforms_ci_starts():
+    # The release publishes amd64 and arm64 images, and CI builds and starts them on
+    # a native runner of each. The release emulates arm64 with a privileged image in
+    # the job that pushes: it is pinned by digest, its action by commit, neither
+    # comes from the Actions cache, and it is set up before the builder and before the
+    # Docker Hub login.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    release = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    steps = release["jobs"]["docker"]["steps"]
+    uses = [str(step.get("uses", "")).split("@")[0] for step in steps]
+    push = steps[uses.index("docker/build-push-action")]
+    assert push["with"].get("platforms") == "linux/amd64,linux/arm64"
+    job = workflow["jobs"]["compose-smoke"]
+    assert job["strategy"]["matrix"] == {"runner": ["ubuntu-latest", "ubuntu-26.04-arm"]}
+    assert job["runs-on"] == "${{ matrix.runner }}"
+    assert uses.count("docker/setup-qemu-action") == 1
+    at = uses.index("docker/setup-qemu-action")
+    assert at < uses.index("docker/setup-buildx-action")
+    assert at < uses.index("docker/login-action")
+    qemu = steps[at]
+    assert re.fullmatch(r"docker/setup-qemu-action@[0-9a-f]{40}", qemu["uses"])
+    assert re.search(r"@sha256:[0-9a-f]{64}$", qemu["with"]["image"])
+    assert qemu["with"]["platforms"] == "arm64"
+    assert qemu["with"]["cache-image"] is False
+
+
 def test_ci_runs_the_suite_on_windows():
     # The suite must pass on Linux and Windows: one extra job runs it on Windows
     # with the newest Python in the matrix and unpinned dependencies, a failure

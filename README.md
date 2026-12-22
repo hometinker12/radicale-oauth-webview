@@ -452,7 +452,8 @@ the password digests and the web session key.
 
 ## Container images
 
-Two images are built from this repo and published on Docker Hub for `linux/amd64`:
+Two images are built from this repo and published on Docker Hub for `linux/amd64` and,
+after 0.1.3, `linux/arm64`:
 
 | Image | Dockerfile | Contents |
 | --- | --- | --- |
@@ -482,10 +483,12 @@ which asks Docker Hub, or, for an image you have pulled from it, with
 `docker image inspect --format '{{index .RepoDigests 0}}' <image>:<version>` (it prints
 `<repo>@sha256:...` without the tag, so copy the `sha256:` part; it fails for an image
 you built locally). Docker pulls by digest and ignores the tag, so copy the digest of the
-tag you mean. The digest pins what Docker Hub served when you looked it up; it doesn't
-prove who pushed it. Run `docker compose pull` before the first `docker compose up -d`,
-so that a digest that can't be pulled (a typo, or a host that isn't `linux/amd64`) fails
-there, and then check that each image is the release you checked out:
+tag you mean. For a release after 0.1.3 it is the digest of the multi-platform index, so
+it pins both `linux/amd64` and `linux/arm64`. The digest pins what Docker Hub served when
+you looked it up; it doesn't prove who pushed it. Run `docker compose pull` before the
+first `docker compose up -d`, so that a digest that can't be pulled (a typo, or a host the
+release has no image for) fails there, and then check that each image is the release you
+checked out:
 `docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' <image>@sha256:<digest>`
 must print that version. To update, check out the new tag, replace the version and both
 digests, and run `docker compose pull && docker compose up -d`. A pinned digest gets no
@@ -506,8 +509,9 @@ in `.env` and run `docker compose up -d --build`. With the default prefix, a loc
 is tagged with the Docker Hub name, and the next `docker compose pull` replaces it with
 the published image. If an `.env` copied from an older `.env.example` already sets that
 prefix, `docker compose up -d` without `--build` keeps running your last local build. On
-hosts that aren't `linux/amd64` the pull fails and Compose builds from the checkout under
-the Docker Hub name; set the prefix there too.
+hosts that are neither `linux/amd64` nor `linux/arm64`, and on `linux/arm64` with a release
+up to 0.1.3, the pull fails and Compose builds from the checkout under the Docker Hub name;
+set the prefix there too.
 
 Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
 Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`

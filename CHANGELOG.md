@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows
   app passwords created and revoked, and collections created, renamed and deleted. See
   README.md. The warning for a sign-in error sent back to `/callback` now escapes quotes,
   so that a request can't copy a quoted audit field into it.
+- Images are now also published for `linux/arm64`; releases up to 0.1.3 are `linux/amd64`
+  only.
 
 ### Changed
 - The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits

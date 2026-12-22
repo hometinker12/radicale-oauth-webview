@@ -123,6 +123,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+      # The emulator that runs the arm64 build steps. It comes before setup-buildx
+      # because the builder must see it, and before the login, so the Docker Hub
+      # token is not yet on disk when its privileged container runs.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # It runs privileged in the job that pushes, so pin it by digest and don't
+          # load it from the Actions cache. Dependabot does not update this. To bump
+          # it, take a qemu-v* tag of tonistiigi/binfmt and copy its index digest as
+          # described for BuildKit below. Change the tag and the digest together; the
+          # digest decides what runs.
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           # Do not restore or save the buildx binary through the shared Actions cache.
@@ -147,6 +160,8 @@ jobs:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
           push: true
+          # ci.yml's compose-smoke job starts both images on each of these.
+          platforms: linux/amd64,linux/arm64
           # The names compose.yaml pulls by default: ${IMAGE_PREFIX}-radicale and -web.
           tags: |
             ${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:${{ needs.release.outputs.version }}
