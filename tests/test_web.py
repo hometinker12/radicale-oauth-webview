@@ -972,6 +972,38 @@ def test_dependabot_leaves_dateutil_major_updates_alone():
             entry["directory"]
 
 
+def test_ci_starts_the_compose_stack_it_builds():
+    # CI starts the images built from the checkout, waits for both containers to be
+    # healthy, checks the web app and a right and a wrong app password, and always
+    # removes the stack. The app password is masked right after it is created.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    release = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["compose-smoke"]
+    assert job["needs"] == "test"
+    # Under the published name the local build would pass for the released images.
+    assert job["env"]["IMAGE_PREFIX"] != release["env"]["IMAGE_PREFIX"]
+    # Either key can keep a failed or skipped check from failing CI.
+    assert "if" not in job and "continue-on-error" not in job
+    assert not [step for step in job["steps"] if "continue-on-error" in step]
+    # A step with an `if` can be skipped, so it doesn't count as a check.
+    runs = [step["run"] for step in job["steps"] if "run" in step and "if" not in step]
+    assert "docker compose up -d --build --wait --wait-timeout 120" in runs
+    get = "docker compose exec -T web wget -q -O /dev/null http://127.0.0.1:8000/"
+    assert [get + "healthz", get] in [run.splitlines() for run in runs]
+    assert any("docker compose down" in step.get("run", "")
+               for step in job["steps"] if step.get("if") == "always()")
+    [login] = [run.splitlines() for run in runs if "radicale-apppass create" in run]
+    # Nothing runs between creating the password and masking it.
+    assert login[:2] == [
+        "password=$(docker compose exec -T radicale /app/bin/radicale-apppass create smoke ci"
+        " | sed -n 's/^password: //p')",
+        'echo "::add-mask::$password"',
+    ]
+    assert 'test "$right" = 207' in login
+    assert 'test "$wrong" = 401' in login
+
+
 DEFAULT_RADICALE = "hometinker12/radicale-oauth-webview-radicale"
 DEFAULT_WEB = "hometinker12/radicale-oauth-webview-web"
 
