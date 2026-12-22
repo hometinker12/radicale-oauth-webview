@@ -43,7 +43,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
 from radicale_oauth_webview.web import calview
-from radicale_oauth_webview.web.dav import KINDS, DavClient, DavError, DavNotFound
+from radicale_oauth_webview.web.dav import KINDS, DavClient, DavConflict, DavError, DavNotFound
 from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
@@ -381,6 +381,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return render_template("error.html", title="Calendar server unavailable",
                                message="The calendar server didn't respond correctly. "
                                        "Try again in a moment."), 502
+
+    @app.errorhandler(DavConflict)
+    def dav_conflict(e: DavConflict):
+        app.logger.warning("calendar write conflict: %s", log_safe(str(e), 200))
+        return render_template("error.html", title="Changed on another device",
+                               message="This item was changed or deleted on another device, so "
+                                       "nothing was saved. Go back, reload the page and try "
+                                       "again."), 409
 
     too_large = "That form was too large to send, so nothing was saved. Go back and try again."
     for code, title, fixed in ((400, "Bad request", None), (401, "Not signed in", None),

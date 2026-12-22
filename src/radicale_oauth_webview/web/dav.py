@@ -25,14 +25,21 @@ for _prefix, _uri in (("d", D), ("c", C), ("card", CARD), ("ical", ICAL)):
 DEFAULT_COLOR = "#2f5bd3"
 _COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$")
 KINDS = ("calendar", "tasks", "addressbook")
+ETAG_RE = re.compile(r'"[0-9a-f]{64}"')  # the form Radicale sends
 
 
 class DavError(Exception):
-    pass
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status  # of the server's answer, None when it sent none
 
 
 class DavNotFound(DavError):
     """The server answered 404 for an item that was asked for by name."""
+
+
+class DavConflict(DavError):
+    """A write was refused: the item changed or is gone, or one to create exists."""
 
 
 def clean_color(value: Optional[str]) -> str:
@@ -47,6 +54,15 @@ def css_class(collection_id: str) -> str:
 
 def _segment(href: str) -> str:
     return unquote(href.rstrip("/").rsplit("/", 1)[-1])
+
+
+def _if_match(etag: str) -> dict:
+    # On a PUT, Radicale takes an empty If-Match for no condition and overwrites,
+    # and newer Radicale versions take "*" for any version. So only an ETag in
+    # Radicale's own form is sent.
+    if not ETAG_RE.fullmatch(etag):
+        raise ValueError("invalid ETag")
+    return {"If-Match": etag}
 
 
 @dataclass(frozen=True)
@@ -105,8 +121,9 @@ class DavClient:
 
     def _request(self, method: str, href: str, body: Optional[bytes] = None,
                  depth: Optional[str] = None, ok: tuple = (200, 201, 204, 207),
-                 content_type: str = 'application/xml; charset="utf-8"') -> requests.Response:
-        headers = {}
+                 content_type: str = 'application/xml; charset="utf-8"',
+                 headers: Optional[dict] = None) -> requests.Response:
+        headers = dict(headers or {})
         if body is not None:
             headers["Content-Type"] = content_type
         if depth is not None:
@@ -121,9 +138,11 @@ class DavClient:
             # Never follow: the server would choose where the credential and the
             # request body (replayed on 307/308) go.
             raise DavError(f"{method} {href} failed: unexpected redirect "
-                           f"(HTTP {resp.status_code}) from the calendar server")
+                           f"(HTTP {resp.status_code}) from the calendar server",
+                           status=resp.status_code)
         if resp.status_code not in ok:
-            raise DavError(f"{method} {href} failed: HTTP {resp.status_code}")
+            raise DavError(f"{method} {href} failed: HTTP {resp.status_code}",
+                           status=resp.status_code)
         return resp
 
     @staticmethod
@@ -250,16 +269,57 @@ class DavClient:
     def todos(self, coll: Collection) -> list[tuple[str, str]]:
         return self._calendar_query(coll.href, "VTODO")
 
-    def get_item(self, coll: Collection, item: str) -> str:
+    @staticmethod
+    def _item_href(coll: Collection, item: str) -> str:
         if not item or "/" in item or item in (".", ".."):
             raise ValueError("invalid item name")
-        href = coll.href + quote(item)
+        return coll.href + quote(item)
+
+    def get_item(self, coll: Collection, item: str) -> str:
+        return self.get_item_with_etag(coll, item)[0]
+
+    def get_item_with_etag(self, coll: Collection, item: str) -> tuple[str, str]:
+        """The item's text and the ETag to send back when changing it."""
+        href = self._item_href(coll, item)
         resp = self._request("GET", href, ok=(200, 404))
         if resp.status_code == 404:
-            raise DavNotFound(f"GET {href} failed: HTTP 404")
-        return resp.text
+            raise DavNotFound(f"GET {href} failed: HTTP 404", status=404)
+        return resp.text, resp.headers.get("ETag", "")
 
-    def put_item(self, coll: Collection, item: str, ics: str) -> None:
-        """Used by tests and future editing features."""
-        self._request("PUT", coll.href + quote(item), ics.encode("utf-8"), ok=(201, 204),
-                      content_type="text/calendar; charset=utf-8")
+    def _stored_etag(self, coll: Collection, item: str) -> Optional[str]:
+        """The stored item's ETag, or None if there is no such item."""
+        try:
+            return self.get_item_with_etag(coll, item)[1]
+        except DavNotFound:
+            return None
+
+    def put_item(self, coll: Collection, item: str, ics: str,
+                 etag: Optional[str] = None) -> None:
+        """Create an item, or with an ETag replace that version of it.
+
+        Raises DavConflict, and stores nothing, if the item to create already
+        exists, or the version to replace has changed or is gone, alone or with
+        its calendar. Other refusals are a plain DavError, among them a UID that
+        another item has, an item over Radicale's size limit and a create in a
+        calendar that is gone.
+        """
+        href = self._item_href(coll, item)
+        condition = {"If-None-Match": "*"} if etag is None else _if_match(etag)
+        try:
+            self._request("PUT", href, ics.encode("utf-8"), ok=(201, 204),
+                          content_type="text/calendar; charset=utf-8", headers=condition)
+        except DavError as e:
+            # Radicale also answers 412 for an item over its size limit, and 409
+            # for a taken UID or a missing calendar. So look at what is stored:
+            # for a create etag is None, which only a missing item matches.
+            if e.status in (409, 412) and self._stored_etag(coll, item) != etag:
+                raise DavConflict(str(e), status=e.status) from e
+            raise
+
+    def delete_item(self, coll: Collection, item: str, etag: str) -> None:
+        """Delete that version of an item; DavConflict if it changed or is gone."""
+        href = self._item_href(coll, item)
+        resp = self._request("DELETE", href, ok=(200, 204, 404, 412), headers=_if_match(etag))
+        if resp.status_code in (404, 412):
+            raise DavConflict(f"DELETE {href} failed: HTTP {resp.status_code}",
+                              status=resp.status_code)

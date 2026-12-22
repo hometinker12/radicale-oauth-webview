@@ -16,7 +16,7 @@ class _QuietHandler(WSGIRequestHandler):
         pass
 
 
-def _serve_radicale(tmp_path, monkeypatch, rights):
+def _serve_radicale(tmp_path, monkeypatch, rights, server_options=None):
     """Serve a real Radicale with the plugin and the given rights type; yield its details."""
     radicale = pytest.importorskip("radicale")
     from radicale import config
@@ -32,6 +32,7 @@ def _serve_radicale(tmp_path, monkeypatch, rights):
         "rights": {"type": rights},
         "storage": {"filesystem_folder": str(tmp_path / "collections")},
         "logging": {"level": "warning"},
+        "server": server_options or {},
     }, "test", privileged=True)
     app = radicale.Application(configuration)
     server = make_server("127.0.0.1", 0, app, server_class=_ThreadingServer,
@@ -50,6 +51,16 @@ def _serve_radicale(tmp_path, monkeypatch, rights):
 def radicale_server(tmp_path, monkeypatch):
     """A real Radicale with the plugin, served over HTTP on a random port."""
     yield from _serve_radicale(tmp_path, monkeypatch, "owner_only")
+
+
+@pytest.fixture
+def small_item_radicale_server(tmp_path, monkeypatch):
+    """Like radicale_server, but Radicale refuses an item over 5000 bytes."""
+    config = pytest.importorskip("radicale.config")
+    if "max_resource_size" not in config.DEFAULT_CONFIG_SCHEMA["server"]:
+        pytest.skip("this Radicale has no max_resource_size")
+    yield from _serve_radicale(tmp_path, monkeypatch, "owner_only",
+                               {"max_resource_size": "5000"})
 
 
 @pytest.fixture

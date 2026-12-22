@@ -34,7 +34,8 @@ from flask import Request
 from werkzeug.test import EnvironBuilder, run_wsgi_app
 
 from radicale_oauth_webview.web import calview, create_app, fmt_clock, username_from_claims
-from radicale_oauth_webview.web.dav import DavClient, DavError, clean_color
+from radicale_oauth_webview.web.dav import (DavClient, DavConflict, DavError, DavNotFound,
+                                            clean_color)
 from radicale_oauth_webview import service, web
 from radicale_oauth_webview import store as store_mod
 from radicale_oauth_webview.cli import main as cli_main
@@ -1611,6 +1612,154 @@ def test_dav_client_does_not_follow_redirects(status, call):
         thread.join(5)
     assert seen == []
     assert error is not None and "redirect" in str(error)
+
+
+def _one_event(app):
+    """alice's client and calendar, holding EVENT as e1.ics."""
+    make_calendar(signed_in(app))
+    client = dav_for(app)
+    coll = client.list_collections()[0]
+    client.put_item(coll, "e1.ics", EVENT)
+    return client, coll
+
+
+def test_dav_put_without_etag_does_not_overwrite(app):
+    client, coll = _one_event(app)
+    with pytest.raises(DavConflict) as e:
+        client.put_item(coll, "e1.ics", EVENT.replace("Dentist", "Second"))
+    assert e.value.status == 412
+    assert "SUMMARY:Dentist" in client.get_item(coll, "e1.ics")
+
+
+def test_dav_put_with_current_etag_saves(app):
+    client, coll = _one_event(app)
+    for summary in ("Second", "Third"):
+        _, etag = client.get_item_with_etag(coll, "e1.ics")
+        client.put_item(coll, "e1.ics", EVENT.replace("Dentist", summary), etag)
+        assert f"SUMMARY:{summary}" in client.get_item(coll, "e1.ics")
+
+
+def test_dav_put_with_stale_etag_keeps_the_other_version(app):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    client.put_item(coll, "e1.ics", EVENT.replace("Dentist", "From-the-phone"), etag)
+    with pytest.raises(DavConflict):
+        client.put_item(coll, "e1.ics", EVENT.replace("Dentist", "From-the-web"), etag)
+    assert "SUMMARY:From-the-phone" in client.get_item(coll, "e1.ics")
+
+
+def test_dav_delete_with_current_etag_removes_item(app):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    client.delete_item(coll, "e1.ics", etag)
+    with pytest.raises(DavNotFound):
+        client.get_item(coll, "e1.ics")
+
+
+def test_dav_delete_with_stale_etag_keeps_item(app):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    client.put_item(coll, "e1.ics", EVENT.replace("Dentist", "From-the-phone"), etag)
+    with pytest.raises(DavConflict):
+        client.delete_item(coll, "e1.ics", etag)
+    assert "SUMMARY:From-the-phone" in client.get_item(coll, "e1.ics")
+
+
+def test_dav_write_to_a_deleted_item_is_a_conflict(app):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    client.delete_item(coll, "e1.ics", etag)
+    with pytest.raises(DavConflict):
+        client.delete_item(coll, "e1.ics", etag)
+    with pytest.raises(DavConflict):
+        client.put_item(coll, "e1.ics", EVENT, etag)
+    with pytest.raises(DavNotFound):  # the refused PUT did not bring it back
+        client.get_item(coll, "e1.ics")
+
+
+_ETAG = '"' + "a" * 64 + '"'  # well formed, as Radicale sends one
+
+
+@pytest.mark.parametrize("etag", ["", "*", "abc", "W/" + _ETAG, _ETAG + "\n",
+                                  _ETAG + "\r\nX: y", _ETAG + ", *"])
+def test_dav_writes_refuse_an_etag_not_in_radicales_form(app, etag):
+    client, coll = _one_event(app)
+    with pytest.raises(ValueError):
+        client.put_item(coll, "e1.ics", EVENT.replace("Dentist", "Second"), etag)
+    with pytest.raises(ValueError):
+        client.delete_item(coll, "e1.ics", etag)
+    assert "SUMMARY:Dentist" in client.get_item(coll, "e1.ics")
+
+
+@pytest.mark.parametrize("item", ["", ".", "..", "a/b"])
+def test_dav_writes_refuse_bad_item_names(app, item):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    with pytest.raises(ValueError):
+        client.put_item(coll, item, EVENT.replace("Dentist", "Second"))
+    with pytest.raises(ValueError):
+        client.delete_item(coll, item, etag)
+    assert client.get_collection(coll.id) is not None
+    assert "SUMMARY:Dentist" in client.get_item(coll, "e1.ics")
+
+
+def test_dav_put_of_a_taken_uid_is_not_a_conflict(app):
+    # Reloading the page would not help, so it must not get the conflict page.
+    client, coll = _one_event(app)
+    with pytest.raises(DavError) as e:
+        client.put_item(coll, "other.ics", EVENT)
+    assert not isinstance(e.value, DavConflict) and e.value.status == 409
+    # Nor when replacing an unchanged item with one that takes another's UID.
+    client.put_item(coll, "e2.ics", EVENT.replace("UID:e1", "UID:e2"))
+    _, etag = client.get_item_with_etag(coll, "e2.ics")
+    with pytest.raises(DavError) as e:
+        client.put_item(coll, "e2.ics", EVENT, etag)
+    assert not isinstance(e.value, DavConflict) and e.value.status == 409
+    assert "UID:e2" in client.get_item(coll, "e2.ics")
+
+
+def test_dav_put_over_the_size_limit_is_not_a_conflict(small_item_radicale_server):
+    # Radicale answers this with 412 too, but reloading the page would not help.
+    client, coll = _one_event(_app_for(small_item_radicale_server))
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    big = EVENT.replace("Dentist", "x" * 6000)
+    for item, ics, sent in (("e1.ics", big, etag),
+                            ("e2.ics", big.replace("UID:e1", "UID:e2"), None)):
+        with pytest.raises(DavError) as e:
+            client.put_item(coll, item, ics, sent)
+        assert not isinstance(e.value, DavConflict) and e.value.status == 412
+    assert "SUMMARY:Dentist" in client.get_item(coll, "e1.ics")
+    with pytest.raises(DavNotFound):
+        client.get_item(coll, "e2.ics")
+
+
+def test_dav_writes_after_the_calendar_was_deleted(app):
+    client, coll = _one_event(app)
+    _, etag = client.get_item_with_etag(coll, "e1.ics")
+    client.delete_collection(coll)
+    with pytest.raises(DavConflict):
+        client.put_item(coll, "e1.ics", EVENT, etag)
+    with pytest.raises(DavConflict):
+        client.delete_item(coll, "e1.ics", etag)
+    # A create replaces no version, so it is an ordinary failure.
+    with pytest.raises(DavError) as e:
+        client.put_item(coll, "e1.ics", EVENT)
+    assert not isinstance(e.value, DavConflict) and e.value.status == 409
+    assert client.get_collection(coll.id) is None
+
+
+def test_conflict_shows_409_page(app, monkeypatch, caplog):
+    def changed(self):
+        raise DavConflict("PUT /alice/a/e1.ics failed: HTTP 412", status=412)
+    monkeypatch.setattr(DavClient, "list_collections", changed)
+    r = signed_in(app).get("/tasks")
+    assert r.status_code == 409
+    page = r.get_data(as_text=True)
+    assert "Changed on another device" in page
+    assert ("This item was changed or deleted on another device, so nothing was saved. "
+            "Go back, reload the page and try again.") in page
+    assert [x.getMessage() for x in caplog.records if "write conflict" in x.getMessage()] == [
+        "calendar write conflict: PUT /alice/a/e1.ics failed: HTTP 412"]
 
 
 def test_cannot_touch_other_users_collections(app):
