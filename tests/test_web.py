@@ -1509,12 +1509,34 @@ def _csrf_state(app):
         "hidden": store.hidden_calendars("alice"),
         "session_key": store.session_key("alice"),
         "collections": [(x.id, x.name, x.color) for x in dav_for(app).list_collections()],
+        "items": _task_items(app),
     }
 
 
+def _task_items(app, user="alice"):
+    """name -> text of every item in the user's task lists."""
+    client = dav_for(app, user)
+    return {name: ics for x in client.list_collections() if x.tasks
+            for name, ics in client.todos(x)}
+
+
+def _task_list_id(app):
+    return next(x.id for x in dav_for(app).list_collections() if x.tasks)
+
+
+def _task_etag(name):
+    def etag(app):
+        client = dav_for(app)
+        coll = client.get_collection(_task_list_id(app))
+        return client.get_item_with_etag(coll, name)[1]
+    return etag
+
+
 # Every POST route: the form fields of a valid request, and the part of the
-# state that request changes. A field "<collection_id>" is sent as Home's id, and a
-# callable one is called for each request, as an upload can be read only once.
+# state that request changes. A field "<collection_id>" is sent as Home's id. One
+# that is a function of the app is filled in once the test's data exists; if that
+# gives another function, it is called for each request, as an upload can be read
+# only once.
 CSRF_ROUTES = {
     "/logout": ({}, "session_key"),
     "/calendar/visibility": ({"listed": "<collection_id>", "from": "month", "at": "2026-11"},
@@ -1525,12 +1547,16 @@ CSRF_ROUTES = {
                                               "collections"),
     "/settings/collections/<collection_id>/delete": ({"confirm_name": "Home"}, "collections"),
     "/settings/import": ({"name": "Imported",
-                          "file": lambda: (io.BytesIO(vcard("a").encode()), "a.vcf")},
+                          "file": lambda app: lambda: (io.BytesIO(vcard("a").encode()), "a.vcf")},
                          "collections"),
     "/settings/app-passwords": ({"label": "Phone"}, "passwords"),
     "/settings/app-passwords/<entry_id>/revoke": ({}, "passwords"),
     "/settings/preferences": ({"timezone": "Asia/Tokyo", "week_start": "0", "clock": "24"},
                               "settings"),
+    "/tasks/complete": ({"c": _task_list_id, "i": "open.ics", "etag": _task_etag("open.ics")},
+                        "items"),
+    "/tasks/reopen": ({"c": _task_list_id, "i": "done.ics", "etag": _task_etag("done.ics")},
+                      "items"),
 }
 
 
@@ -1573,6 +1599,13 @@ def test_csrf_required_on_every_post(app, rule):
     make_calendar(c, "Home")
     entry, _ = app.test_store.create("alice", "Laptop")
     home = dav_for(app).list_collections()[0]
+    make_calendar(c, "Tasks", "tasks")
+    client = dav_for(app)
+    lst = client.get_collection(_task_list_id(app))
+    client.put_item(lst, "open.ics", TODO)
+    client.put_item(lst, "done.ics", TODO.replace("UID:t1", "UID:t2").replace(
+        "END:VTODO", "STATUS:COMPLETED\r\nEND:VTODO"))
+    data = {key: value(app) if callable(value) else value for key, value in data.items()}
     url = rule.replace("<collection_id>", home.id).replace("<entry_id>", entry.id)
     data = {k: home.id if v == "<collection_id>" else v for k, v in data.items()}
     before = _csrf_state(app)
@@ -2366,8 +2399,19 @@ def test_task_fields_from_radicale_are_escaped(app):
     client.put_item(lst, "t1.ics", TODO.replace("Buy milk", EVIL).replace(
         "END:VTODO", "DESCRIPTION:" + EVIL + "\r\nEND:VTODO"))
     done = TODO.replace("UID:t1", "UID:t2").replace("Buy milk", EVIL)
-    client.put_item(lst, "t2.ics", done.replace("END:VTODO", "STATUS:COMPLETED\r\nEND:VTODO"))
-    assert_escaped(c.get("/tasks").data, 3)  # open summary and note, completed summary
+    # The item's name is the other client's choice too, and goes into the form.
+    client.put_item(lst, "t2 &lt;#%.ics",
+                    done.replace("END:VTODO", "STATUS:COMPLETED\r\nEND:VTODO"))
+    page = c.get("/tasks").data
+    # Open summary, note and button label; completed summary and button label.
+    assert_escaped(page, 5)
+    assert b'aria-label="Complete ' + EVIL_HTML + b'"' in page
+    assert b'aria-label="Reopen ' + EVIL_HTML + b'"' in page
+    assert b'name="i" value="t2 &amp;lt;#%.ics"' in page
+    # Those characters reach the item they name.
+    fields = next(f for a, f, _ in task_forms(c) if a == "/tasks/reopen")
+    assert c.post("/tasks/reopen", data=fields).status_code == 302
+    assert "NEEDS-ACTION" in client.get_item(lst, "t2 &lt;#%.ics")
 
 
 def test_app_password_label_is_escaped(app):
@@ -3401,6 +3445,279 @@ def test_tasks_view_skips_task_due_beyond_year_9999_locally(app):
     r = c.get("/tasks")
     assert r.status_code == 200
     assert b"Buy milk" in r.data and b"Far away" not in r.data and b"1 open" in r.data
+
+
+# -- completing and reopening tasks ----------------------------------------------
+
+def task_list(app, items, user="alice"):
+    """(signed-in client, DavClient, a new task list holding items: name -> text)."""
+    c = signed_in(app, user)
+    make_calendar(c, "Chores", "tasks")
+    client = dav_for(app, user)
+    lst = next(x for x in client.list_collections() if x.tasks)
+    for name, ics in items.items():
+        client.put_item(lst, name, ics)
+    return c, client, lst
+
+
+def task_forms(client):
+    """(action, submitted fields, aria-label) of each task form on the tasks page."""
+    r = client.get("/tasks")
+    assert r.status_code == 200
+    forms = []
+    for action, inner in re.findall(r'<form method="post" action="(/tasks/\w+)">(.*?)</form>',
+                                    r.get_data(as_text=True), re.S):
+        fields = re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', inner)
+        label = re.search(r'aria-label="([^"]*)"', inner).group(1)
+        forms.append((action, {k: html.unescape(v) for k, v in fields}, html.unescape(label)))
+    return forms
+
+
+def task_audit(caplog):
+    return [line for line in _audit(caplog) if " action=task-" in line]
+
+
+def with_props(ics, *lines):
+    return ics.replace("END:VTODO", "".join(line + "\r\n" for line in lines) + "END:VTODO")
+
+
+def prop_values(ics, name):
+    return re.findall(rf"^{name}[;:]([^\r\n]*)", ics, re.M)
+
+
+def test_complete_task_marks_it_done(app, caplog):
+    c, client, lst = task_list(app, {"t1.ics": with_props(
+        TODO, "STATUS:IN-PROCESS", "PERCENT-COMPLETE:40", "SEQUENCE:4")})
+    [(action, fields, label)] = task_forms(c)
+    assert (action, label) == ("/tasks/complete", "Complete Buy milk")
+
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    r = c.post(action, data=fields)
+    after = datetime.now(timezone.utc)
+    assert r.status_code == 302 and r.headers["Location"].endswith("/tasks")
+
+    stored = client.get_item(lst, "t1.ics")
+    assert prop_values(stored, "STATUS") == ["COMPLETED"]
+    assert prop_values(stored, "PERCENT-COMPLETE") == ["100"]
+    assert prop_values(stored, "SEQUENCE") == ["5"]
+    for name in ("COMPLETED", "LAST-MODIFIED", "DTSTAMP"):
+        [value] = prop_values(stored, name)
+        when = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        assert before <= when <= after, name
+    body = c.get("/tasks").get_data(as_text=True)
+    assert "Marked done." in body and "0 open" in body and "1 completed" in body
+    assert [(a, label) for a, _, label in task_forms(c)] == [("/tasks/reopen", "Reopen Buy milk")]
+    assert task_audit(caplog) == [
+        f'audit action=task-complete user="alice" collection="{lst.id}" item="t1.ics"']
+
+
+def test_reopen_task(app, caplog):
+    c, client, lst = task_list(app, {"t1.ics": with_props(
+        TODO, "STATUS:COMPLETED", "COMPLETED:20260102T030405Z", "PERCENT-COMPLETE:100")})
+    [(action, fields, label)] = task_forms(c)
+    assert (action, label) == ("/tasks/reopen", "Reopen Buy milk")
+
+    r = c.post(action, data=fields)
+    assert r.status_code == 302 and r.headers["Location"].endswith("/tasks")
+
+    stored = client.get_item(lst, "t1.ics")
+    assert prop_values(stored, "STATUS") == ["NEEDS-ACTION"]
+    assert prop_values(stored, "COMPLETED") == []
+    assert prop_values(stored, "PERCENT-COMPLETE") == ["0"]
+    assert prop_values(stored, "SEQUENCE") == ["1"]
+    assert prop_values(stored, "DTSTAMP") != ["20260101T000000Z"]
+    body = c.get("/tasks").get_data(as_text=True)
+    assert "Reopened." in body and "1 open" in body and "1 completed" not in body
+    assert task_audit(caplog) == [
+        f'audit action=task-reopen user="alice" collection="{lst.id}" item="t1.ics"']
+
+
+def test_complete_task_keeps_unknown_properties_and_alarm(app):
+    ics = with_props(
+        TODO, 'X-FOO;X-PARAM="a;b:c":kept as it is', "DESCRIPTION:" + "long words " * 20,
+        'ATTENDEE;CN="Bob, B.":mailto:bob@example.com', "BEGIN:VALARM", "ACTION:DISPLAY",
+        "TRIGGER;RELATED=END:-PT15M", "DESCRIPTION:Reminder", "END:VALARM")
+    c, client, lst = task_list(app, {"t1.ics": ics})
+    before = client.get_item(lst, "t1.ics")
+    [(action, fields, _)] = task_forms(c)
+    assert c.post(action, data=fields).status_code == 302
+    after = client.get_item(lst, "t1.ics")
+
+    edited = ("STATUS", "COMPLETED", "PERCENT-COMPLETE", "SEQUENCE", "DTSTAMP", "LAST-MODIFIED")
+
+    def others(text):
+        return [line for line in text.split("\r\n") if re.split("[;:]", line)[0] not in edited]
+
+    assert others(after) == others(before)
+    for kept in ('X-FOO;X-PARAM="a;b:c":', 'ATTENDEE;CN="Bob, B.":', "BEGIN:VALARM",
+                 "TRIGGER;RELATED=END:-PT15M"):
+        assert kept in after
+    assert prop_values(after, "STATUS") == ["COMPLETED"]
+
+
+@pytest.mark.parametrize("when, extra", [
+    ("before the post", ""),
+    # The page is out of date, whatever the new version would allow.
+    ("before the post", "RRULE:FREQ=YEARLY\r\n"),
+    ("between its read and its write", ""),
+])
+def test_complete_task_changed_on_device_is_409_and_keeps_device_version(app, monkeypatch,
+                                                                         caplog, when, extra):
+    c, client, lst = task_list(app, {"t1.ics": TODO})
+    [(action, fields, _)] = task_forms(c)
+    put = DavClient.put_item
+    device = TODO.replace("Buy milk", "Buy oat milk").replace("END:VTODO", extra + "END:VTODO")
+    if when == "before the post":
+        put(client, lst, "t1.ics", device, fields["etag"])
+    else:
+        read = DavClient.get_item_with_etag
+
+        def device_saves_after_the_read(self, coll, item):
+            found = read(self, coll, item)
+            monkeypatch.setattr(DavClient, "get_item_with_etag", read)  # only once
+            put(client, coll, item, device, found[1])
+            return found
+
+        monkeypatch.setattr(DavClient, "get_item_with_etag", device_saves_after_the_read)
+    r = c.post(action, data=fields)
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    stored = client.get_item(lst, "t1.ics")
+    assert "SUMMARY:Buy oat milk" in stored and "STATUS" not in stored
+    assert task_audit(caplog) == []
+
+
+def test_complete_task_deleted_on_device_is_409(app, caplog):
+    c, client, lst = task_list(app, {"t1.ics": TODO})
+    [(action, fields, _)] = task_forms(c)
+    client.delete_item(lst, "t1.ics", fields["etag"])
+    r = c.post(action, data=fields)
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    assert client.todos(lst) == []
+    assert task_audit(caplog) == []
+
+
+@pytest.mark.parametrize("action, ics", [
+    ("/tasks/complete", TODO),
+    ("/tasks/reopen", with_props(TODO, "STATUS:COMPLETED")),
+])
+def test_task_write_cannot_reach_another_users_item(open_app, monkeypatch, action, ics):
+    app = open_app  # Radicale would let bob write alice's items: only the app stops him
+    # The same collection id, item name and text, so the same ETag, for both.
+    with monkeypatch.context() as m:
+        m.setattr("uuid.uuid4", lambda: "shared-list")
+        _, alices, alice_list = task_list(app, {"t1.ics": ics})
+        bob, bobs, bob_list = task_list(app, {"t1.ics": ics}, user="bob")
+        m.setattr("uuid.uuid4", lambda: "alice-only")
+        make_calendar(signed_in(app), "Private", "tasks")
+    assert alice_list.id == bob_list.id == "shared-list"
+    private = alices.get_collection("alice-only")
+    alices.put_item(private, "t1.ics", ics)
+    etag = alices.get_item_with_etag(private, "t1.ics")[1]
+    before = [alices.get_item(x, "t1.ics") for x in (alice_list, private)]
+
+    for cid, item in (("alice-only", "t1.ics"), ("../alice/alice-only", "t1.ics"),
+                      ("/alice/alice-only/", "t1.ics"),
+                      ("shared-list", "../../alice/alice-only/t1.ics"),
+                      ("shared-list", "../alice-only/t1.ics")):
+        r = bob.post(action, data={"csrf": "tok", "c": cid, "i": item, "etag": etag})
+        assert r.status_code == 404, (cid, item)
+    assert bobs.get_item_with_etag(bob_list, "t1.ics")[1] == etag  # not changed yet either
+
+    r = bob.post(action, data={"csrf": "tok", "c": "shared-list", "i": "t1.ics", "etag": etag})
+    assert r.status_code == 302
+    assert bobs.get_item_with_etag(bob_list, "t1.ics")[1] != etag  # only the poster's
+    assert [alices.get_item(x, "t1.ics") for x in (alice_list, private)] == before
+
+
+@pytest.mark.parametrize("target, status", [
+    ({"i": "../x"}, 404),
+    ({"etag": ""}, 400),
+    ({"etag": "*"}, 400),
+    ({"c": "no-such-list"}, 404),
+    ({"in": "events only"}, 404),  # even a task item that is stored there
+    ({"in": "address book", "i": "c1.vcf"}, 404),
+    ({"i": "event.ics"}, 404),  # in the task list, but without a VTODO
+])
+@pytest.mark.parametrize("action", ["/tasks/complete", "/tasks/reopen"])
+def test_task_write_refuses_bad_input(app, action, target, status):
+    c, client, lst = task_list(app, {"t1.ics": TODO, "event.ics": EVENT})
+    make_calendar(c, "Home")
+    make_calendar(c, "People", "addressbook")
+    colls = client.list_collections()
+    home, = [x for x in colls if x.events]
+    book, = [x for x in colls if x.contacts]
+    client.put_item(home, "t1.ics", TODO)
+    client._request("PUT", book.href + "c1.vcf",
+                    b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Carol\r\nN:;Carol;;;\r\n"
+                    b"END:VCARD\r\n", content_type="text/vcard; charset=utf-8")
+    items = [(lst, "t1.ics"), (lst, "event.ics"), (home, "t1.ics"), (book, "c1.vcf")]
+    before = [client.get_item(coll, name) for coll, name in items]
+
+    coll = {"events only": home, "address book": book}.get(target.get("in"), lst)
+    item = target.get("i", "t1.ics")
+    stored = item if item in ("t1.ics", "event.ics", "c1.vcf") else "t1.ics"
+    fields = {"csrf": "tok", "c": coll.id, "i": item,
+              "etag": client.get_item_with_etag(coll, stored)[1]}
+    fields.update((k, v) for k, v in target.items() if k in ("c", "etag"))
+    assert c.post(action, data=fields).status_code == status
+    assert [client.get_item(coll, name) for coll, name in items] == before
+
+
+_REPEAT = "DTSTART;VALUE=DATE:20990105\r\n"
+_WEEKLY = TODO.replace("DUE;VALUE=DATE:20991231\r\n",
+                       _REPEAT + "RRULE:FREQ=WEEKLY;COUNT=3\r\n")
+_OVERRIDE = ("BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Moved\r\n"
+             "RECURRENCE-ID;VALUE=DATE:20990105\r\nDUE;VALUE=DATE:20990106\r\nEND:VTODO\r\n")
+
+
+@pytest.mark.parametrize("ics, status", [
+    (_WEEKLY, 400),
+    (TODO.replace("DUE;VALUE=DATE:20991231\r\n", _REPEAT + "RDATE;VALUE=DATE:20990112\r\n"), 400),
+    (with_props(_WEEKLY, "STATUS:COMPLETED"), 400),  # listed as completed: no Reopen
+    # A changed occurrence is enough, with or without the task it changes.
+    (TODO.replace("END:VCALENDAR", _OVERRIDE + "END:VCALENDAR"), 400),
+    ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\n" + _OVERRIDE + "END:VCALENDAR\r\n", 404),
+], ids=["rrule", "rdate", "completed series", "override", "override alone"])
+def test_recurring_task_has_no_complete_button_and_post_is_refused(app, ics, status):
+    c, client, lst = task_list(app, {"t1.ics": ics})
+    assert task_forms(c) == []
+    before, etag = client.get_item_with_etag(lst, "t1.ics")
+    for action in ("/tasks/complete", "/tasks/reopen"):
+        r = c.post(action, data={"csrf": "tok", "c": lst.id, "i": "t1.ics", "etag": etag})
+        assert r.status_code == status, action
+        if status == 400:
+            assert b"Repeating tasks" in r.data
+    assert client.get_item(lst, "t1.ics") == before
+
+
+def test_task_holding_another_task_has_no_button(app):
+    # The buttons on both rows would change the outer task.
+    nested = with_props(TODO, "BEGIN:VTODO", "UID:t1", "DTSTAMP:20260101T000000Z",
+                        "SUMMARY:in", "END:VTODO")
+    c, _, _ = task_list(app, {"t1.ics": nested})
+    assert "2 open" in c.get("/tasks").get_data(as_text=True)
+    assert task_forms(c) == []
+
+
+@pytest.mark.parametrize("etag", [None, "", 'W/"1"', "0" * 64],
+                         ids=["none", "empty", "weak", "unquoted"])
+def test_task_without_a_usable_etag_has_no_button(app, monkeypatch, etag):
+    other = TODO.replace("UID:t1", "UID:t2").replace("Buy milk", "Buy eggs")
+    c, _, _ = task_list(app, {"t1.ics": TODO, "t2.ics": other})
+    read = DavClient._multistatus
+
+    def answer(text):
+        for href, props in read(text):
+            if href.endswith("/t1.ics"):
+                if etag is None:
+                    del props["{DAV:}getetag"]
+                else:
+                    props["{DAV:}getetag"].text = etag
+            yield href, props
+
+    monkeypatch.setattr(DavClient, "_multistatus", staticmethod(answer))
+    assert "2 open" in c.get("/tasks").get_data(as_text=True)
+    assert [label for _, _, label in task_forms(c)] == ["Complete Buy eggs"]
 
 
 def test_preferences_change_display(app):

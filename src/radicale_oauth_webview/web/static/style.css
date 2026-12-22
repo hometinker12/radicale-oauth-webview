@@ -120,6 +120,8 @@ ul.tasks .note { display: block; color: var(--muted); font-size: .85rem; white-s
 ul.tasks .due { color: var(--muted); font-size: .85rem; white-space: nowrap; }
 ul.tasks li.overdue .due { color: var(--danger); font-weight: 600; }
 ul.tasks.done .what { color: var(--muted); text-decoration: line-through; }
+ul.tasks form { margin: 0; }
+ul.tasks button { padding: 1px 10px; font-size: .85rem; }
 details summary { cursor: pointer; color: var(--muted); margin-top: 10px; font-size: .9rem; }
 
 /* settings */
@@ -151,4 +153,7 @@ code.secret { font-size: 1.3rem; letter-spacing: .03em; user-select: all; }
   /* Five columns: without this, Revoke is off the side of a 360px screen. */
   #devices table.list th, #devices table.list td { padding-left: 4px; padding-right: 4px; font-size: .8rem; }
   td.actions { white-space: normal; }  /* or a row's links make the page scroll sideways */
+  ul.tasks li { flex-wrap: wrap; }
+  ul.tasks .what { flex-basis: 8em; }
+  ul.tasks form { margin-left: auto; }
 }

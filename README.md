@@ -46,7 +46,9 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
   removing a user's access, settings and app password entries.
 
-Event and task editing happens in your calendar apps; the web view is read-only for now.
+In the web view you can mark tasks done and reopen them (not repeating tasks). Events are
+read-only there for now; you edit them, and everything else about tasks, in your calendar
+apps.
 
 ## Screenshots
 
@@ -58,7 +60,7 @@ Agenda view:
 
 ![Agenda view](docs/screenshots/agenda.png)
 
-Task lists with due dates and overdue flags (read-only; tasks are completed in your apps):
+Task lists with due dates and overdue flags:
 
 ![Task lists](docs/screenshots/tasks.png)
 
@@ -125,6 +127,8 @@ Month view on a phone:
   however active (sign in again to continue); signing out of a signed-in session ends
   all of the user's sessions, in every browser and in any copy of the cookie; strict
   CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
+- **Web edits**: completing or reopening a task is written with `If-Match`, only over the
+  version the page showed, so a change made on a device in the meantime is kept.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
   at the end. `+` is allowed (as in `alice+work@example.com`) because Radicale's
@@ -435,6 +439,8 @@ search or filter to the start of the line.
 | `collection-import` | a file is imported into a new one | `id`, `name` |
 | `collection-rename` | one is renamed | `id`, `name` (the new one) |
 | `collection-delete` | one is deleted | `id`, `name` |
+| `task-complete` | a task is marked done in the web app | `collection`, `item` |
+| `task-reopen` | a task is reopened in the web app | `collection`, `item` |
 
 A line is written only after the action has succeeded. If Radicale doesn't answer in time,
 the change may still have been made; the log then has a `calendar server error` line
@@ -690,7 +696,7 @@ escaping, credential forgery and revocation.
 
 ## Roadmap
 
-- Create/edit events and complete tasks from the web view
+- Create/edit events from the web view
 - Week and day views
 - Sharing calendars between users
 

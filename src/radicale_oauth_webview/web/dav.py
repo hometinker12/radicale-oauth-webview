@@ -304,7 +304,8 @@ class DavClient:
 
     def _calendar_query(self, href: str, component: str,
                         start: Optional[datetime] = None,
-                        end: Optional[datetime] = None) -> list[tuple[str, str]]:
+                        end: Optional[datetime] = None,
+                        etags: Optional[dict] = None) -> list[tuple[str, str]]:
         root = ET.Element(_q("calendar-query", C))
         prop = ET.SubElement(root, _q("prop"))
         ET.SubElement(prop, _q("getetag"))
@@ -318,14 +319,22 @@ class DavClient:
         for item_href, props in self._multistatus(resp.content):
             data = props.get(_q("calendar-data", C))
             if data is not None and data.text:
-                items.append((_segment(item_href), data.text))
+                name = _segment(item_href)
+                items.append((name, data.text))
+                etag = props.get(_q("getetag"))
+                value = "" if etag is None else etag.text or ""
+                if etags is not None and ETAG_RE.fullmatch(value):
+                    etags[name] = value
         return items
 
     def events(self, coll: Collection, start: datetime, end: datetime) -> list[tuple[str, str]]:
         return self._calendar_query(coll.href, "VEVENT", start, end)
 
-    def todos(self, coll: Collection) -> list[tuple[str, str]]:
-        return self._calendar_query(coll.href, "VTODO")
+    def todos(self, coll: Collection, etags: Optional[dict] = None) -> list[tuple[str, str]]:
+        """The items that hold a task. A given ``etags`` is filled with each one's
+        ETag under its name, to send back when changing it. An item without an
+        ETag that can be sent back gets no entry."""
+        return self._calendar_query(coll.href, "VTODO", etags=etags)
 
     @staticmethod
     def _item_href(coll: Collection, item: str) -> str:

@@ -33,7 +33,7 @@ import secrets
 import threading
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Mapping, Optional, cast
+from typing import Any, Callable, Mapping, Optional, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
@@ -45,9 +45,9 @@ import requests
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
-from radicale_oauth_webview.web import calview
-from radicale_oauth_webview.web.dav import (IMPORT_TIMEOUT, KINDS, DavClient, DavConflict,
-                                              DavError, DavNotFound, DavTimeout)
+from radicale_oauth_webview.web import calview, edits
+from radicale_oauth_webview.web.dav import (ETAG_RE, IMPORT_TIMEOUT, KINDS, Collection, DavClient,
+                                            DavConflict, DavError, DavNotFound, DavTimeout)
 from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
@@ -756,14 +756,18 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         zone = tz()
         now = datetime.now(zone)
         client = dav()
-        fetched = [(c, client.todos(c)) for c in client.list_collections() if c.tasks]
+        fetched = []
+        for c in client.list_collections():
+            if c.tasks:
+                etags: dict[str, str] = {}
+                fetched.append((c, client.todos(c, etags), etags))
         skipped = calview.Skipped()
         lists = []
         with calview.expansion_turn() as deadline:  # after fetching, as for events
-            for c, todos in fetched:
+            for c, todos, etags in fetched:
                 items = calview.parse_tasks(todos, zone, now, deadline, skipped)
                 lists.append((c, [t for t in items if not t.completed],
-                              [t for t in items if t.completed]))
+                              [t for t in items if t.completed], etags))
         return render_template("tasks.html", nav="tasks", lists=lists, skipped=skipped)
 
     @app.get("/search")
@@ -787,6 +791,54 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return render_template("search.html", nav="search", q=q, q_max=MAX_SEARCH_TEXT,
                                first=first, last=last, results=results, left_out=left_out,
                                skipped=skipped)
+
+    def _item_form(client: DavClient, coll: Collection) -> tuple[str, str, str]:
+        """(item name, its text, its ETag) for a form that changes an item of coll.
+
+        DavConflict if the item is gone or is no longer the version the form was
+        made from.
+        """
+        item = request.form.get("i", "")
+        etag = request.form.get("etag", "")
+        if not ETAG_RE.fullmatch(etag):
+            abort(400, "That form was incomplete, so nothing was saved. "
+                       "Go back, reload the page and try again.")
+        try:
+            ics, current = client.get_item_with_etag(coll, item)
+        except ValueError:
+            abort(404)
+        except DavNotFound as e:
+            raise DavConflict(str(e), status=404) from e
+        if current != etag:
+            raise DavConflict(f"{coll.href}{item} is not the version the form was made from")
+        return item, ics, etag
+
+    def _change_task(change: Callable[[str, datetime], str], action: str, done: str):
+        client = dav()
+        coll = collection_or_404(client, request.form.get("c", ""))
+        if not coll.tasks:
+            abort(404)
+        item, ics, etag = _item_form(client, coll)
+        try:
+            changed = change(ics, datetime.now(timezone.utc))
+        except LookupError:
+            abort(404)
+        except edits.NotEditable:
+            abort(400, "Repeating tasks can't be changed here yet. Use your tasks app.")
+        client.put_item(coll, item, changed, etag)  # refused if it changed since the read
+        audit(action, user(), collection=coll.id, item=item)
+        flash(done)
+        return redirect(url_for("tasks"))
+
+    @app.post("/tasks/complete")
+    @login_required
+    def complete_task():
+        return _change_task(edits.complete_task, "task-complete", "Marked done.")
+
+    @app.post("/tasks/reopen")
+    @login_required
+    def reopen_task():
+        return _change_task(edits.reopen_task, "task-reopen", "Reopened.")
 
     # -- settings -------------------------------------------------------------------
 

@@ -909,6 +909,13 @@ def test_tasks_sorted_and_flagged():
     assert not next(t for t in tasks if t.summary == "Later").overdue
 
 
+def test_only_a_task_directly_in_the_calendar_is_editable():
+    task = "BEGIN:VTODO\nUID:t\nDTSTAMP:20260101T000000Z\nSUMMARY:Milk\nEND:VTODO"
+    for body, editable in ((task, True), (f"BEGIN:VEVENT\nUID:t\n{task}\nEND:VEVENT", False)):
+        [row] = calview.parse_tasks([("t.ics", ics(body))], NY, NOW)
+        assert (row.summary, row.editable) == ("Milk", editable)
+
+
 @pytest.mark.parametrize("tz, extra", [
     ("Asia/Tokyo", "DUE:99991231T230000Z"),
     ("America/New_York", "DUE:00010101T010000Z"),

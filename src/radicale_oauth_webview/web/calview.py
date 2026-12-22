@@ -768,6 +768,8 @@ class Task:
     priority: int
     description: str
     overdue: bool
+    item: str = ""
+    editable: bool = False  # whether the page may offer to complete or reopen it
 
 
 def _task_when(comp, name: str) -> Optional[When]:
@@ -973,7 +975,14 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
         if cal is None:
             skipped.items += 1
             continue
-        for comp in cal.walk("VTODO"):
+        todos = cal.walk("VTODO")
+        # A change goes to the VTODO directly under VCALENDAR: with a second one,
+        # nested or not, a row's button could change another task than the row's.
+        # Changing one occurrence of a repeating task isn't supported.
+        editable = (len(todos) == 1 and any(part is todos[0] for part in cal.subcomponents)
+                    and not any(name in todos[0]
+                                for name in ("RRULE", "RDATE", "RECURRENCE-ID")))
+        for comp in todos:
             if comp.get("RECURRENCE-ID") is not None or _cancelled(comp):
                 continue
             task: Optional[Task]
@@ -999,6 +1008,7 @@ def parse_tasks(items: Iterable[tuple[str, str]], tz: tzinfo, now: datetime,
                                 log_safe(item), _err(e))
                     skipped.items += 1
             if task is not None:
+                task.item, task.editable = item, editable
                 tasks.append(task)
 
     def key(t: Task):
