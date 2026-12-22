@@ -66,6 +66,9 @@ All notable changes to this project are documented here. The format follows
   padding. A client could cause this by naming a charset such as `unicode_escape` or
   `utf-7` in the request's `Content-Type`; Radicale used to answer 500 at once, without
   the padding.
+- Building the Radicale image no longer downloads an unpinned setuptools from PyPI; it
+  installs the build backend from the hashed pins in `docker/requirements-build.txt`,
+  as the web image does.
 
 ## [0.1.3] - 2026-12-12
 

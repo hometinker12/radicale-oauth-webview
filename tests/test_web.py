@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -598,6 +599,26 @@ def test_chunked_post_is_refused(app):
     page = b"".join(app_iter)
     assert status.startswith("411") and b"in a way this site doesn&#39;t accept" in page
     assert app.test_store.list("alice") == []
+
+
+def test_radicale_image_installs_only_hashed_downloads():
+    dockerfile = Path(__file__).parent.parent / "docker" / "radicale.Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8").replace("\\\n", " ")
+    pkgsrc = re.search(r"^FROM\s+scratch\s+AS\s+pkgsrc$(.*?)^FROM\s", text, re.M | re.S)[1]
+    copies = [line.split() for line in pkgsrc.splitlines() if line.startswith("COPY ")]
+    assert any("docker/requirements-build.txt" in copy and copy[-1] == "/" for copy in copies)
+    run, = [run for run in re.findall(r"^\s*RUN\s+(.*)$", text, re.M | re.I) if "pip" in run]
+    # The whole RUN, so another requirement, option or command fails here: the hashed
+    # build backend goes into the tmpfs, then it builds the package, with nothing left
+    # for pip to download.
+    assert [shlex.split(part) for part in run.split("&&")] == [
+        ["--mount=type=bind,from=pkgsrc,target=/src,rw",
+         "--mount=type=tmpfs,target=/buildtools",
+         "/app/bin/python", "-m", "pip", "install", "--no-cache-dir", "--require-hashes",
+         "--target", "/buildtools", "-r", "/src/requirements-build.txt"],
+        ["PYTHONPATH=/buildtools", "/app/bin/python", "-m", "pip", "install",
+         "--no-cache-dir", "--no-deps", "--no-build-isolation", "/src"],
+    ]
 
 
 def _web_image_gunicorn_cmd():

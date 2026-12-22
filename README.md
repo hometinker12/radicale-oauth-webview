@@ -515,13 +515,14 @@ since Docker 23.0, of Compose v2 and of buildx. Each Dockerfile
 pins its base image by tag and digest (`FROM image:tag@sha256:...`); to build on another
 Radicale or Python release, edit the `FROM` line (both of them in `docker/web.Dockerfile`).
 Base-image patches arrive through Dependabot's weekly pull requests, so merge them to get them into the images.
-The web image installs its Python dependencies, and its build backend (setuptools), from
-the hashed pins in `docker/requirements-web.txt` and `docker/requirements-build.txt`.
+Both images install their build backend (setuptools) from the hashed pins in
+`docker/requirements-build.txt`, and the web image also installs its Python dependencies
+from those in `docker/requirements-web.txt`.
 Dependabot proposes per-package bumps to them, but it does not re-resolve the whole set.
-Once its tests pass, CI builds the image for each pull request, so a bump that conflicts
+Once its tests pass, CI builds both images for each pull request, so a bump that conflicts
 with another pin, or needs a dependency the set lacks, fails there. A pin the new
 version no longer needs installs without complaint. After merging one, regenerate both
-files from the repository root and build the image to check that the set still installs:
+files from the repository root and build both images to check that the set still installs:
 
 ```sh
 docker run --rm -v "$PWD:/w" -w /w python:3.15-alpine sh -c '
@@ -531,6 +532,7 @@ docker run --rm -v "$PWD:/w" -w /w python:3.15-alpine sh -c '
   pip-compile --build-deps-for wheel --allow-unsafe --generate-hashes --strip-extras \
     --no-emit-index-url --output-file docker/requirements-build.txt pyproject.toml'
 docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
+docker build -f docker/radicale.Dockerfile -t radicale-oauth-webview-radicale .
 ```
 
 To use the result with Compose, set `IMAGE_PREFIX=radicale-oauth-webview` in `.env` as

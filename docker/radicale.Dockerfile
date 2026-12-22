@@ -6,7 +6,7 @@
 # Only the files the package build needs. The final stage mounts this stage for one
 # RUN instead of copying it, so no image layer contains the sources.
 FROM scratch AS pkgsrc
-COPY pyproject.toml README.md LICENSE.md /
+COPY pyproject.toml README.md LICENSE.md docker/requirements-build.txt /
 COPY src /src
 
 # The base image is pinned by tag and digest, so builds are reproducible and
@@ -26,9 +26,16 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
 
 USER root
 # The mount is writable so pip can build in place; BuildKit discards what is
-# written to it when the RUN ends.
+# written to it when the RUN ends. The build backend (setuptools) comes from hashed
+# pins and goes into a tmpfs: no image layer keeps it, and it is never installed into
+# /app, so a setuptools that a later base image may ship there stays as it is. The
+# package itself is installed without resolving or downloading anything.
 RUN --mount=type=bind,from=pkgsrc,target=/src,rw \
-    /app/bin/python -m pip install --no-cache-dir /src
+    --mount=type=tmpfs,target=/buildtools \
+    /app/bin/python -m pip install --no-cache-dir --require-hashes --target /buildtools \
+        -r /src/requirements-build.txt \
+    && PYTHONPATH=/buildtools /app/bin/python -m pip install --no-cache-dir --no-deps \
+        --no-build-isolation /src
 USER radicale
 
 ENV RADICALE_APPPASS_DB=/var/lib/radicale/apppass/apppass.db
