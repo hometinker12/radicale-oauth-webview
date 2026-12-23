@@ -133,8 +133,8 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## Quick start (Docker Compose)
 
-Requires Docker with Compose, a reverse proxy that terminates TLS (examples use Traefik),
-and an OIDC provider.
+Requires Docker with Compose 2.3.0 or later (earlier releases reject `compose.yaml`), a
+reverse proxy that terminates TLS (examples use Traefik), and an OIDC provider.
 
 1. **Clone** this repo on the Docker host and check out the release you run, for example
    `git checkout v0.1.3`. It holds `compose.yaml`, the Radicale config and the init
