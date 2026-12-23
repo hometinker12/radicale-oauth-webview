@@ -31,7 +31,7 @@ import os
 import re
 import secrets
 import threading
-import unicodedata
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, cast
 from urllib.parse import urlsplit
@@ -45,7 +45,7 @@ import requests
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from radicale_oauth_webview import service
-from radicale_oauth_webview.web import calview, edits
+from radicale_oauth_webview.web import calview, edits, icaledit
 from radicale_oauth_webview.web.dav import (ETAG_RE, IMPORT_TIMEOUT, KINDS, Collection, DavClient,
                                             DavConflict, DavError, DavNotFound, DavTimeout)
 from radicale_oauth_webview.web.logsafe import log_safe
@@ -56,7 +56,7 @@ MAX_SEARCH_TEXT = 100  # characters of a search; the rest is cut off
 MAX_SEARCH_RESULTS = 200
 SEARCH_BACK, SEARCH_AHEAD = timedelta(days=365), timedelta(days=730)  # from today
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
-MAX_REQUEST_BODY = 64 * 1024  # every form but the import is a few short fields
+MAX_REQUEST_BODY = 64 * 1024  # the longest form but the import, an event's, stays below it
 MAX_IMPORT_BYTES = 2 * 1024 * 1024  # of the uploaded file
 MAX_IMPORT_BODY = MAX_IMPORT_BYTES + MAX_REQUEST_BODY  # the file and the form around it
 MAX_IMPORT_ENTRIES = 2000  # Radicale makes everyone wait while it writes them
@@ -69,7 +69,6 @@ IDP_TIMEOUT = 10  # seconds, for each request to the identity provider
 EXPIRY_CHOICES = {"": None, "30": 30, "90": 90, "365": 365}
 MIN_SECRET_KEY_LEN = 32  # a short key could be guessed offline from one cookie
 _MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
-_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # the one form fromisoformat() reads on 3.10 too
 # What Radicale drops from a file before it reads it: these control characters, then
 # empty lines.
 _DROPPED_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -101,24 +100,13 @@ def _month_arg(text: str) -> Optional[tuple[int, int]]:
     return (year, month) if 1 <= month <= 12 and 1900 <= year <= 2200 else None
 
 
-def _day_arg(text: str) -> Optional[date]:
-    """The date for YYYY-MM-DD in the years the views allow, else None."""
-    if not _DAY_RE.fullmatch(text):
-        return None
-    try:
-        day = date.fromisoformat(text)
-    except ValueError:
-        return None
-    return day if 1900 <= day.year <= 2200 else None
-
-
 def _back_url(origin: str, at: str, default_day: date) -> tuple[str, str]:
     """(address, label) of the way back to the month or agenda view a request names.
 
     Only the two view names count and url_for() builds the address, so nothing in
     the request can point the link elsewhere. Otherwise it is default_day's month.
     """
-    if origin == "agenda" and _day_arg(at):
+    if origin == "agenda" and edits.day_arg(at):
         return url_for("agenda", start=at), "Back to agenda"
     if not (origin == "month" and _month_arg(at)):
         at = f"{default_day:%Y-%m}"
@@ -696,7 +684,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def agenda():
         zone = tz()
         today = datetime.now(zone).date()
-        first = _day_arg(request.args.get("start", "")) or today
+        first = edits.day_arg(request.args.get("start", "")) or today
         last = first + timedelta(days=59)
         client = dav()
         cals = [c for c in client.list_collections() if c.events]
@@ -749,6 +737,62 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                                back=back, back_label=back_label,
                                when_text=fmt_range(detail.start, detail.end, detail.all_day,
                                                    prefs().clock24))
+
+    def _event_form(colls: list[Collection], values: Mapping[str, str], zone: str,
+                    error: str = "", status: int = 200):
+        """The form for a new event holding ``values``, its times read in ``zone``."""
+        day = edits.day_arg(values.get("start_date", "")) or datetime.now(tz()).date()
+        back, back_label = _back_url(values.get("from", ""), values.get("at", ""), day)
+        return render_template(
+            "event_form.html", nav="calendar", calendars=[c for c in colls if c.events],
+            values=values, zone=zone, error=error, back=back, back_label=back_label,
+            max_text=edits.MAX_SHORT_TEXT, max_description=edits.MAX_DESCRIPTION), status
+
+    @app.get("/event/new")
+    @login_required
+    def new_event():
+        zone = tz()
+        day = edits.day_arg(request.args.get("date", "")) or datetime.now(zone).date()
+        values = {"start_date": day.isoformat(), "start_time": "09:00",
+                  "end_date": day.isoformat(), "end_time": "10:00",
+                  "from": request.args.get("from", ""), "at": request.args.get("at", "")}
+        return _event_form(dav().list_collections(), values, str(zone))
+
+    @app.post("/event/new")
+    @login_required
+    def create_event():
+        client = dav()
+        coll = collection_or_404(client, request.form.get("c", ""))
+        if not coll.events:
+            abort(404)
+        zone = request.form.get("tz", "")
+        if zone not in timezones:
+            zone = str(tz())  # for the form to come back with; this one is refused
+        try:
+            data = edits.parse_event_form(request.form, timezones)
+        except edits.FormError as e:
+            return _event_form(client.list_collections(), request.form, zone, str(e), 400)
+        vtimezone = ""
+        if data.tzid:
+            with calview.expansion_turn():
+                vtimezone = calview.vtimezone(cast(datetime, data.start),
+                                              cast(datetime, data.end))
+        uid = str(uuid.uuid4())
+        item = uid + ".ics"
+        ics = edits.new_event_ics(data, uid, datetime.now(timezone.utc), vtimezone)
+        try:
+            client.put_item(coll, item, ics)
+        except DavConflict as e:
+            # The 409 page speaks of a change on another device, which this isn't.
+            app.logger.warning("calendar write conflict: %s", log_safe(str(e), 200))
+            return _event_form(client.list_collections(), request.form, zone,
+                               "Nothing was saved, because the calendar already has an item "
+                               "with the new event's name. Press Save to try again.", 409)
+        audit("event-create", user(), collection=coll.id, item=item)
+        flash("Event created.")
+        if request.form.get("from") == "agenda":
+            return redirect(url_for("agenda", start=f"{data.start:%Y-%m-%d}"))
+        return redirect(url_for("calendar", month=f"{data.start:%Y-%m}"))
 
     @app.get("/tasks")
     @login_required
@@ -867,9 +911,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         name = " ".join(request.form.get("name", "").split())
         if not name or len(name) > MAX_COLLECTION_NAME:
             abort(400, f"Name must be 1–{MAX_COLLECTION_NAME} characters.")
-        # XML can't carry most of these to Radicale, and DEL and the C1 controls would be
-        # stored but normally invisible. Tabs and line breaks are already spaces by now.
-        if any(unicodedata.category(ch) in ("Cc", "Cs") or ch in "\ufffe\uffff" for ch in name):
+        if icaledit.has_control_chars(name):  # tabs and line breaks are already spaces
             # The edit form sends the stored name back, and another client or an earlier
             # version may have stored one of these. Don't make that block a color change.
             if name == " ".join(current.split()):

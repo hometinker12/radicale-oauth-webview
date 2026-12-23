@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
+import dateutil.tz
 import pytest
 import radicale.item
 import requests
@@ -1510,7 +1511,18 @@ def _csrf_state(app):
         "session_key": store.session_key("alice"),
         "collections": [(x.id, x.name, x.color) for x in dav_for(app).list_collections()],
         "items": _task_items(app),
+        "events": _stored_events(dav_for(app)),
     }
+
+
+def _stored_events(client):
+    """name -> text of every item in the user's calendars."""
+    return {name: client.get_item(x, name) for x in client.list_collections() if x.events
+            for name, _ in client.events(x, None, None)}
+
+
+def _calendar_id(app):
+    return next(x.id for x in dav_for(app).list_collections() if x.events)
 
 
 def _task_items(app, user="alice"):
@@ -1557,6 +1569,9 @@ CSRF_ROUTES = {
                         "items"),
     "/tasks/reopen": ({"c": _task_list_id, "i": "done.ics", "etag": _task_etag("done.ics")},
                       "items"),
+    "/event/new": ({"c": _calendar_id, "tz": "UTC", "title": "Lunch",
+                    "start_date": "2026-11-27", "start_time": "12:00",
+                    "end_date": "2026-11-27", "end_time": "13:00"}, "events"),
 }
 
 
@@ -3183,6 +3198,20 @@ def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
     assert len(parsed) == 2 and all(parsed)  # to find the occurrence, and to change it
     assert requested and not any(requested)
 
+    # Writing a time zone's definition takes a turn too, and storing the event doesn't.
+    define = calview.vtimezone
+
+    def watched_vtimezone(start, end):
+        parsed.append(calview._turn_lock.locked())
+        return define(start, end)
+
+    monkeypatch.setattr(calview, "vtimezone", watched_vtimezone)
+    parsed.clear()
+    requested.clear()
+    assert new_event(c, home.id).status_code == 302
+    assert parsed == [True]
+    assert requested and not any(requested)
+
 
 def test_turn_deadline_starts_when_the_turn_does():
     deadlines, holding = [], threading.Event()
@@ -3404,6 +3433,386 @@ def test_event_back_ignores_hostile_values(app, origin, at):
     referer = {"Referer": "https://example.com/"}
     assert back_link(c, url, headers=referer) == (b"/calendar?month=2026-11",
                                                   b"Back to calendar")
+
+
+# -- creating events ---------------------------------------------------------------
+
+def calendar_of(app, user="alice"):
+    """(signed-in client, DavClient, a new calendar)."""
+    c = signed_in(app, user)
+    make_calendar(c, "Home")
+    client = dav_for(app, user)
+    return c, client, next(x for x in client.list_collections() if x.events)
+
+
+def new_event(client, calendar_id, **fields):
+    """Post the new event form; a field set to None is left out."""
+    data = {"csrf": "tok", "c": calendar_id, "tz": "America/New_York", "title": "Lunch",
+            "start_date": "2026-11-27", "start_time": "12:00",
+            "end_date": "2026-11-27", "end_time": "13:00", **fields}
+    return client.post("/event/new", data={k: v for k, v in data.items() if v is not None})
+
+
+def only_event(client, coll):
+    """(item name, stored text) of the calendar's one item."""
+    [(name, _)] = client.events(coll, None, None)
+    return name, client.get_item(coll, name)
+
+
+def vevent_lines(ics):
+    """The unfolded lines of the one VEVENT of an item."""
+    [block] = re.findall(r"^BEGIN:VEVENT\r\n(.*?)^END:VEVENT\r$", ics, re.S | re.M)
+    return block.replace("\r\n ", "").splitlines()
+
+
+def lines_of(ics, *names):
+    return sorted(line for line in vevent_lines(ics) if re.split("[;:]", line)[0] in names)
+
+
+def form_fields(page):
+    """What a browser would send for the new event form as rendered."""
+    form = re.search(r'<form method="post" action="/event/new".*?</form>', page, re.S).group(0)
+    fields = {}
+    for tag in re.findall(r"<input [^>]*>", form):
+        name = re.search(r'name="(\w+)"', tag).group(1)
+        value = re.search(r'value="([^"]*)"', tag)
+        if 'type="checkbox"' not in tag:
+            fields[name] = html.unescape(value.group(1)) if value else ""
+        elif " checked" in tag:
+            fields[name] = "on"
+    select = re.search(r'<select name="c">.*?</select>', form, re.S).group(0)
+    chosen = (re.search(r'<option value="([^"]*)" selected>', select)
+              or re.search(r'<option value="([^"]*)"', select))
+    fields["c"] = chosen.group(1)
+    # A browser reads CRLF as LF, then drops one line break right after the tag.
+    text = re.search(r"<textarea [^>]*>\n?(.*?)</textarea>",
+                     form.replace("\r\n", "\n"), re.S).group(1)
+    fields["description"] = html.unescape(text)
+    return fields
+
+
+def test_new_event_from_the_month_page(app, caplog):
+    c, client, home = calendar_of(app)
+    month = c.get("/calendar?month=2027-02").get_data(as_text=True)
+    link = html.unescape(re.search(r'href="([^"]*)">New event</a>', month).group(1))
+    page = c.get(link).get_data(as_text=True)
+    assert "Times are in America/New_York." in page
+    assert 'href="/calendar?month=2027-02">\u2039 Back to calendar</a>' in page
+    fields = form_fields(page)
+    assert fields == {"csrf": "tok", "tz": "America/New_York", "from": "month", "at": "2027-02",
+                      "c": home.id, "title": "", "start_date": "2027-02-01",
+                      "start_time": "09:00", "end_date": "2027-02-01", "end_time": "10:00",
+                      "location": "", "description": ""}
+
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    r = c.post("/event/new", data={**fields, "title": "  Plan,  review; test\\ ",
+                                   "location": "Room 1", "description": "Bring:\r\n- notes"})
+    after = datetime.now(timezone.utc)
+    assert r.status_code == 302 and r.headers["Location"].endswith("/calendar?month=2027-02")
+
+    name, stored = only_event(client, home)
+    assert re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.ics", name)
+    assert lines_of(stored, "UID", "SUMMARY", "DTSTART", "DTEND", "LOCATION", "DESCRIPTION",
+                    "SEQUENCE", "RRULE") == [
+        "DESCRIPTION:Bring:\\n- notes",
+        "DTEND;TZID=America/New_York:20270201T100000",
+        "DTSTART;TZID=America/New_York:20270201T090000",
+        "LOCATION:Room 1",
+        "SEQUENCE:0",
+        "SUMMARY:Plan\\, review\\; test\\\\",
+        "UID:" + name[:-4],
+    ]
+    for prop in ("DTSTAMP", "LAST-MODIFIED"):
+        [line] = lines_of(stored, prop)
+        when = datetime.strptime(line.split(":")[1], "%Y%m%dT%H%M%SZ")
+        assert before <= when.replace(tzinfo=timezone.utc) <= after, prop
+    assert "BEGIN:VTIMEZONE" in stored and "TZID:America/New_York" in stored
+
+    body = c.get("/calendar?month=2027-02").get_data(as_text=True)
+    assert "Event created." in body and "Plan, review; test\\" in body and "9am" in body
+    assert [line for line in _audit(caplog) if " action=event-" in line] == [
+        f'audit action=event-create user="alice" collection="{home.id}" item="{name}"']
+
+
+def test_new_event_from_the_agenda(app):
+    c, client, home = calendar_of(app)
+    agenda = c.get("/agenda?start=2027-03-05").get_data(as_text=True)
+    link = html.unescape(re.search(r'href="([^"]*)">New event</a>', agenda).group(1))
+    page = c.get(link).get_data(as_text=True)
+    assert 'href="/agenda?start=2027-03-05">\u2039 Back to agenda</a>' in page
+    fields = form_fields(page)
+    assert (fields["start_date"], fields["from"]) == ("2027-03-05", "agenda")
+    r = c.post("/event/new", data={**fields, "start_date": "2027-03-08",
+                                   "end_date": "2027-03-08"})
+    assert r.status_code == 302
+    assert r.headers["Location"].endswith("/agenda?start=2027-03-08")
+
+
+def test_new_event_link_needs_a_calendar(app):
+    c = signed_in(app)
+    make_calendar(c, "Chores", "tasks")
+    for path in ("/calendar", "/agenda"):
+        page = c.get(path).get_data(as_text=True)
+        assert "New event" not in page and "Create one in Settings" in page, path
+    r = c.get("/event/new")
+    page = r.get_data(as_text=True)
+    assert r.status_code == 200 and "Create one in Settings" in page
+    assert 'action="/event/new"' not in page
+
+
+def test_new_event_form_offers_only_calendars(app):
+    c, client, home = calendar_of(app)
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    page = c.get("/event/new?date=nonsense").get_data(as_text=True)
+    assert re.findall(r'<option value="([^"]*)"', page) == [home.id]
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    assert form_fields(page)["start_date"] == today
+
+
+@pytest.mark.parametrize("last, end", [("2026-12-30", "20261231"), ("2027-01-02", "20270103")])
+def test_new_all_day_event(app, last, end):
+    c, client, home = calendar_of(app)
+    # The times are ignored, whatever they hold.
+    r = new_event(c, home.id, all_day="on", start_date="2026-12-30", end_date=last,
+                  start_time="", end_time="junk")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/calendar?month=2026-12")
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DTSTART", "DTEND") == [
+        "DTEND;VALUE=DATE:" + end, "DTSTART;VALUE=DATE:20261230"]
+    assert "VTIMEZONE" not in stored
+
+
+@pytest.mark.parametrize("zone, day, start, end", [
+    *((zone, "2026-11-27", "20261127T120000Z", "20261127T130000Z")
+      for zone in ("UTC", "Etc/UTC", "Zulu", "Universal", "Etc/UCT",
+                   # Other names whose time is that of UTC. Radicale's parser takes
+                   # them for UTC and would add Z to a time that names them.
+                   "GMT", "Atlantic/Reykjavik", "Africa/Accra")),
+    # UTC's time now, three hours behind it then: the time has to be converted.
+    ("America/Danmarkshavn", "1970-07-01", "19700701T150000Z", "19700701T160000Z"),
+])
+def test_new_event_in_a_zone_with_the_time_of_utc_is_written_with_z(app, zone, day, start, end):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, tz=zone, start_date=day, end_date=day)
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DTSTART", "DTEND") == ["DTEND:" + end, "DTSTART:" + start]
+    assert "VTIMEZONE" not in stored
+
+
+def test_new_events_keep_their_wall_time_across_a_clock_change(app):
+    c, client, home = calendar_of(app)
+    app.test_store.save_settings("alice", store_mod.UserSettings("Europe/Dublin", 0, True))
+    for day in ("2026-03-28", "2026-03-30"):
+        assert new_event(c, home.id, tz="Europe/Dublin", title=day, start_date=day,
+                         start_time="09:00", end_date=day, end_time="10:00").status_code == 302
+    month = c.get("/calendar?month=2026-03").get_data(as_text=True)
+    assert re.findall(r'<span class="t">([^<]*)</span> (2026-03-\d\d)', month) == [
+        ("09:00", "2026-03-28"), ("09:00", "2026-03-30")]
+    starts = sorted(calview.event_detail(ics, timezone.utc).start
+                    for ics in _stored_events(client).values())
+    assert [s.strftime("%d %H:%M") for s in starts] == ["28 09:00", "30 08:00"]
+
+
+def test_new_event_at_a_skipped_time_is_moved_forward(app):
+    c, client, home = calendar_of(app)
+    # In Dublin the clocks go from 01:00 to 02:00 that night.
+    r = new_event(c, home.id, tz="Europe/Dublin", start_date="2026-03-29", start_time="01:30",
+                  end_date="2026-03-29", end_time="03:00")
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DTSTART", "DTEND") == [
+        "DTEND;TZID=Europe/Dublin:20260329T030000", "DTSTART;TZID=Europe/Dublin:20260329T023000"]
+
+
+@pytest.mark.parametrize("end_time, message", [
+    # After the start as typed, but not after the start moved to 02:30.
+    ("02:15", "The clocks skip the start time, which moves it past the end."),
+    ("01:15", "The end is before the start."),
+])
+def test_new_event_refuses_an_end_before_a_skipped_start(app, end_time, message):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, tz="Europe/Dublin", start_date="2026-03-29", start_time="01:30",
+                  end_date="2026-03-29", end_time=end_time)
+    assert r.status_code == 400 and message in r.get_data(as_text=True)
+    assert client.events(home, None, None) == []
+
+
+def test_new_event_without_length_has_no_end_and_no_empty_properties(app):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, title="  ", location=" ", description=" \r\n ",
+                  end_time="12:00")
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DTSTART", "DTEND", "SUMMARY", "LOCATION", "DESCRIPTION") == [
+        "DTSTART;TZID=America/New_York:20261127T120000"]
+    assert "(no title)" in c.get("/calendar?month=2026-11").get_data(as_text=True)
+
+
+@pytest.mark.parametrize("zone, day", [
+    ("Europe/Dublin", "2026-07-01"),
+    ("Europe/Dublin", "2026-01-15"),  # many clock changes after the first of its kind
+    ("Europe/Dublin", "2050-07-01"),  # after the years a definition usually covers
+    ("America/New_York", "1950-07-01"),  # before them
+])
+def test_new_event_zone_definition_gives_the_time_its_offset(app, zone, day):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, tz=zone, start_date=day, end_date=day)
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DTSTART")[0].startswith(f"DTSTART;TZID={zone}:")
+    # Read the definition as a client without its own time zone data would.
+    definition = re.search(r"BEGIN:VTIMEZONE\r\n.*?END:VTIMEZONE\r\n", stored, re.S).group(0)
+    defined = dateutil.tz.tzical(io.StringIO(definition)).get(zone)
+    noon = datetime.fromisoformat(day + "T12:00:00")
+    assert (noon.replace(tzinfo=defined).utcoffset()
+            == noon.replace(tzinfo=ZoneInfo(zone)).utcoffset())
+
+
+@pytest.mark.parametrize("fields, message", [
+    ({"end_time": "11:59"}, "The end is before the start."),
+    ({"end_date": "2026-11-26"}, "The end is before the start."),
+    ({"all_day": "on", "end_date": "2026-11-26"}, "The end is before the start."),
+    ({"start_date": "2026-02-30"}, "Enter the start date"),
+    ({"start_date": "20261127"}, "Enter the start date"),
+    ({"end_date": "2201-01-01"}, "Enter the end date"),
+    ({"start_date": None}, "Enter the start date"),
+    ({"start_time": ""}, "Enter the start time."),
+    ({"end_time": "24:00"}, "Enter the end time."),
+    ({"end_time": "13:00:00"}, "Enter the end time."),
+    ({"tz": "Mars/Olympus"}, "Unknown timezone."),
+    ({"tz": "../UTC"}, "Unknown timezone."),
+    ({"title": "a\x01b"}, "The title can&#39;t contain control characters."),
+    ({"location": "a\x7fb"}, "The location can&#39;t contain control characters."),
+    ({"location": "a\uffffb"}, "The location can&#39;t contain control characters."),
+    ({"description": "a\x00b"}, "The description can&#39;t contain control characters."),
+    ({"description": "a\x9fb"}, "The description can&#39;t contain control characters."),
+    ({"description": "a\ufffeb"}, "The description can&#39;t contain control characters."),
+    ({"title": "t" * 256}, "The title is longer than 255 characters."),
+    ({"location": "l" * 256}, "The location is longer than 255 characters."),
+    ({"description": "d" * 4001}, "The description is longer than 4000 characters."),
+])
+def test_new_event_refuses_bad_input(app, fields, message):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, **fields)
+    assert r.status_code == 400 and message in r.get_data(as_text=True)
+    assert client.events(home, None, None) == []
+
+
+def test_largest_new_event_form_is_accepted(app):
+    c, client, home = calendar_of(app)
+    wide = "\U0001f600"  # 12 bytes in a form body, the most a character takes
+    r = new_event(c, home.id, title=wide * 255, location=wide * 255, description=wide * 4000)
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DESCRIPTION") == ["DESCRIPTION:" + wide * 4000]
+
+
+def test_new_event_description_keeps_tabs_and_line_breaks(app):
+    c, client, home = calendar_of(app)
+    r = new_event(c, home.id, description="\r\nfirst\tcolumn\rsecond\nthird")
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert lines_of(stored, "DESCRIPTION") == [
+        "DESCRIPTION:\\nfirst\tcolumn\\nsecond\\nthird"]
+
+
+def test_new_event_text_cannot_add_lines(app):
+    c, client, home = calendar_of(app)
+    hostile = "x\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:second"
+    r = new_event(c, home.id, title=hostile, location=hostile, description=hostile)
+    assert r.status_code == 302
+    _, stored = only_event(client, home)
+    assert stored.count("\r\nBEGIN:VEVENT\r\n") == 1
+    assert lines_of(stored, "SUMMARY") == ["SUMMARY:x END:VEVENT BEGIN:VEVENT UID:second"]
+    assert lines_of(stored, "DESCRIPTION") == [
+        "DESCRIPTION:x\\nEND:VEVENT\\nBEGIN:VEVENT\\nUID:second"]
+
+
+def test_refused_new_event_form_keeps_what_was_typed_escaped(app):
+    c, client, home = calendar_of(app)
+    make_calendar(c, EVIL)  # another program may give a calendar any name
+    work = next(x for x in client.list_collections() if x.name == EVIL)
+    typed = {"c": work.id, "tz": "Asia/Tokyo", "title": EVIL, "location": EVIL,
+             "description": "\r\n" + EVIL, "start_date": "2026-11-27", "start_time": "12:00",
+             "end_date": "2026-11-27", "end_time": "11:00", "from": "agenda",
+             "at": "2026-11-01"}
+    r = new_event(c, **{"calendar_id": typed["c"], **typed})
+    page = r.get_data(as_text=True)
+    assert r.status_code == 400
+    assert_escaped(r.data, 4)  # title, location, description and the calendar's name
+    assert "Times are in Asia/Tokyo." in page
+    assert 'href="/agenda?start=2026-11-01">\u2039 Back to agenda</a>' in page
+    assert form_fields(page) == {**typed, "csrf": "tok", "description": "\n" + EVIL}
+
+    page = new_event(c, home.id, all_day="on", tz=EVIL, start_date=EVIL, end_date=EVIL,
+                     **{"from": EVIL, "at": EVIL, "start_time": EVIL, "end_time": EVIL})
+    assert page.status_code == 400 and b"<x-evil" not in page.data
+    fields = form_fields(page.get_data(as_text=True))
+    assert [fields[k] for k in ("start_date", "start_time", "end_date", "end_time")] == [EVIL] * 4
+    # An unknown zone isn't sent back: the user's own takes its place.
+    assert (fields["tz"], fields["all_day"], fields["at"]) == ("America/New_York", "on", EVIL)
+    assert _stored_events(client) == {}
+
+
+@pytest.mark.parametrize("target", ["events of no one", "task list", "address book", ""])
+def test_new_event_needs_a_calendar_that_takes_events(app, target):
+    c, client, home = calendar_of(app)
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    colls = client.list_collections()
+    chosen = {"task list": next((x.id for x in colls if x.tasks), ""),
+              "address book": next((x.id for x in colls if x.contacts), "")}.get(target, target)
+    assert new_event(c, chosen).status_code == 404
+    # Refused for the collection, even when the rest of the form is wrong too.
+    assert new_event(c, chosen, end_time="").status_code == 404
+    lst = next(x for x in colls if x.tasks)
+    assert client.events(home, None, None) == [] and client.todos(lst) == []
+    assert new_event(c, home.id).status_code == 302  # the form is good: a calendar takes it
+
+
+def test_new_event_needs_sign_in(app):
+    _, client, home = calendar_of(app)
+    anonymous = app.test_client()
+    r = anonymous.get("/event/new")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with anonymous.session_transaction() as s:
+        s["csrf"] = "tok"  # past the CSRF check, still without a user
+    assert new_event(anonymous, home.id).status_code == 401
+    assert client.events(home, None, None) == []
+
+
+def test_new_event_cannot_reach_another_users_calendar(open_app, monkeypatch):
+    app = open_app  # Radicale would let bob write alice's items: only the app stops him
+    with monkeypatch.context() as m:
+        m.setattr("uuid.uuid4", lambda: "alice-only")
+        _, alices, private = calendar_of(app)
+    bob, bobs, own = calendar_of(app, "bob")
+    before = alices.list_collections()
+
+    for cid in ("alice-only", "../alice/alice-only", "/alice/alice-only/"):
+        assert new_event(bob, cid).status_code == 404, cid
+    assert alices.list_collections() == before
+    assert alices.events(private, None, None) == [] and bobs.events(own, None, None) == []
+    assert new_event(bob, own.id).status_code == 302  # the same form, for a calendar of his
+    assert len(bobs.events(own, None, None)) == 1 and alices.events(private, None, None) == []
+
+
+def test_new_event_does_not_replace_an_item_of_its_name(app, monkeypatch, caplog):
+    c, client, home = calendar_of(app)
+    taken = "00000000-0000-4000-8000-000000000000"
+    # With the new event's UID too: Radicale would let an unconditional PUT replace it.
+    client.put_item(home, taken + ".ics", EVENT.replace("UID:e1", "UID:" + taken))
+    before = client.get_item(home, taken + ".ics")
+    monkeypatch.setattr("uuid.uuid4", lambda: taken)
+    r = new_event(c, home.id, title="Kept in the form")
+    page = r.get_data(as_text=True)
+    assert r.status_code == 409 and "Press Save to try again." in page
+    assert "another device" not in page
+    assert form_fields(page)["title"] == "Kept in the form"
+    assert only_event(client, home) == (taken + ".ics", before)
+    assert [line for line in _audit(caplog) if " action=event-" in line] == []
 
 
 def test_tasks_view(app):

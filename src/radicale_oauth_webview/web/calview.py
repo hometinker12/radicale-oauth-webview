@@ -19,7 +19,7 @@ import icalendar
 from icalendar.timezone import tzp
 import recurring_ical_events
 
-from radicale_oauth_webview.web import edits
+from radicale_oauth_webview.web import edits, icaledit
 from radicale_oauth_webview.web.dav import Collection
 from radicale_oauth_webview.web.logsafe import log_safe
 
@@ -273,6 +273,27 @@ def _parse(ics: str) -> Optional[icalendar.Calendar]:
     except Exception as e:  # malformed data from some client shouldn't break the page
         log.warning("skipping unparsable calendar item: %s", _err(e))
         return None
+
+
+def vtimezone(start: datetime, end: datetime) -> str:
+    """The VTIMEZONE of ``start``'s zone (a ZoneInfo) for an event from ``start``
+    to ``end``: its clock changes from 1970 to 2038, or further back or on if
+    the event needs that.
+
+    Not Calendar.add_missing_timezones(), which looks the zone up again by name,
+    through the parser's cache. This reads the given zone and nothing from that
+    cache, so it needs no _parse_lock.
+    """
+    zone = cast(tzinfo, start.tzinfo)
+    first = date(min(1970, start.year - 1), 1, 1)
+    last = date(max(2038, end.year + 2), 1, 1)
+    text = icalendar.Timezone.from_tzinfo(zone, str(zone), first, last).to_ical().decode()
+    # One RDATE value to a line: Radicale's parser keeps only the first of a list.
+    lines: list[str] = []
+    for line in icaledit.split_logical(text):
+        name, _, value = icaledit.unfold(line).partition(":")
+        lines += [f"RDATE:{v}" for v in value.split(",")] if name == "RDATE" else [line]
+    return "".join(line + "\r\n" for line in lines)
 
 
 @dataclass

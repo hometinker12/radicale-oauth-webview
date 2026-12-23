@@ -46,11 +46,13 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
   removing a user's access, settings and app password entries.
 
-In the web view you can mark tasks done and reopen them. Marking a repeating task done
+In the web view you can create events, and mark tasks done and reopen them. A new event
+doesn't repeat. It has a title, a location, a description of up to 4000 characters, and a
+start and end that are times in your time zone or whole days. Marking a repeating task done
 completes only the occurrence shown. Reopen appears once the whole series is completed; until
 then, undo it in a task app. Some repeating tasks have no button, such as one with a change to
-"this and all later occurrences". Events are read-only there for now; you edit them, and
-everything else about tasks, in your calendar apps.
+"this and all later occurrences". Existing events are read-only there for now; you edit them,
+and everything else about tasks, in your calendar apps.
 
 ## Screenshots
 
@@ -441,6 +443,7 @@ search or filter to the start of the line.
 | `collection-import` | a file is imported into a new one | `id`, `name` |
 | `collection-rename` | one is renamed | `id`, `name` (the new one) |
 | `collection-delete` | one is deleted | `id`, `name` |
+| `event-create` | an event is created in the web app | `collection`, `item` |
 | `task-complete` | a task is marked done in the web app | `collection`, `item` |
 | `task-reopen` | a task is reopened in the web app | `collection`, `item` |
 
@@ -698,7 +701,7 @@ escaping, credential forgery and revocation.
 
 ## Roadmap
 
-- Create/edit events from the web view
+- Edit events from the web view
 - Week and day views
 - Sharing calendars between users
 

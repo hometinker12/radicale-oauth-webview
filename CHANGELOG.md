@@ -52,6 +52,9 @@ All notable changes to this project are documented here. The format follows
 - Mark tasks done and reopen them in the web view. A change made on a device in the meantime
   is kept and reported. Marking a recurring task done completes only the occurrence shown.
   Each change is logged as an `audit action=...` line.
+- Create events in the web view: all-day or with a start and end in your time zone, with a
+  title, location and description. Each one is logged as an `audit action=event-create`
+  line.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

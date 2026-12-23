@@ -10,6 +10,7 @@ endings, has no empty lines, and writes BEGIN and END lines in upper case.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Iterator, Mapping, Optional, Sequence, Union
@@ -35,6 +36,13 @@ class Component:
             else:
                 yield part
         yield f"END:{self.name}"
+
+
+def has_control_chars(text: str) -> bool:
+    """Whether ``text`` holds a character that a form may not store. XML can't
+    carry most of them to Radicale, and DEL and the C1 controls would be stored
+    but normally invisible. Tabs and line breaks count too."""
+    return any(unicodedata.category(ch) in ("Cc", "Cs") or ch in "\ufffe\uffff" for ch in text)
 
 
 def split_logical(text: str) -> list[str]:

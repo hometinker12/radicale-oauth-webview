@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}New event{% endblock %}
+{% block content %}
+<p><a href="{{ back }}">‹ {{ back_label }}</a></p>
+<section class="card narrow">
+  <h1>New event</h1>
+  {% if calendars %}
+  {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="{{ url_for('create_event') }}" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="tz" value="{{ zone }}">
+    <input type="hidden" name="from" value="{{ values.get('from', '') }}">
+    <input type="hidden" name="at" value="{{ values.get('at', '') }}">
+    <label>Calendar
+      <select name="c">
+        {% for c in calendars %}<option value="{{ c.id }}"{% if c.id == values.get('c') %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Title <input name="title" maxlength="{{ max_text }}" value="{{ values.get('title', '') }}"></label>
+    <label class="check"><input type="checkbox" name="all_day"{% if values.get('all_day') %} checked{% endif %}> All day</label>
+    <div class="pair">
+      <label>Start date <input type="date" name="start_date" required min="1900-01-01" max="2200-12-31" value="{{ values.get('start_date', '') }}"></label>
+      <label>Start time <input type="time" name="start_time" value="{{ values.get('start_time', '') }}"></label>
+    </div>
+    <div class="pair">
+      <label>End date <input type="date" name="end_date" required min="1900-01-01" max="2200-12-31" value="{{ values.get('end_date', '') }}"></label>
+      <label>End time <input type="time" name="end_time" value="{{ values.get('end_time', '') }}"></label>
+    </div>
+    <p class="muted">Times are in {{ zone }}. An all-day event ignores them.</p>
+    <label>Location <input name="location" maxlength="{{ max_text }}" value="{{ values.get('location', '') }}"></label>
+    {# The browser drops a line break right after the tag, so one is written there
+       to keep a description's own first line break. #}
+    <label>Description <textarea name="description" rows="6" maxlength="{{ max_description }}">
+{{ values.get('description', '') }}</textarea></label>
+    <div class="buttons">
+      <button type="submit">Save</button>
+      <a href="{{ back }}">Cancel</a>
+    </div>
+  </form>
+  {% else %}
+  <p>You don't have any calendars yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
+  {% endif %}
+</section>
+{% endblock %}

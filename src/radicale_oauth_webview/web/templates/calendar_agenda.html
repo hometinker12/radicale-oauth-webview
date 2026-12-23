@@ -7,6 +7,9 @@
   <h1>{{ first | date }} – {{ last | date }}</h1>
   <a class="button ghost" href="{{ url_for('agenda') }}">Today</a>
   <span class="spacer"></span>
+  {% if calendars %}
+  <a class="button" href="{{ url_for('new_event', date=first.isoformat(), from='agenda', at=first.isoformat()) }}">New event</a>
+  {% endif %}
   <div class="segmented">
     <a href="{{ url_for('calendar', month=first.strftime('%Y-%m')) }}">Month</a>
     <a href="{{ url_for('agenda') }}" aria-current="page">Agenda</a>
