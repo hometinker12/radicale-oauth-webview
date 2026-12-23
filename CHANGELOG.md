@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 - App passwords can expire after 30, 90 or 365 days, chosen in Settings, or after N days
   with `radicale-apppass create --expires-days N`. Existing passwords never expire. An
@@ -22,9 +24,9 @@ All notable changes to this project are documented here. The format follows
   together. If you keep your own Radicale config, change the rights type to use them.
 - `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` set the full reference of each Compose
   image, so you can pin the images by digest (`...@sha256:...`) rather than by a tag that
-  can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the
-  images as before. Compose can't build an image named by digest, so leave them unset
-  when you use `--build`; see README.md.
+  can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are
+  unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the images as before. Compose can't build
+  an image named by digest, so leave them unset when you use `--build`; see README.md.
 - `radicale-apppass delete-user USERNAME --yes` deletes a former user's app password
   entries, display settings, hidden calendar choices and web session key, which also
   stops their devices syncing and ends their web sessions. Without `--yes` it only shows
@@ -53,7 +55,8 @@ All notable changes to this project are documented here. The format follows
   is kept and reported. Marking a recurring task done completes only the occurrence shown.
   Each change is logged as an `audit action=...` line.
 - Create events in the web view: all-day or with a start and end in your time zone, with a
-  title, location and description. Calendars you have hidden are listed last in the form
+  title, location and description. The web view sends no invitations, updates or
+  cancellations to attendees. Calendars you have hidden are listed last in the form
   and marked. Each one is logged as an `audit action=event-create` line.
 - Edit events in the web view. Recurring events are edited as a whole series; data the web
   view doesn't show is kept, apart from another client's formatted copy of a description,
@@ -83,6 +86,9 @@ All notable changes to this project are documented here. The format follows
   requests for collections and items whose names have characters above U+00FF, which it
   used to accept; set it to `none` to keep the former behavior. See Radicale's changelog
   for the rest.
+- The web image updates urllib3 to 2.8.1, which fixes CVE-2026-141412, CVE-2026-141413,
+  CVE-2026-141414 and CVE-2026-141415, and Authlib to 1.9.12, which fixes a flaw in its
+  OAuth 1 signatures (GHSA-2mw8-rwrm-44hv); the web app doesn't use OAuth 1.
 - **Breaking:** neither image contains pip any more. The image scan reported
   CVE-2025-47273 for the setuptools 70.3.0 `pkg_resources` that pip carries, also in its
   newest release, 26.3.1. The vulnerable code (setuptools' `PackageIndex`) was not in the
@@ -407,7 +413,8 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1
