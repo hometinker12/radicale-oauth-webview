@@ -29,7 +29,10 @@ name: Release
 # The images always go to IMAGE_PREFIX, whichever account logs in; a token that can't
 # push there fails the docker job after the GitHub release has been created (fix the
 # secret, then use "Re-run failed jobs"; re-running all jobs finds the release and
-# skips the push).
+# skips the push). If version tags are immutable on Docker Hub, a re-run can't push an
+# image whose version tag is already there, because the new build has another digest.
+# If a docker job failed after pushing that tag, the image is not signed either, so
+# release a new patch version instead.
 #
 # Make DOCKERHUB_TOKEN a Docker Hub personal access token with the "Repo Read & Write"
 # permission: it can push to any repository the account manages, but cannot delete
@@ -119,6 +122,10 @@ jobs:
     # still apply without a deployment.
     environment: dockerhub
     strategy:
+      # Don't cancel one image's job when the other's fails: it may have pushed its
+      # version tag already, and if version tags are immutable a re-run then fails (see
+      # the top of this file).
+      fail-fast: false
       matrix:
         image: [radicale, web]
     # Each matrix job sets only its own image's digest.
@@ -198,11 +205,15 @@ jobs:
   # than head_sha, the commit the images are built from.
   attest:
     needs: docker
+    # Also when one docker job failed, so that the image the other pushed is signed. The
+    # failed one has no digest, which fails below. Skipped when there was no release.
+    if: ${{ !cancelled() && needs.docker.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       attestations: write
     strategy:
+      fail-fast: false
       matrix:
         image: [radicale, web]
     steps:
