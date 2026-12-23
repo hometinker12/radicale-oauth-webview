@@ -15,6 +15,7 @@ registry. Maintainers do that.
 | Path | What it is |
 | --- | --- |
 | `src/radicale_oauth_webview/auth.py` | Radicale auth backend (`[auth] type = radicale_oauth_webview.auth`). |
+| `src/radicale_oauth_webview/rights.py` | Radicale rights backend (`[rights] type = radicale_oauth_webview.rights`): `owner_only`, and read-only app passwords cannot write. |
 | `src/radicale_oauth_webview/service.py` | HMAC per-user credential the web app uses to call Radicale. |
 | `src/radicale_oauth_webview/store.py` | SQLite store: app passwords and user display settings. Shared by both containers. |
 | `src/radicale_oauth_webview/cli.py` | `radicale-apppass` admin CLI. |
@@ -26,7 +27,7 @@ registry. Maintainers do that.
 | `compose.yaml`, `config/radicale/config`, `scripts/init.sh` | Reference deployment. |
 | `tests/` | pytest suite; `conftest.py` runs a real Radicale over HTTP. |
 
-The plugin modules (`auth`, `service`, `store`, `cli`) must import only the standard
+The plugin modules (`auth`, `rights`, `service`, `store`, `cli`) must import only the standard
 library and Radicale. The Radicale image installs the package without the `web` extra,
 so importing Flask, Authlib, icalendar or requests from them breaks that image.
 
