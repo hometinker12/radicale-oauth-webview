@@ -611,6 +611,7 @@ class EventDetail:
     description: str
     recurring: bool
     url: str
+    editable: bool  # whether the page may offer to edit it
 
 
 def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
@@ -724,7 +725,64 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
     return EventDetail(
         summary=_text(master, "SUMMARY", "(no title)"), start=start, end=end, all_day=all_day,
         location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
-        recurring=recurring, url=_text(master, "URL"))
+        recurring=recurring, url=_text(master, "URL"),
+        editable=any(c.name == "VEVENT" and c.get("RECURRENCE-ID") is None
+                     for c in cal.subcomponents))
+
+
+def _first_text(comp, name: str) -> str:
+    """A TEXT property as it is stored, spaces and line breaks included; of one
+    given more than once, the first."""
+    value = comp.get(name)
+    if isinstance(value, list):
+        value = value[0]
+    return "" if value is None else str(value)
+
+
+def event_to_edit(ics: str, tz: tzinfo) -> Optional[edits.CurrentEvent]:
+    """The item's event as its edit form shows it in ``tz``: of a series, the
+    series itself with its first occurrence's dates. None if there is no event
+    that can be edited or shown."""
+    cal = _parse(ics)
+    if cal is None:
+        return None
+    try:
+        shape = edits.event_shape(icaledit.parse(ics))
+        if shape is None:
+            return None
+        # A bare list: icalendar types c["..."] as any property type, most without .dt.
+        events: list = [c for c in cal.subcomponents if c.name == "VEVENT"]
+        master = events[shape.index]  # the same one that a change is written to
+        times = event_times(master, tz)
+        if times is None:
+            return None
+        start, end, _ = times
+        first, last = master.get("DTSTART").dt, master.get("DTEND")
+        start_tz = first.tzinfo if isinstance(first, datetime) else None
+        end_tz = start_tz
+        end_clamped = False
+        if last is not None:
+            end_tz = last.dt.tzinfo if isinstance(last.dt, datetime) else None
+            stored = last.dt
+            if isinstance(start, datetime):
+                stored = (_local(stored, tz) if isinstance(stored, datetime)
+                          else datetime.combine(stored, time(), tz))
+                # timestamp() tells apart a time that comes twice, which < does not.
+                end_clamped = cast(datetime, stored).timestamp() < start.timestamp()
+            else:
+                end_clamped = (stored.date() if isinstance(stored, datetime)
+                               else stored) <= start
+        return edits.CurrentEvent(
+            title=" ".join(_first_text(master, "SUMMARY").split()), start=start, end=end,
+            location=" ".join(_first_text(master, "LOCATION").split()),
+            description=_first_text(master, "DESCRIPTION").replace("\r\n", "\n")
+            .replace("\r", "\n"),
+            start_tz=start_tz, end_tz=end_tz, repeats=shape.repeats,
+            start_locked=shape.start_locked, attendees=shape.attendees,
+            end_clamped=end_clamped)
+    except Exception as e:  # like an item that a page can't show
+        log.warning("can't edit event: %s", _err(e))
+        return None
 
 
 # What isoformat() writes for a date or a datetime (naive ones too, which older links

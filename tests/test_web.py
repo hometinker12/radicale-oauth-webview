@@ -2,6 +2,7 @@
 
 import base64
 import codecs
+import difflib
 import html
 import http.server
 import io
@@ -1536,6 +1537,13 @@ def _task_list_id(app):
     return next(x.id for x in dav_for(app).list_collections() if x.tasks)
 
 
+def _event_etag(name):
+    def etag(app):
+        client = dav_for(app)
+        return client.get_item_with_etag(client.get_collection(_calendar_id(app)), name)[1]
+    return etag
+
+
 def _task_etag(name):
     def etag(app):
         client = dav_for(app)
@@ -1572,6 +1580,10 @@ CSRF_ROUTES = {
     "/event/new": ({"c": _calendar_id, "tz": "UTC", "title": "Lunch",
                     "start_date": "2026-11-27", "start_time": "12:00",
                     "end_date": "2026-11-27", "end_time": "13:00"}, "events"),
+    "/event/edit": ({"c": _calendar_id, "i": "e1.ics", "etag": _event_etag("e1.ics"),
+                     "tz": "UTC", "title": "Lunch", "start_date": "2026-11-27",
+                     "start_time": "20:00", "end_date": "2026-11-27", "end_time": "21:00"},
+                    "events"),
 }
 
 
@@ -1614,6 +1626,7 @@ def test_csrf_required_on_every_post(app, rule):
     make_calendar(c, "Home")
     entry, _ = app.test_store.create("alice", "Laptop")
     home = dav_for(app).list_collections()[0]
+    dav_for(app).put_item(home, "e1.ics", EVENT)
     make_calendar(c, "Tasks", "tasks")
     client = dav_for(app)
     lst = client.get_collection(_task_list_id(app))
@@ -3212,6 +3225,21 @@ def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
     assert parsed == [True]
     assert requested and not any(requested)
 
+    # Editing reads the item in a turn, and writes a definition in it.
+    parsed.clear()
+    requested.clear()
+    fields = edit_fields(c, home, "e1.ics")
+    assert parsed == [True]
+    assert requested and not any(requested)
+    assert save_edit(c, fields, all_day="on").status_code == 302
+    fields = edit_fields(c, home, "e1.ics")
+    parsed.clear()
+    requested.clear()
+    # A zone the item has no definition of yet.
+    assert save_edit(c, fields, all_day=None, tz="Asia/Tokyo").status_code == 302
+    assert parsed == [True, True]  # the item, then the zone's definition
+    assert requested and not any(requested)
+
 
 def test_turn_deadline_starts_when_the_turn_does():
     deadlines, holding = [], threading.Event()
@@ -3469,9 +3497,9 @@ def lines_of(ics, *names):
     return sorted(line for line in vevent_lines(ics) if re.split("[;:]", line)[0] in names)
 
 
-def form_fields(page):
-    """What a browser would send for the new event form as rendered."""
-    form = re.search(r'<form method="post" action="/event/new".*?</form>', page, re.S).group(0)
+def form_fields(page, action="/event/new"):
+    """What a browser would send for the event form as rendered."""
+    form = re.search(rf'<form method="post" action="{action}".*?</form>', page, re.S).group(0)
     fields = {}
     for tag in re.findall(r"<input [^>]*>", form):
         name = re.search(r'name="(\w+)"', tag).group(1)
@@ -3480,14 +3508,16 @@ def form_fields(page):
             fields[name] = html.unescape(value.group(1)) if value else ""
         elif " checked" in tag:
             fields[name] = "on"
-    select = re.search(r'<select name="c">.*?</select>', form, re.S).group(0)
-    chosen = (re.search(r'<option value="([^"]*)" selected>', select)
-              or re.search(r'<option value="([^"]*)"', select))
-    fields["c"] = chosen.group(1)
+    select = re.search(r'<select name="c">.*?</select>', form, re.S)
+    if select:  # the form for an existing event has none
+        chosen = (re.search(r'<option value="([^"]*)" selected>', select.group(0))
+                  or re.search(r'<option value="([^"]*)"', select.group(0)))
+        fields["c"] = chosen.group(1)
     # A browser reads CRLF as LF, then drops one line break right after the tag.
     text = re.search(r"<textarea [^>]*>\n?(.*?)</textarea>",
-                     form.replace("\r\n", "\n"), re.S).group(1)
-    fields["description"] = html.unescape(text)
+                     form.replace("\r\n", "\n"), re.S)
+    if text:
+        fields["description"] = html.unescape(text.group(1))
     return fields
 
 
@@ -3813,6 +3843,723 @@ def test_new_event_does_not_replace_an_item_of_its_name(app, monkeypatch, caplog
     assert form_fields(page)["title"] == "Kept in the form"
     assert only_event(client, home) == (taken + ".ics", before)
     assert [line for line in _audit(caplog) if " action=event-" in line] == []
+
+
+# -- editing events ----------------------------------------------------------------
+
+def event_ics(*events, extra=()):
+    """An item with a VEVENT for each list of lines in ``events``, and the lines
+    of ``extra`` before them."""
+    blocks = [line for own in events
+              for line in ["BEGIN:VEVENT", "UID:e1", "DTSTAMP:20260101T000000Z", *own,
+                           "END:VEVENT"]]
+    return "".join(line + "\r\n" for line in
+                   ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:test", *extra, *blocks,
+                    "END:VCALENDAR"])
+
+
+_BERLIN_ZONE = [
+    "BEGIN:VTIMEZONE", "TZID:Europe/Berlin", "X-LIC-LOCATION:Europe/Berlin",
+    "BEGIN:DAYLIGHT", "TZOFFSETFROM:+0100", "TZOFFSETTO:+0200", "TZNAME:CEST",
+    "DTSTART:19700329T020000", "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU", "END:DAYLIGHT",
+    "BEGIN:STANDARD", "TZOFFSETFROM:+0200", "TZOFFSETTO:+0100", "TZNAME:CET",
+    "DTSTART:19701025T030000", "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU", "END:STANDARD",
+    "END:VTIMEZONE"]
+# Everything the form doesn't show, or shows differently from how it is stored.
+_KEPT = [
+    "CREATED:20250101T000000Z", "CATEGORIES:A,B\\,C", "CATEGORIES:D", "CLASS:PRIVATE",
+    "GEO:52.5;13.4", "URL:https://example.com/?a=1&b=2;c=3,4",
+    'ORGANIZER;CN="Alice, A.":mailto:alice@example.com',
+    'ATTENDEE;PARTSTAT=ACCEPTED;CN="Bob: the builder":mailto:bob@example.com',
+    'X-CUSTOM;X-P="a:b;c":val\\,ue;with:stuff', "X-CUSTOM:second",
+    "X-LONG:" + "\u00e4\U0001f600 long " * 30,
+    "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "SUMMARY:Alarm", "REPEAT:2",
+    "DURATION:PT5M", "TRIGGER:-PT15M", "X-WR-ALARMUID:alarm-1", "END:VALARM"]
+_STAMPS = ("DTSTAMP", "LAST-MODIFIED", "SEQUENCE")
+RICH = event_ics([
+    "SEQUENCE:3", "LAST-MODIFIED:20260101T000000Z",
+    'SUMMARY;LANGUAGE=de;ALTREP="https://example.com/s":Planung\\, wichtig',
+    'DESCRIPTION;ALTREP="https://example.com/d";LANGUAGE=de:Erste Zeile\\nzweite ' + "x" * 90,
+    "X-ALT-DESC;FMTTYPE=text/html:<p>Erste Zeile</p>",
+    "LOCATION;LANGUAGE=de:Raum 1",
+    'X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE="Raum 1":https://example.com/map',
+    "DTSTART;TZID=Europe/Berlin:20261127T180000",
+    "DTEND;TZID=Europe/Berlin:20261127T190000", *_KEPT], extra=_BERLIN_ZONE)
+
+
+def saved_event(app, ics):
+    """(signed-in client, DavClient, calendar, the stored text) with ``ics`` stored
+    as e.ics."""
+    c, client, home = calendar_of(app)
+    client.put_item(home, "e.ics", ics)
+    return c, client, home, client.get_item(home, "e.ics")
+
+
+def edit_url(home, item="e.ics", **query):
+    return "/event/edit?" + urlencode({"c": home.id, "i": item, **query})
+
+
+def edit_fields(c, home, item="e.ics"):
+    page = c.get(edit_url(home, item))
+    assert page.status_code == 200
+    return form_fields(page.get_data(as_text=True), "/event/edit")
+
+
+def save_edit(browser, fields, **changes):
+    """Post the edit form; a field changed to None is left out."""
+    data = {**fields, **changes}
+    return browser.post("/event/edit", data={k: v for k, v in data.items() if v is not None})
+
+
+def line_diff(before, after):
+    """(lines only in before, lines only in after), each with its folds. A line
+    that moved is in both."""
+    old, new = icaledit.split_logical(before), icaledit.split_logical(after)
+    removed, added = [], []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, False).get_opcodes():
+        if tag != "equal":
+            removed += old[i1:i2]
+            added += new[j1:j2]
+    return removed, added
+
+
+def edit_diff(before, after):
+    """line_diff(), unfolded and sorted, without the lines every change writes,
+    which are checked here."""
+    removed, added = ([icaledit.unfold(line) for line in lines]
+                      for lines in line_diff(before, after))
+    stamped = {line.split(":")[0]: line for line in added if line.split(":")[0] in _STAMPS}
+    assert sorted(stamped) == sorted(_STAMPS), added
+    old = re.search(r"^BEGIN:VEVENT\r$.*?^SEQUENCE:(\d+)\r$", before, re.S | re.M)
+    assert stamped["SEQUENCE"] == f"SEQUENCE:{int(old.group(1)) + 1 if old else 1}"
+    return (sorted(x for x in removed if x.split(":")[0] not in _STAMPS),
+            sorted(x for x in added if x.split(":")[0] not in _STAMPS))
+
+
+def update_audit(caplog):
+    return [line for line in _audit(caplog) if " action=event-update " in line]
+
+
+def test_edit_event_from_the_event_page(app, caplog):
+    c, client, home, before = saved_event(app, RICH)
+    month = c.get("/calendar?month=2026-11").data
+    page = c.get(event_href(month)).get_data(as_text=True)
+    link = html.unescape(re.search(r'<a href="([^"]*)">Edit</a>', page).group(1))
+    assert link == edit_url(home, **{"from": "month", "at": "2026-11"})
+    form = c.get(link).get_data(as_text=True)
+    assert "<h1>Edit event</h1>" in form and "No invitations or updates are sent" in form
+    assert "whole series" not in form and '<select name="c">' not in form
+    assert 'href="/calendar?month=2026-11">\u2039 Back to calendar</a>' in form
+    fields = form_fields(form, "/event/edit")
+    etag = client.get_item_with_etag(home, "e.ics")[1]
+    assert fields == {
+        "csrf": "tok", "tz": "America/New_York", "from": "month", "at": "2026-11",
+        "c": home.id, "i": "e.ics", "etag": etag, "title": "Planung, wichtig",
+        "start_date": "2026-11-27", "start_time": "12:00",
+        "end_date": "2026-11-27", "end_time": "13:00", "location": "Raum 1",
+        "description": "Erste Zeile\nzweite " + "x" * 90}
+
+    r = save_edit(c, fields, title="Planning")
+    assert r.status_code == 302 and r.headers["Location"] == "/calendar?month=2026-11"
+    body = c.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Event saved." in body and "Planning" in body
+    assert update_audit(caplog) == [
+        f'audit action=event-update user="alice" collection="{home.id}" item="e.ics"']
+
+
+@pytest.mark.parametrize("origin, at, carried", [
+    ("agenda", "2026-11-01", True),
+    ("evil", "2026-11-01", False),
+    ("agenda", "https://evil.example", False),
+    ("month", "https://evil.example", False),
+])
+def test_edit_link_carries_only_a_view_to_go_back_to(app, origin, at, carried):
+    c, client, home, before = saved_event(app, EVENT)
+    query = {"from": origin, "at": at}
+    page = c.get("/event?" + urlencode({"c": home.id, "i": "e.ics", **query}))
+    link = re.search(r'<a href="([^"]*)">Edit</a>', page.get_data(as_text=True)).group(1)
+    assert html.unescape(link) == edit_url(home, **(query if carried else {}))
+
+
+@pytest.mark.parametrize("changes, removed, added", [
+    ({"title": "  New,  title; "},
+     ['SUMMARY;ALTREP="https://example.com/s";LANGUAGE=de:Planung\\, wichtig'],
+     ["SUMMARY;LANGUAGE=de:New\\, title\\;"]),
+    ({"title": ""},
+     ['SUMMARY;ALTREP="https://example.com/s";LANGUAGE=de:Planung\\, wichtig'], []),
+    ({"location": "Room 2"},
+     ["LOCATION;LANGUAGE=de:Raum 1",
+      # Radicale serves the parameter without the quotes.
+      "X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=Raum 1:https://example.com/map"],
+     ["LOCATION;LANGUAGE=de:Room 2"]),
+    ({"description": "New\r\ntext"},
+     ['DESCRIPTION;ALTREP="https://example.com/d";LANGUAGE=de:Erste Zeile\\nzweite '
+      + "x" * 90, "X-ALT-DESC;FMTTYPE=text/html:<p>Erste Zeile</p>"],
+     ["DESCRIPTION;LANGUAGE=de:New\\ntext"]),
+    # The times are typed in New York, and stored in Berlin's time.
+    ({"start_time": "11:30"},
+     ["DTSTART;TZID=Europe/Berlin:20261127T180000"],
+     ["DTSTART;TZID=Europe/Berlin:20261127T173000"]),
+    ({"end_time": "14:00"},
+     ["DTEND;TZID=Europe/Berlin:20261127T190000"],
+     ["DTEND;TZID=Europe/Berlin:20261127T200000"]),
+    ({"start_date": "2026-12-01", "end_date": "2026-12-02"},
+     ["DTEND;TZID=Europe/Berlin:20261127T190000",
+      "DTSTART;TZID=Europe/Berlin:20261127T180000"],
+     ["DTEND;TZID=Europe/Berlin:20261202T190000",
+      "DTSTART;TZID=Europe/Berlin:20261201T180000"]),
+    # A timed event without a length has no DTEND.
+    ({"end_time": "12:00"}, ["DTEND;TZID=Europe/Berlin:20261127T190000"], []),
+    ({"start_time": "13:00"},
+     ["DTEND;TZID=Europe/Berlin:20261127T190000",
+      "DTSTART;TZID=Europe/Berlin:20261127T180000"],
+     ["DTSTART;TZID=Europe/Berlin:20261127T190000"]),
+    # A text field that isn't sent is not emptied.
+    ({"title": None, "location": None, "description": None, "end_time": "14:00"},
+     ["DTEND;TZID=Europe/Berlin:20261127T190000"],
+     ["DTEND;TZID=Europe/Berlin:20261127T200000"]),
+], ids=["title", "no title", "location", "description", "start", "end", "both",
+        "no length", "start onto the end", "fields not sent"])
+def test_edit_writes_only_the_lines_of_the_changed_field(app, changes, removed, added):
+    c, client, home, before = saved_event(app, RICH)
+    assert save_edit(c, edit_fields(c, home), **changes).status_code == 302
+    after = client.get_item(home, "e.ics")
+    assert edit_diff(before, after) == (sorted(removed), sorted(added))
+
+
+def _timed(*lines):
+    return event_ics(["SUMMARY:x", *lines])
+
+
+@pytest.mark.parametrize("ics", [
+    RICH,
+    event_ics(["SUMMARY:Series", "DTSTART;VALUE=DATE:20261127", "RRULE:FREQ=WEEKLY;COUNT=3"],
+              ["SUMMARY:Moved", "RECURRENCE-ID;VALUE=DATE:20261204",
+               "DTSTART;VALUE=DATE:20261205"]),
+    _timed("DTSTART;VALUE=DATE:20261127", "DTEND;VALUE=DATE:20261130"),
+    _timed("DTSTART:20261127T120000", "DURATION:PT1H"),
+    _timed("DTSTART:20261127T120045Z", "DTEND:20261127T130015Z"),
+    _timed("DTSTART;TZID=Nowhere/City:20261127T120000",
+           "DTEND;TZID=Nowhere/City:20261127T130000"),
+    # Text that the form shows on one line, or can't store any more.
+    event_ics(["SUMMARY:  two   spaces\x7f and a DEL ", "LOCATION:a\\nb",
+               "DESCRIPTION:\\nfirst\tcolumn\\n\\n", "DTSTART:20261127T120000Z"]),
+    _timed("DTSTART:18500101T120000Z", "DTEND:18500101T110000Z"),
+    _timed("DTSTART:20261127T120000Z"),
+    event_ics(["DTSTART:20261127T120000Z", "SUMMARY:" + "t" * 300,
+               "LOCATION:" + "l" * 300, "DESCRIPTION:" + "d" * 4001]),
+], ids=["rich", "series", "all day", "duration", "seconds", "unknown zone", "odd text",
+        "old and backwards", "no end", "too long"])
+def test_saving_an_unchanged_form_writes_nothing(app, monkeypatch, caplog, ics):
+    c, client, home, before = saved_event(app, ics)
+    etag = client.get_item_with_etag(home, "e.ics")[1]
+    fields = edit_fields(c, home)
+
+    def no_write(*args, **kwargs):
+        raise AssertionError("nothing changed, so nothing is written")
+
+    monkeypatch.setattr(DavClient, "put_item", no_write)
+    r = save_edit(c, fields)
+    assert r.status_code == 302
+    assert "No changes." in c.get(r.headers["Location"]).get_data(as_text=True)
+    assert client.get_item_with_etag(home, "e.ics") == (before, etag)
+    assert update_audit(caplog) == []
+
+
+def test_edit_adds_no_empty_text(app):
+    c, client, home, before = saved_event(app, _timed("DTSTART:20261127T120000Z"))
+    r = save_edit(c, edit_fields(c, home), location="  ", description=" \r\n ")
+    assert "No changes." in c.get(r.headers["Location"]).get_data(as_text=True)
+    assert client.get_item(home, "e.ics") == before
+
+
+def test_edit_leaves_values_that_are_too_long_alone(app):
+    long = ["SUMMARY:" + "t" * 256, "LOCATION:" + "l" * 256, "DESCRIPTION:" + "d" * 4001]
+    c, client, home, before = saved_event(
+        app, event_ics([*long, "DTSTART:20261127T120000Z", "DTEND:20261127T130000Z"]))
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert page.count("Too long to edit here.") == 3
+    fields = form_fields(page, "/event/edit")
+    assert not {"title", "location", "description"} & set(fields)
+    # Sent all the same, they are not taken.
+    r = save_edit(c, fields, end_time="09:00", title="short", location="short",
+                  description="short")
+    assert r.status_code == 302
+    after = client.get_item(home, "e.ics")
+    assert edit_diff(before, after) == (["DTEND:20261127T130000Z"], ["DTEND:20261127T140000Z"])
+
+
+@pytest.mark.parametrize("lines, changes, removed, added", [
+    # Start and end each keep their own zone.
+    (["DTSTART;TZID=Asia/Kolkata:20261127T233000",
+      "DTEND;TZID=Europe/London:20261127T200000"],
+     {"start_time": "14:00", "end_time": "16:00"},
+     ["DTEND;TZID=Europe/London:20261127T200000",
+      "DTSTART;TZID=Asia/Kolkata:20261127T233000"],
+     ["DTEND;TZID=Europe/London:20261127T210000",
+      "DTSTART;TZID=Asia/Kolkata:20261128T003000"]),
+    (["DTSTART:20261127T120000Z", "DTEND:20261127T130000Z"],
+     {"start_time": "06:00"},
+     ["DTSTART:20261127T120000Z"], ["DTSTART:20261127T110000Z"]),
+    # Floating: the wall time the form shows is the one stored.
+    (["DTSTART:20261127T120000", "DTEND:20261127T130000"],
+     {"start_time": "06:00", "end_time": "07:00"},
+     ["DTEND:20261127T130000", "DTSTART:20261127T120000"],
+     ["DTEND:20261127T070000", "DTSTART:20261127T060000"]),
+    # New York skips from 02:00 to 03:00 that night; a floating time stays as typed.
+    (["DTSTART:20260308T010000", "DTEND:20260308T040000"], {"start_time": "02:30"},
+     ["DTSTART:20260308T010000"], ["DTSTART:20260308T023000"]),
+    (["DTSTART;TZID=Nowhere/City:20261127T120000",
+      "DTEND;TZID=Nowhere/City:20261127T130000"],
+     {"start_time": "06:00"},
+     ["DTSTART;TZID=Nowhere/City:20261127T120000"],
+     ["DTSTART;TZID=Nowhere/City:20261127T060000"]),
+    (["DTSTART;VALUE=DATE:20261127", "DTEND;VALUE=DATE:20261128"],
+     {"end_date": "2026-11-29"},
+     ["DTEND;VALUE=DATE:20261128"], ["DTEND;VALUE=DATE:20261130"]),
+    (["DTSTART;VALUE=DATE:20261127"], {"start_date": "2026-11-25"},
+     ["DTSTART;VALUE=DATE:20261127"],
+     ["DTEND;VALUE=DATE:20261128", "DTSTART;VALUE=DATE:20261125"]),
+    # A DURATION gives way to the end the form shows.
+    (["DTSTART:20261127T120000Z", "DURATION:PT2H"], {"start_time": "08:00"},
+     ["DTSTART:20261127T120000Z", "DURATION:PT2H"],
+     ["DTEND:20261127T140000Z", "DTSTART:20261127T130000Z"]),
+    (["DTSTART:20261127T120000Z", "DURATION:PT2H"], {"end_time": "10:00"},
+     ["DURATION:PT2H"], ["DTEND:20261127T150000Z"]),
+    (["DTSTART;TZID=Asia/Kolkata:20261127T233000"], {"start_time": "12:00"},
+     ["DTSTART;TZID=Asia/Kolkata:20261127T233000"],
+     ["DTEND;TZID=Asia/Kolkata:20261127T233000",
+      "DTSTART;TZID=Asia/Kolkata:20261127T223000"]),
+    # A stored end the form could only show as a later one is written as shown.
+    (["DTSTART;VALUE=DATE:20261127", "DTEND;VALUE=DATE:20261127"], {"start_date": "2026-11-25"},
+     ["DTEND;VALUE=DATE:20261127", "DTSTART;VALUE=DATE:20261127"],
+     ["DTEND;VALUE=DATE:20261128", "DTSTART;VALUE=DATE:20261125"]),
+    (["DTSTART:20261127T120000Z", "DTEND:20261127T110000Z"], {"start_time": "05:00"},
+     ["DTEND:20261127T110000Z", "DTSTART:20261127T120000Z"],
+     ["DTEND:20261127T120000Z", "DTSTART:20261127T100000Z"]),
+    # 01:15 comes after the first 01:30 that night, so this end is not wrong.
+    (["DTSTART:20261101T053000Z", "DTEND:20261101T061500Z"], {"start_time": "00:30"},
+     ["DTSTART:20261101T053000Z"], ["DTSTART:20261101T043000Z"]),
+    # An end typed as the form shows the start: without the seconds, or as the
+    # second of two times, neither of which the form says.
+    (["DTSTART:20261127T120045Z", "DTEND:20261127T130015Z"], {"end_time": "07:00"},
+     ["DTEND:20261127T130015Z"], []),
+    (["DTSTART:20261101T063000Z", "DTEND:20261101T070000Z"], {"end_time": "01:30"},
+     ["DTEND:20261101T070000Z"], []),
+], ids=["two zones", "utc", "floating", "floating skipped", "unknown zone", "all day",
+        "all day without end", "duration start", "duration end", "start without end",
+        "all day of no days", "end before start", "end in the second hour",
+        "no length with seconds", "no length in the second hour"])
+def test_edit_keeps_the_kind_and_zone_of_each_time(app, lines, changes, removed, added):
+    kept = ["SUMMARY:x", *_KEPT]
+    c, client, home, before = saved_event(app, event_ics([*kept, *lines]))
+    r = save_edit(c, edit_fields(c, home), **changes)
+    assert r.status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (removed, added)
+
+
+def test_edit_keeps_the_entered_wall_time_across_a_clock_change(app):
+    c, client, home, before = saved_event(app, _timed(
+        "DTSTART;TZID=Europe/Dublin:20260328T090000",
+        "DTEND;TZID=Europe/Dublin:20260328T100000"))
+    app.test_store.save_settings("alice", store_mod.UserSettings("Europe/Dublin", 0, True))
+    fields = edit_fields(c, home)
+    assert save_edit(c, fields, start_date="2026-03-30", end_date="2026-03-30").status_code == 302
+    after = client.get_item(home, "e.ics")
+    assert edit_diff(before, after) == (
+        ["DTEND;TZID=Europe/Dublin:20260328T100000",
+         "DTSTART;TZID=Europe/Dublin:20260328T090000"],
+        ["DTEND;TZID=Europe/Dublin:20260330T100000",
+         "DTSTART;TZID=Europe/Dublin:20260330T090000"])
+    assert calview.event_detail(after, timezone.utc).start.hour == 8  # it was 9 in winter
+
+
+@pytest.mark.parametrize("zone, lines", [
+    ("America/New_York", ["DTSTART;TZID=America/New_York:20261127T090000",
+                          "DTEND;TZID=America/New_York:20261128T100000"]),
+    ("UTC", ["DTEND:20261128T100000Z", "DTSTART:20261127T090000Z"]),
+])
+def test_edit_all_day_to_times_of_day(app, zone, lines):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:x", "DTSTART;VALUE=DATE:20261127", "DTEND;VALUE=DATE:20261129", *_KEPT]))
+    app.test_store.save_settings("alice", store_mod.UserSettings(zone, 0, True))
+    fields = edit_fields(c, home)
+    assert (fields.pop("all_day"), fields["start_time"], fields["end_time"],
+            fields["end_date"]) == ("on", "09:00", "10:00", "2026-11-28")
+    assert save_edit(c, fields).status_code == 302
+    after = client.get_item(home, "e.ics")
+    removed, added = edit_diff(before, after)
+    assert removed == ["DTEND;VALUE=DATE:20261129", "DTSTART;VALUE=DATE:20261127"]
+    # Radicale serves the added definition with its own lines, apart from the event's.
+    definition = re.findall(r"BEGIN:VTIMEZONE\r\n.*?END:VTIMEZONE\r\n", after, re.S)
+    if zone == "UTC":
+        assert definition == [] and added == sorted(lines)
+    else:
+        assert len(definition) == 1 and f"TZID:{zone}\r\n" in definition[0]
+        assert [x for x in added if x.startswith(("DTSTART;TZID", "DTEND"))] == sorted(lines)
+        assert set(added) - set(lines) <= set(icaledit.split_logical(definition[0]))
+
+
+def test_edit_keeps_an_existing_time_zone_definition(app):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:x", "DTSTART;VALUE=DATE:20261127"], extra=_BERLIN_ZONE))
+    app.test_store.save_settings("alice", store_mod.UserSettings("Europe/Berlin", 0, True))
+    assert save_edit(c, edit_fields(c, home), all_day=None).status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (
+        ["DTSTART;VALUE=DATE:20261127"],
+        ["DTEND;TZID=Europe/Berlin:20261127T100000",
+         "DTSTART;TZID=Europe/Berlin:20261127T090000"])
+
+
+@pytest.mark.parametrize("end", [["DTEND;TZID=Asia/Tokyo:20261128T150000"],
+                                 ["DURATION:P1D"]])
+def test_edit_times_of_day_to_all_day(app, end):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:x", "DTSTART;TZID=Asia/Tokyo:20261128T030000", *end, *_KEPT]))
+    fields = edit_fields(c, home)
+    # In New York it starts the day before.
+    assert (fields["start_date"], fields["end_date"]) == ("2026-11-27", "2026-11-28")
+    assert save_edit(c, fields, all_day="on").status_code == 302
+    removed, added = edit_diff(before, client.get_item(home, "e.ics"))
+    assert removed == sorted(["DTSTART;TZID=Asia/Tokyo:20261128T030000", *end])
+    assert added == ["DTEND;VALUE=DATE:20261129", "DTSTART;VALUE=DATE:20261127"]
+
+
+# A weekly series with a skipped week and a changed occurrence.
+SERIES = event_ics(
+    ["SEQUENCE:2", "SUMMARY:Standup", "RRULE:FREQ=WEEKLY;COUNT=4",
+     "DTSTART;TZID=America/New_York:20261106T090000",
+     "DTEND;TZID=America/New_York:20261106T093000",
+     "EXDATE;TZID=America/New_York:20261113T090000", *_KEPT],
+    ["SEQUENCE:5", "SUMMARY:Moved", "RECURRENCE-ID;TZID=America/New_York:20261120T090000",
+     "DTSTART;TZID=America/New_York:20261119T110000",
+     "DTEND;TZID=America/New_York:20261119T113000", "X-O:1"])
+
+
+@pytest.mark.parametrize("changes, removed, added", [
+    ({"title": "Daily"}, ["SUMMARY:Standup"], ["SUMMARY:Daily"]),
+    ({"end_time": "09:45"}, ["DTEND;TZID=America/New_York:20261106T093000"],
+     ["DTEND;TZID=America/New_York:20261106T094500"]),
+])
+def test_edit_series_changes_the_series_and_keeps_its_exceptions(app, changes, removed, added):
+    c, client, home, before = saved_event(app, SERIES)
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert ("Editing changes the whole series. Occurrences changed individually keep their "
+            "own details.") in page
+    assert "Starts: Fri, Nov 6, 2026 \u00b7 9am." in page
+    assert 'name="start_date"' not in page and 'name="all_day"' not in page
+    assert save_edit(c, form_fields(page, "/event/edit"), **changes).status_code == 302
+    after = client.get_item(home, "e.ics")
+    assert edit_diff(before, after) == (removed, added)
+    # The changed occurrence is still shown in its place.
+    month = c.get("/calendar?month=2026-11").get_data(as_text=True)
+    assert "Moved" in month
+
+
+def test_edit_notices_attendees_of_a_changed_occurrence(app):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:x", "DTSTART:20261127T120000Z", "RRULE:FREQ=WEEKLY;COUNT=3"],
+        ["SUMMARY:x", "RECURRENCE-ID:20261204T120000Z", "DTSTART:20261205T120000Z",
+         "ATTENDEE:mailto:bob@example.com"]))
+    assert "No invitations or updates are sent" in c.get(edit_url(home)).get_data(as_text=True)
+
+
+def test_edit_end_of_an_all_day_series_that_cannot_be_moved(app):
+    c, client, home, before = saved_event(app, _timed(
+        "DTSTART;VALUE=DATE:20261127", "DTEND;VALUE=DATE:20261128", "RRULE:FREQ=WEEKLY;BYDAY=FR"))
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert "Starts: Fri, Nov 27, 2026 \u00b7 all day." in page
+    assert 'type="time"' not in page and 'name="start_date"' not in page
+    fields = form_fields(page, "/event/edit")
+    assert save_edit(c, fields, end_date="2026-11-28").status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (
+        ["DTEND;VALUE=DATE:20261128"], ["DTEND;VALUE=DATE:20261129"])
+
+
+def test_edit_form_for_dates_the_inputs_would_not_take_has_no_limits(app):
+    # A browser refuses to send a form holding a date outside min and max.
+    c, client, home, before = saved_event(app, _timed(
+        "DTSTART:18500101T120000Z", "DTEND:18500101T130000Z"))
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert 'min="' not in page
+    assert save_edit(c, form_fields(page, "/event/edit"), title="y").status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (["SUMMARY:x"], ["SUMMARY:y"])
+    client.put_item(home, "f.ics", EVENT.replace("UID:e1", "UID:f"))
+    assert c.get(edit_url(home, "f.ics")).data.count(b'min="1900-01-01"') == 2
+
+
+@pytest.mark.parametrize("lines", [
+    ["RRULE:FREQ=WEEKLY;BYDAY=FR"],
+    ["RRULE:FREQ=WEEKLY;UNTIL=20261225T120000Z"],
+    ["RRULE:FREQ=MONTHLY;BYMONTHDAY=27"],
+    ["RRULE:FREQ=HOURLY;COUNT=3"],
+    ["RRULE:FREQ=WEEKLY;COUNT=2", "RRULE:FREQ=DAILY;COUNT=2"],
+    ["RRULE:FREQ=WEEKLY", "EXDATE:20261204T120000Z"],
+    ["RRULE:FREQ=WEEKLY", "RDATE:20261201T120000Z"],
+    ["RDATE:20261201T120000Z"],
+    [],  # with a changed occurrence, below
+])
+def test_edit_cannot_move_the_start_of_an_irregular_series(app, lines):
+    changed = [] if lines else [["RECURRENCE-ID:20261204T120000Z",
+                                 "DTSTART:20261205T120000Z"]]
+    master = ["SUMMARY:x", "DTSTART:20261127T120000Z", "DTEND:20261127T130000Z",
+              *(lines or ["RRULE:FREQ=WEEKLY"])]
+    c, client, home, before = saved_event(app, event_ics(master, *changed))
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert 'name="start_date"' not in page and "can&#39;t be changed here" not in page
+    assert "The start of this series can't be changed here." in page
+    fields = form_fields(page, "/event/edit")
+    # Forged fields for the start are ignored.
+    forged = {"start_date": "2026-11-20", "start_time": "03:00", "all_day": "on"}
+    r = save_edit(c, fields, **forged)
+    assert r.status_code == 302
+    assert client.get_item(home, "e.ics") == before
+    assert save_edit(c, fields, title="y", **forged).status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (["SUMMARY:x"], ["SUMMARY:y"])
+
+
+@pytest.mark.parametrize("rule", [
+    "RRULE:FREQ=DAILY", "RRULE:FREQ=WEEKLY;COUNT=3;INTERVAL=2;WKST=SU",
+    "RRULE:FREQ=MONTHLY;COUNT=2", "RRULE:FREQ=YEARLY"])
+def test_edit_moves_a_plain_series(app, rule):
+    c, client, home, before = saved_event(app, _timed(
+        "DTSTART:20261127T120000Z", "DTEND:20261127T130000Z", rule))
+    page = c.get(edit_url(home)).get_data(as_text=True)
+    assert "whole series" in page
+    r = save_edit(c, form_fields(page, "/event/edit"), start_time="06:00")
+    assert r.status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (
+        ["DTSTART:20261127T120000Z"], ["DTSTART:20261127T110000Z"])
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"end_time": "11:59"}, "The end is before the start."),
+    ({"start_time": "13:01"}, "The end is before the start."),
+    ({"end_date": "2026-11-26"}, "The end is before the start."),
+    ({"all_day": "on", "end_date": "2026-11-26"}, "The end is before the start."),
+    ({"start_date": "2026-02-30"}, "Enter the start date"),
+    ({"end_date": "2201-01-01"}, "Enter the end date"),
+    ({"start_date": None}, "Enter the start date"),
+    ({"start_time": ""}, "Enter the start time."),
+    ({"end_time": "24:00"}, "Enter the end time."),
+    ({"tz": "Mars/Olympus", "title": "y"}, "Unknown timezone."),
+    # New York skips from 02:00 to 03:00 that night.
+    ({"start_date": "2026-03-08", "start_time": "02:30", "end_date": "2026-03-08",
+      "end_time": "03:15"}, "The clocks skip the start time, which moves it past the end."),
+    ({"title": "a\x01b"}, "The title can&#39;t contain control characters."),
+    ({"location": "l" * 256}, "The location is longer than 255 characters."),
+    ({"description": "d" * 4001}, "The description is longer than 4000 characters."),
+    # A good change next to a bad one is not stored either.
+    ({"title": "y", "end_time": ""}, "Enter the end time."),
+])
+def test_edit_refuses_bad_input(app, caplog, changes, message):
+    c, client, home, before = saved_event(app, RICH)
+    fields = edit_fields(c, home)
+    r = save_edit(c, fields, **changes)
+    page = r.get_data(as_text=True)
+    assert r.status_code == 400 and message in page and "<h1>Edit event</h1>" in page
+    assert client.get_item(home, "e.ics") == before
+    assert update_audit(caplog) == []
+
+
+def test_refused_edit_form_keeps_what_was_typed_escaped(app):
+    c, client, home, before = saved_event(app, RICH)
+    fields = edit_fields(c, home)
+    typed = {**fields, "title": EVIL, "location": EVIL, "description": "\n" + EVIL,
+             "end_time": "01:00", "from": "agenda", "at": "2026-11-01"}
+    r = save_edit(c, typed)
+    page = r.get_data(as_text=True)
+    assert r.status_code == 400
+    assert_escaped(r.data, 3)
+    assert 'href="/agenda?start=2026-11-01">\u2039 Back to agenda</a>' in page
+    assert form_fields(page, "/event/edit") == typed
+    assert client.get_item(home, "e.ics") == before
+
+
+# New York shows 01:00 to 02:00 twice on November 1 and skips 02:00 to 03:00 on
+# March 8. Both events start at a time that the form can't tell apart from another.
+_SECOND_HOUR = ["DTSTART:20261101T063000Z", "DTEND:20261101T070000Z"]  # 01:30 to 02:00
+_SKIPPED_START = ["DTSTART;TZID=America/New_York:20260308T023000",
+                  "DTEND;TZID=America/New_York:20260308T040000"]
+
+
+@pytest.mark.parametrize("lines, end_time, message", [
+    (_SECOND_HOUR, "01:45", "The clocks show that time twice. An end typed here means the "
+                            "first time, which is before the start."),
+    (_SECOND_HOUR, "00:45", "The end is before the start."),
+    (_SKIPPED_START, "03:00", "The clocks skip the start time, which moves it past the end."),
+], ids=["second hour", "before", "skipped"])
+def test_edit_says_why_an_end_is_before_an_unchanged_start(app, lines, end_time, message):
+    c, client, home, before = saved_event(app, _timed(*lines))
+    r = save_edit(c, edit_fields(c, home), end_time=end_time)
+    assert r.status_code == 400 and message in r.get_data(as_text=True)
+    assert client.get_item(home, "e.ics") == before
+
+
+def test_edit_of_an_event_at_the_last_moment_is_refused(app, caplog):
+    # The unchanged end has no UTC time, which comparing the two ends needs.
+    c, client, home, before = saved_event(app, _timed("DTSTART;TZID=Etc/GMT+12:99991231T235900"))
+    app.test_store.save_settings("alice", store_mod.UserSettings("Etc/GMT+12", 0, True))
+    r = save_edit(c, edit_fields(c, home), start_date="2026-01-01")
+    assert r.status_code == 400
+    assert "This event can&#39;t be changed here." in r.get_data(as_text=True)
+    assert client.get_item(home, "e.ics") == before
+    assert update_audit(caplog) == []
+
+
+def test_edit_refuses_a_time_the_events_zone_shows_twice(app):
+    c, client, home, before = saved_event(app, _timed(
+        "DTSTART;TZID=Europe/Dublin:20261025T000000",
+        "DTEND;TZID=Europe/Dublin:20261025T030000"))
+    app.test_store.save_settings("alice", store_mod.UserSettings("UTC", 0, True))
+    fields = edit_fields(c, home)
+    # 01:30 UTC is the second 01:30 in Dublin that night; 00:30 is the first.
+    r = save_edit(c, fields, start_date="2026-10-25", start_time="01:30")
+    assert r.status_code == 400 and "show that time twice" in r.get_data(as_text=True)
+    assert client.get_item(home, "e.ics") == before
+    assert save_edit(c, fields, start_date="2026-10-25", start_time="00:30").status_code == 302
+    assert edit_diff(before, client.get_item(home, "e.ics")) == (
+        ["DTSTART;TZID=Europe/Dublin:20261025T000000"],
+        ["DTSTART;TZID=Europe/Dublin:20261025T013000"])
+
+
+@pytest.mark.parametrize("when", ["before the post", "between its read and its write",
+                                  "deleted"])
+def test_edit_of_an_event_changed_on_a_device_is_409(app, monkeypatch, caplog, when):
+    c, client, home, before = saved_event(app, RICH)
+    fields = edit_fields(c, home)
+    put = DavClient.put_item
+    device = before.replace("Planung", "Device")
+    if when == "deleted":
+        client.delete_item(home, "e.ics", fields["etag"])
+    elif when == "before the post":
+        put(client, home, "e.ics", device, fields["etag"])
+    else:
+        read = DavClient.get_item_with_etag
+
+        def device_saves_after_the_read(self, coll, item):
+            found = read(self, coll, item)
+            monkeypatch.setattr(DavClient, "get_item_with_etag", read)  # only once
+            put(client, coll, item, device, found[1])
+            return found
+
+        monkeypatch.setattr(DavClient, "get_item_with_etag", device_saves_after_the_read)
+    r = save_edit(c, fields, title="Web")
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    if when == "deleted":
+        assert client.events(home, None, None) == []
+    else:
+        stored = client.get_item(home, "e.ics")
+        assert "Device" in stored and "Web" not in stored
+    assert update_audit(caplog) == []
+
+
+# Items a new line can't be written into: a parameter that would be kept holds a
+# lone CR, which newer Radicale versions refuse to store, and blocks nested too
+# deeply to be written again.
+@pytest.mark.parametrize("old, new", [
+    ("SUMMARY:x", 'SUMMARY;X-P="a\rb":x'),
+    ("END:VEVENT", "BEGIN:X-A\r\n" * 3000 + "END:X-A\r\n" * 3000 + "END:VEVENT"),
+], ids=["lone CR", "deeply nested"])
+def test_edit_of_an_item_that_cannot_be_written_is_refused(app, monkeypatch, caplog, old, new):
+    c, client, home, before = saved_event(app, _timed("DTSTART:20261127T120000Z"))
+    fields = edit_fields(c, home)
+    read, written = DavClient.get_item_with_etag, []
+    # Radicale can't be relied on to store these, so hand them to the app as if it had.
+    with monkeypatch.context() as m:
+        m.setattr(DavClient, "get_item_with_etag",
+                  lambda self, coll, item: (before.replace(old, new), read(self, coll, item)[1]))
+        m.setattr(DavClient, "put_item", lambda *args: written.append(args))
+        r = save_edit(c, fields, title="y")
+    assert r.status_code == 400
+    assert "This event can&#39;t be changed here." in r.get_data(as_text=True)
+    assert written == [] and update_audit(caplog) == []
+    assert client.get_item(home, "e.ics") == before
+
+
+def test_edit_needs_an_event_of_its_own(app):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:Only a change", "RECURRENCE-ID:20261127T120000Z",
+         "DTSTART:20261127T130000Z"]))
+    etag = client.get_item_with_etag(home, "e.ics")[1]
+    client.put_item(home, "t.ics", TODO)
+    month = c.get("/calendar?month=2026-11").data
+    page = c.get(event_href(month)).get_data(as_text=True)
+    assert "Only a change" in page and ">Edit</a>" not in page
+    for item, tag in (("e.ics", etag), ("t.ics", client.get_item_with_etag(home, "t.ics")[1])):
+        assert c.get(edit_url(home, item)).status_code == 404, item
+        r = save_edit(c, {"csrf": "tok", "c": home.id, "i": item, "etag": tag,
+                          "tz": "UTC", "title": "y"})
+        assert r.status_code == 404, item
+    assert client.get_item(home, "e.ics") == before
+    client.put_item(home, "ok.ics", EVENT.replace("UID:e1", "UID:ok"))
+    assert c.get(edit_url(home, "ok.ics")).status_code == 200
+    make_calendar(c, "Chores", "tasks")
+    lst, = [x for x in client.list_collections() if x.tasks]
+    client.put_item(lst, "ok.ics", EVENT)
+    page = c.get("/event?" + urlencode({"c": lst.id, "i": "ok.ics"})).get_data(as_text=True)
+    assert "Dentist" in page and ">Edit</a>" not in page
+
+
+@pytest.mark.parametrize("target, status", [
+    ({"i": "../x"}, 404),
+    ({"i": ""}, 404),
+    ({"etag": ""}, 400),
+    ({"etag": "*"}, 400),
+    ({"c": "no-such-calendar"}, 404),
+    ({"c": "task list"}, 404),  # even an event that is stored there
+    ({"c": "address book"}, 404),
+])
+def test_edit_refuses_bad_targets(app, target, status):
+    c, client, home, before = saved_event(app, EVENT)
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    colls = client.list_collections()
+    lst, = [x for x in colls if x.tasks]
+    client.put_item(lst, "e.ics", EVENT)
+    fields = edit_fields(c, home)
+    ids = {"task list": lst.id, "address book": next(x.id for x in colls if x.contacts)}
+    fields.update({k: ids.get(v, v) for k, v in target.items()})
+    assert save_edit(c, fields, title="y").status_code == status
+    if status == 404:
+        assert c.get("/event/edit?" + urlencode(
+            {"c": fields["c"], "i": fields["i"]})).status_code == 404
+    assert client.get_item(home, "e.ics") == before == client.get_item(lst, "e.ics")
+
+
+def test_edit_needs_sign_in(app):
+    _, client, home, before = saved_event(app, EVENT)
+    anonymous = app.test_client()
+    r = anonymous.get(edit_url(home))
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with anonymous.session_transaction() as s:
+        s["csrf"] = "tok"  # past the CSRF check, still without a user
+    r = save_edit(anonymous, {"csrf": "tok", "c": home.id, "i": "e.ics", "title": "y",
+                              "etag": client.get_item_with_etag(home, "e.ics")[1]})
+    assert r.status_code == 401
+    assert client.get_item(home, "e.ics") == before
+
+
+def test_edit_cannot_reach_another_users_event(open_app, monkeypatch):
+    app = open_app  # Radicale would let bob write alice's items: only the app stops him
+    with monkeypatch.context() as m:
+        m.setattr("uuid.uuid4", lambda: "alice-only")
+        _, alices, private, before = saved_event(app, EVENT)
+    bob, bobs, own = calendar_of(app, "bob")
+    bobs.put_item(own, "e.ics", EVENT)
+    etag = alices.get_item_with_etag(private, "e.ics")[1]
+    fields = edit_fields(bob, own)
+    assert fields["etag"] == etag  # the same text, so only the path tells them apart
+
+    for cid, item in (("alice-only", "e.ics"), ("../alice/alice-only", "e.ics"),
+                      ("/alice/alice-only/", "e.ics"),
+                      (own.id, "../../alice/alice-only/e.ics")):
+        assert bob.get("/event/edit?" + urlencode({"c": cid, "i": item})).status_code == 404
+        assert save_edit(bob, fields, c=cid, i=item, title="y").status_code == 404, (cid, item)
+    assert alices.get_item(private, "e.ics") == before
+    assert save_edit(bob, fields, title="y").status_code == 302  # his own takes it
+    assert "SUMMARY:y" in bobs.get_item(own, "e.ics")
+    assert alices.get_item(private, "e.ics") == before
 
 
 def test_tasks_view(app):

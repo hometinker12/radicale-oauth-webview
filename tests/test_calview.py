@@ -1030,6 +1030,57 @@ def test_event_detail_of_event_that_cannot_be_shown_is_none(caplog):
     assert "can't show event, date out of range" in caplog.text
 
 
+def test_event_detail_of_only_changed_occurrences_is_not_editable():
+    item = ics(vevent("o", "Moved", "DTSTART:20261123T100000Z", None,
+                      "RECURRENCE-ID:20261123T090000Z"))
+    assert calview.event_detail(item, timezone.utc).editable is False
+    assert calview.event_to_edit(item, timezone.utc) is None
+
+
+def test_event_to_edit_reads_the_series_not_a_changed_occurrence():
+    # The changed occurrence comes first in the item.
+    item = ics(vevent("r", "Moved", "DTSTART:20261130T100000Z", None,
+                      "RECURRENCE-ID:20261130T090000Z"),
+               vevent("r", "Standup", *WEEKLY[:2], WEEKLY[2]))
+    e = calview.event_to_edit(item, timezone.utc)
+    assert (e.title, e.start_locked, e.repeats) == ("Standup", True, True)
+    assert calview.event_detail(item, timezone.utc).editable is True
+
+
+@pytest.mark.parametrize("rule, locked", [
+    ("RRULE:freq=weekly;count=3;interval=2;wkst=SU", False),
+    ("RRULE:FREQ=WEEKLY;BYDAY=MO", True),
+    ("RRULE:FREQ=MINUTELY;COUNT=3", True),
+    ("EXRULE:FREQ=WEEKLY", True),
+])
+def test_event_to_edit_locks_the_start_by_the_rule(rule, locked):
+    e = calview.event_to_edit(ics(vevent("r", "x", "DTSTART:20261123T090000Z", None, rule)),
+                              timezone.utc)
+    assert e.start_locked is locked
+
+
+@pytest.mark.parametrize("start, end, clamped", [
+    ("DTSTART:20261123T090000Z", "DTEND:20261123T090000Z", False),
+    ("DTSTART:20261123T090000Z", "DTEND;VALUE=DATE:20261123", True),
+    ("DTSTART:20261123T090000Z", "DTEND;VALUE=DATE:20261124", False),
+    ("DTSTART;VALUE=DATE:20261123", "DTEND:20261123T100000Z", True),
+    ("DTSTART;VALUE=DATE:20261123", "DTEND:20261124T100000Z", False),
+])
+def test_event_to_edit_says_when_the_stored_end_is_too_early_to_show(start, end, clamped):
+    e = calview.event_to_edit(ics(vevent("t", "x", start, end)), timezone.utc)
+    assert e.end_clamped is clamped
+
+
+@pytest.mark.parametrize("item", [
+    "not a calendar",
+    ics(vevent("t", "x", "DTSTART:99991231T230000Z", "DTEND:99991231T233000Z")),
+    ics(vevent("t", "x", "DTSTART:20261123T090000Z", None, "DTSTART:20261124T090000Z")),
+    ics("BEGIN:VEVENT\r\nUID:n\r\nSUMMARY:x\r\nEND:VEVENT"),
+], ids=["unparsable", "out of range", "two starts", "no start"])
+def test_event_to_edit_of_an_event_that_cannot_be_read_is_none(item):
+    assert calview.event_to_edit(item, ZoneInfo("Asia/Tokyo")) is None
+
+
 def _messages(caplog):
     return "".join(r.getMessage() for r in caplog.records)
 

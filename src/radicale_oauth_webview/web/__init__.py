@@ -113,6 +113,14 @@ def _back_url(origin: str, at: str, default_day: date) -> tuple[str, str]:
     return url_for("calendar", month=at), "Back to calendar"
 
 
+def _origin_args(origin: str, at: str) -> dict[str, str]:
+    """The query that carries the view and position to go back to on to another
+    page, empty unless _back_url() would use them."""
+    if (origin == "agenda" and edits.day_arg(at)) or (origin == "month" and _month_arg(at)):
+        return {"from": origin, "at": at}
+    return {}
+
+
 def _setup_vars(url: str) -> dict[str, Any]:
     """What the device setup help shows of RADICALE_URL, whole and in parts.
 
@@ -721,8 +729,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     def event():
         client = dav()
         coll = collection_or_404(client, request.args.get("c", ""))
+        item = request.args.get("i", "")
         try:
-            ics = client.get_item(coll, request.args.get("i", ""))
+            ics = client.get_item(coll, item)
         except (ValueError, DavNotFound):
             abort(404)
         zone = tz()
@@ -731,10 +740,14 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                                           request.args.get("rid"))
         if detail is None:
             abort(404)
-        back, back_label = _back_url(request.args.get("from", ""),
-                                     request.args.get("at", ""), detail.start)
+        origin, at = request.args.get("from", ""), request.args.get("at", "")
+        back, back_label = _back_url(origin, at, detail.start)
+        edit_url = None
+        if coll.events and detail.editable:
+            query: dict[str, Any] = _origin_args(origin, at)  # "from" can't be a keyword
+            edit_url = url_for("edit_event", c=coll.id, i=item, **query)
         return render_template("event.html", nav="calendar", e=detail, coll=coll,
-                               back=back, back_label=back_label,
+                               back=back, back_label=back_label, edit_url=edit_url,
                                when_text=fmt_range(detail.start, detail.end, detail.all_day,
                                                    prefs().clock24))
 
@@ -746,6 +759,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return render_template(
             "event_form.html", nav="calendar", calendars=[c for c in colls if c.events],
             values=values, zone=zone, error=error, back=back, back_label=back_label,
+            event=None, too_long=(), date_limits=True,
             max_text=edits.MAX_SHORT_TEXT, max_description=edits.MAX_DESCRIPTION), status
 
     @app.get("/event/new")
@@ -793,6 +807,83 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         if request.form.get("from") == "agenda":
             return redirect(url_for("agenda", start=f"{data.start:%Y-%m-%d}"))
         return redirect(url_for("calendar", month=f"{data.start:%Y-%m}"))
+
+    def _edit_form(coll: Collection, item: str, etag: str, current: edits.CurrentEvent,
+                   values: Mapping[str, str], zone: str, error: str = "", status: int = 200):
+        """The form for an existing event holding ``values``, its times read in
+        ``zone``."""
+        back, back_label = _back_url(values.get("from", ""), values.get("at", ""),
+                                     current.start)
+        starts = fmt_date(current.start) + (
+            " · all day" if current.all_day
+            else " · " + fmt_clock(current.start, prefs().clock24))
+        shown = current.fields()
+        return render_template(
+            "event_form.html", nav="calendar", event=current, coll=coll, item=item, etag=etag,
+            values=values, zone=zone, error=error, back=back, back_label=back_label,
+            starts=starts, too_long=current.too_long,
+            # A browser would refuse to send the form for a stored date outside them.
+            date_limits=all(edits.day_arg(shown[k]) for k in ("start_date", "end_date")),
+            max_text=edits.MAX_SHORT_TEXT, max_description=edits.MAX_DESCRIPTION), status
+
+    @app.get("/event/edit")
+    @login_required
+    def edit_event():
+        client = dav()
+        coll = collection_or_404(client, request.args.get("c", ""))
+        if not coll.events:
+            abort(404)
+        item = request.args.get("i", "")
+        try:
+            ics, etag = client.get_item_with_etag(coll, item)
+        except (ValueError, DavNotFound):
+            abort(404)
+        zone = tz()
+        with calview.expansion_turn():
+            current = calview.event_to_edit(ics, zone)
+        if current is None:
+            abort(404)
+        values = {**current.fields(),
+                  "from": request.args.get("from", ""), "at": request.args.get("at", "")}
+        return _edit_form(coll, item, etag, current, values, str(zone))
+
+    @app.post("/event/edit")
+    @login_required
+    def update_event():
+        client = dav()
+        coll = collection_or_404(client, request.form.get("c", ""))
+        if not coll.events:
+            abort(404)
+        item, ics, etag = _item_form(client, coll)
+        name = request.form.get("tz", "")
+        zone = ZoneInfo(name) if name in timezones else tz()
+        changed, error = None, ""
+        with calview.expansion_turn():
+            current = calview.event_to_edit(ics, zone)
+            if current is not None:
+                try:
+                    if name not in timezones:
+                        raise edits.FormError("Unknown timezone.")
+                    changed = edits.edit_event(ics, current, request.form, zone,
+                                               datetime.now(timezone.utc), calview.vtimezone)
+                except edits.FormError as e:
+                    error = str(e)
+                except (ValueError, OverflowError, RecursionError) as e:
+                    app.logger.warning("can't change event: %s", log_safe(str(e), 200))
+                    error = "This event can't be changed here. Use your calendar app."
+        if current is None:
+            abort(404)
+        if error:
+            return _edit_form(coll, item, etag, current, request.form, str(zone), error, 400)
+        if changed is None:
+            flash("No changes.")
+        else:
+            client.put_item(coll, item, changed, etag)  # refused if it changed since the read
+            audit("event-update", user(), collection=coll.id, item=item)
+            flash("Event saved.")
+        back, _ = _back_url(request.form.get("from", ""), request.form.get("at", ""),
+                            current.start)
+        return redirect(back)
 
     @app.get("/tasks")
     @login_required

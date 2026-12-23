@@ -55,6 +55,11 @@ All notable changes to this project are documented here. The format follows
 - Create events in the web view: all-day or with a start and end in your time zone, with a
   title, location and description. Each one is logged as an `audit action=event-create`
   line.
+- Edit events in the web view. Recurring events are edited as a whole series; data the web
+  view doesn't show is kept, apart from another client's formatted copy of a description,
+  or map point of a location, that you change. If an event's stored end is too early for
+  the form to show, changing the start also writes the end the form showed. Each change is
+  logged as an `audit action=event-update` line.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that
