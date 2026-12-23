@@ -14,6 +14,7 @@
     <nav>
       <a href="{{ url_for('calendar') }}" {% if nav == 'calendar' %}aria-current="page"{% endif %}>Calendar</a>
       <a href="{{ url_for('tasks') }}" {% if nav == 'tasks' %}aria-current="page"{% endif %}>Tasks</a>
+      <a href="{{ url_for('search') }}" {% if nav == 'search' %}aria-current="page"{% endif %}>Search</a>
       <a href="{{ url_for('settings') }}" {% if nav == 'settings' %}aria-current="page"{% endif %}>Settings</a>
     </nav>
     <form method="post" action="{{ url_for('logout') }}" class="signout">

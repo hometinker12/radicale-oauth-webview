@@ -6,6 +6,7 @@ from importlib.metadata import version
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import icalendar
 import pytest
 import vobject
 from dateutil.rrule import rrulestr
@@ -34,10 +35,10 @@ def vevent(uid, summary, start, end=None, extra=""):
     return "\n".join(lines)
 
 
-def expand(items, first=date(2026, 11, 1), last=date(2026, 12, 31)):
+def expand(items, first=date(2026, 11, 1), last=date(2026, 12, 31), **kwargs):
     start = datetime.combine(first, datetime.min.time(), NY)
     end = datetime.combine(last, datetime.min.time(), NY)
-    return calview.expand_events(items, COLL, start, end, NY)
+    return calview.expand_events(items, COLL, start, end, NY, **kwargs)
 
 
 def test_utc_event_converted_to_local():
@@ -493,6 +494,183 @@ def test_list_text_is_shortened_and_shared():
     events = expand([item])
     assert [len(e.summary) for e in events] == [calview.MAX_LIST_TEXT] * 3
     assert events[0].summary is events[1].summary is events[2].summary
+
+
+def found(items, match):
+    return [(e.item, e.start.day, e.summary) for e in expand(items, match=match)]
+
+
+def test_match_looks_at_title_location_and_description_ignoring_case():
+    day = "DTSTART:20261110T120000Z"
+    items = [
+        ("t.ics", ics(vevent("t", "Caf\u00e9 \u00c9T\u00c9", day))),
+        ("l.ics", ics(vevent("l", "Two", day, extra="LOCATION:Haupt Stra\u00dfe 1"))),
+        ("d.ics", ics(vevent("d", "Three", day,
+                             extra="DESCRIPTION:Bring the Passport\\, please"))),
+        ("n.ics", ics(vevent("n", "Four", day))),
+    ]
+    for match, item in (("\u00e9t\u00e9", "t.ics"), ("CAF\u00c9", "t.ics"),
+                        ("STRASSE 1", "l.ics"), ("stra\u00dfe 1", "l.ics"),
+                        ("passport, please", "d.ics")):
+        assert [f[0] for f in found(items, match)] == [item], match
+    assert found(items, "absent") == []
+    # One field has to hold the whole text.
+    assert found(items, "Two Haupt") == []
+    assert len(found(items, None)) == 4
+
+
+def test_match_reads_the_whole_of_a_long_value():
+    text = "x" * calview.MAX_LIST_TEXT + "needle"
+    for extra in (f"DESCRIPTION:{text}", f"LOCATION:{text}"):
+        item = ("a.ics", ics(vevent("a", "Long", "DTSTART:20261110T120000Z", extra=extra)))
+        assert [f[2] for f in found([item], "needle")] == ["Long"], extra[:12]
+    item = ("a.ics", ics(vevent("a", text, "DTSTART:20261110T120000Z")))
+    assert len(found([item], "needle")) == 1
+
+
+def test_match_takes_a_changed_occurrence_by_its_own_text():
+    item = ("r.ics", ics(
+        vevent("r", "Standup", "DTSTART:20261102T120000Z", extra="RRULE:FREQ=WEEKLY;COUNT=3"),
+        vevent("r", "Retro", "DTSTART:20261109T120000Z",
+               extra="RECURRENCE-ID:20261109T120000Z")))
+    assert found([item], "retro") == [("r.ics", 9, "Retro")]
+    assert sorted(found([item], "standup")) == [("r.ics", 2, "Standup"), ("r.ics", 16, "Standup")]
+
+
+def test_match_reads_each_text_of_a_repeated_property():
+    item = ("a.ics", ics(vevent("a", "First", "DTSTART:20261110T120000Z",
+                                extra="SUMMARY:Second")))
+    assert len(found([item], "second")) == 1
+    assert found([item], "vtext") == []  # not the list's repr
+
+
+def test_match_does_not_find_the_placeholder_title():
+    item = ("a.ics", ics("BEGIN:VEVENT\nUID:a\nDTSTAMP:20260101T000000Z\n"
+                         "DTSTART:20261110T120000Z\nEND:VEVENT"))
+    assert [f[2] for f in found([item], None)] == ["(no title)"]
+    assert found([item], "title") == []
+
+
+def test_match_expands_only_the_items_that_can_match(monkeypatch):
+    # Expanded, the first would use up time and the second be counted as skipped.
+    items = [(f"{uid}.ics", ics(vevent(uid, summary, "DTSTART:20261102T120000Z", extra=rule)))
+             for uid, summary, rule in (("s", "Standup", "RRULE:FREQ=DAILY"),
+                                        ("b", "Burst", "RRULE:FREQ=MINUTELY"),
+                                        ("d", "Dentist", ""))]
+    occurrences = calview._occurrences
+    expanded = []
+
+    def watched(cal, *args, **kwargs):
+        expanded.append(str(cal.walk("VEVENT")[0]["UID"]))
+        return occurrences(cal, *args, **kwargs)
+
+    monkeypatch.setattr(calview, "_occurrences", watched)
+    skipped = calview.Skipped()
+    assert [e.item for e in expand(items, match="dentist", skipped=skipped)] == ["d.ics"]
+    assert expanded == ["d"] and skipped.items == 0
+
+
+def test_match_allows_more_occurrences_of_an_item(caplog, monkeypatch):
+    monkeypatch.setattr(calview, "MAX_OCCURRENCES", 2)
+    monkeypatch.setattr(calview, "MAX_SEARCH_OCCURRENCES", 4)
+
+    def count(times, match):
+        item = ("a.ics", ics(vevent("a", "Pills", "DTSTART:20261102T120000Z",
+                                    extra=f"RRULE:FREQ=DAILY;COUNT={times}")))
+        skipped = calview.Skipped()
+        return len(expand([item], match=match, skipped=skipped)), skipped.items
+
+    assert count(4, "pills") == (4, 0)
+    assert count(4, None) == (0, 1)
+    assert count(5, "pills") == (0, 1)
+    assert "skipping item a.ics: more than 4 occurrences" in caplog.text
+
+
+def test_match_reads_a_text_shared_by_occurrences_once(monkeypatch):
+    # The search runs outside the item's time limit: a long description read
+    # for every occurrence would not be stopped.
+    reads = []
+
+    class Watched(icalendar.vText):
+        def __str__(self):
+            reads.append(1)
+            return super().__str__()
+
+    parse = calview._parse
+
+    def watched_parse(text):
+        cal = parse(text)
+        cal.walk("VEVENT")[0]["DESCRIPTION"] = Watched("Bring the passport")
+        return cal
+
+    monkeypatch.setattr(calview, "_parse", watched_parse)
+    item = ("a.ics", ics(vevent("a", "Trip", "DTSTART:20261102T120000Z",
+                                extra="RRULE:FREQ=DAILY;COUNT=20\nDESCRIPTION:x")))
+    assert len(expand([item], match="passport")) == 20
+    assert len(reads) == 1
+
+
+SEARCH_TODAY = date(2026, 11, 15)
+
+
+def hit(item, start, end=None, coll=COLL):
+    """An Event as search_results() reads it: all-day for a date, else timed."""
+    all_day = not isinstance(start, datetime)
+    if end is None:
+        end = start + (timedelta(days=1) if all_day else timedelta(hours=1))
+    return calview.Event(summary=item, start=start, end=end, all_day=all_day, location="",
+                         recurring=False, collection=coll, item=item)
+
+
+def shown(events, limit=200):
+    results, left_out = calview.search_results(events, SEARCH_TODAY, limit)
+    return [(e.item, e.start) for e in results], left_out
+
+
+def test_search_results_show_each_item_once_at_its_next_occurrence_else_its_latest():
+    weekly = [hit("weekly", date(2026, 11, d)) for d in (23, 2, 16, 9)]
+    ended = [hit("ended", date(2026, 10, d)) for d in (12, 26, 19)]
+    later = hit("later", date(2027, 1, 1))
+    assert shown([later, *weekly, *ended]) == ([
+        ("ended", date(2026, 10, 26)), ("weekly", date(2026, 11, 16)),
+        ("later", date(2027, 1, 1))], 0)
+    # The same item name in another calendar is another item.
+    other = Collection("c2", "/alice/c2/", "Work", "#ff0000", True, False, False)
+    assert len(shown([later, hit("later", date(2027, 1, 1), coll=other)])[0]) == 2
+
+
+def test_search_results_take_an_event_that_still_runs_today_as_next():
+    def at(day, hour=0):
+        return datetime(2026, 11, day, hour, tzinfo=NY)
+
+    next_week = date(2026, 11, 22)
+    for start, end, running in (
+            (date(2026, 11, 14), date(2026, 11, 16), True),
+            (date(2026, 11, 14), date(2026, 11, 15), False),  # DTEND is the day after
+            (at(14, 23), at(15, 1), True),
+            (at(14, 23), at(15), False),  # over at midnight
+            (at(15), at(15), True),  # no length, today
+            (at(14, 9), at(14, 9), False)):
+        first = shown([hit("a", start, end), hit("a", next_week)])[0]
+        assert first == [("a", start if running else next_week)], (start, end)
+
+
+def test_search_results_sort_all_day_and_timed_events_by_start():
+    events = [hit("c", date(2026, 11, 21)),
+              hit("b", datetime(2026, 11, 20, 9, tzinfo=NY)),
+              hit("a", date(2026, 11, 20)),
+              hit("d", datetime(2026, 11, 20, 8, tzinfo=NY))]
+    assert [item for item, _ in shown(events)[0]] == ["a", "d", "b", "c"]
+
+
+def test_search_results_over_the_limit_keep_the_next_then_the_latest_past():
+    events = [hit(f"d{d}", date(2026, 11, d)) for d in (1, 5, 10, 16, 20, 25)]
+    assert [item for item, _ in shown(events, 6)[0]] == ["d1", "d5", "d10", "d16", "d20", "d25"]
+    assert shown(events, 6)[1] == 0
+    results, left_out = shown(events, 4)
+    assert [item for item, _ in results] == ["d10", "d16", "d20", "d25"] and left_out == 2
+    results, left_out = shown(events, 2)
+    assert [item for item, _ in results] == ["d16", "d20"] and left_out == 4
 
 
 def test_month_grid_shape_and_week_start():

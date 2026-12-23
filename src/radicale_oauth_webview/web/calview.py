@@ -38,6 +38,8 @@ MAX_SPAN_DAYS = 366
 # reaches them sooner. expansion_turn() keeps the threads of one process from
 # expanding at once; rendering in other threads can still slow a turn a little.
 MAX_OCCURRENCES = 2000         # per item in the requested range
+MAX_SEARCH_OCCURRENCES = 5000  # the same for a search, whose range is three years:
+                               # four times a day is under 4,400
 MAX_DATES_PER_PERIOD = 20_000  # bound on the dates one pass may build (counted
                                # conservatively), and on BYHOUR x BYMINUTE x
                                # BYSECOND times per item
@@ -347,16 +349,19 @@ def _check_rule_times(cal: icalendar.Calendar) -> None:
 
 
 def _occurrences(cal: icalendar.Calendar, range_start: datetime,
-                 range_end: datetime, component: str = "VEVENT") -> list:
+                 range_end: datetime, component: str = "VEVENT",
+                 limit: Optional[int] = None) -> list:
     """recurring_ical_events' between(), built one occurrence at a time so the
-    limits stop it early."""
+    limits stop it early. ``limit`` is MAX_OCCURRENCES unless given."""
+    if limit is None:
+        limit = MAX_OCCURRENCES
     _check_rule_times(cal)
     query = recurring_ical_events.of(cal, components=(component,))
     comps: list = []
     for series in query.series:
         for occurrence in series.between(range_start, range_end):
-            if len(comps) == MAX_OCCURRENCES:
-                raise ExpansionLimit(f"more than {MAX_OCCURRENCES} occurrences")
+            if len(comps) == limit:
+                raise ExpansionLimit(f"more than {limit} occurrences")
             _check_deadline()
             comps.append(occurrence.as_component(query.keep_recurrence_attributes))
     return comps
@@ -365,8 +370,14 @@ def _occurrences(cal: icalendar.Calendar, range_start: datetime,
 def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
                   range_start: datetime, range_end: datetime, tz: tzinfo,
                   deadline: Optional[float] = None,
-                  skipped: Optional[Skipped] = None) -> list[Event]:
+                  skipped: Optional[Skipped] = None,
+                  match: Optional[str] = None) -> list[Event]:
     """Occurrences in [range_start, range_end).
+
+    With ``match``, only those whose own SUMMARY, LOCATION or DESCRIPTION, in
+    full, holds that text, ignoring case. An item in which no VEVENT does is
+    not expanded, and not counted as skipped; the others may have up to
+    MAX_SEARCH_OCCURRENCES occurrences.
 
     An item that goes over a limit above is skipped with a warning. Pass the
     same page_deadline() to every call for a page: once it passes, the
@@ -376,6 +387,8 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
     if skipped is None:
         skipped = Skipped()
     events = []
+    needle = None if match is None else match.casefold()
+    limit = None if match is None else MAX_SEARCH_OCCURRENCES
     items = list(items)
     for n, (item, ics) in enumerate(items):
         if deadline is not None and monotonic() > deadline:  # don't even parse the rest
@@ -387,9 +400,31 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
         if cal is None:
             skipped.items += 1
             continue
+        # Search each value once: occurrences share them, and a long
+        # description times every occurrence would be slow.
+        found: dict[int, tuple[object, bool]] = {}
+
+        def matches(comp, needle: str) -> bool:
+            for name in ("SUMMARY", "LOCATION", "DESCRIPTION"):
+                value = comp.get(name)
+                if value is None:
+                    continue
+                if id(value) not in found:  # noqa: B023
+                    # A list if the property is there more than once.
+                    values = value if isinstance(value, list) else [value]
+                    found[id(value)] = (value, any(needle in str(v).casefold()  # noqa: B023
+                                                   for v in values))
+                if found[id(value)][1]:  # noqa: B023
+                    return True
+            return False
+
+        # Expanding is the slow part, so an item that can't match isn't: it
+        # would use up the page's time for the items that can.
+        if needle is not None and not any(matches(c, needle) for c in cal.walk("VEVENT")):
+            continue
         try:
             with _item_deadline(deadline):
-                comps = _occurrences(cal, range_start, range_end)
+                comps = _occurrences(cal, range_start, range_end, limit=limit)
         except ExpansionLimit as e:
             log.warning("skipping item %s: %s", log_safe(item), _err(e))
             skipped.items += 1
@@ -415,6 +450,8 @@ def expand_events(items: Iterable[tuple[str, str]], coll: Collection,
 
         unusable = False  # an occurrence without a start
         for comp in comps:
+            if needle is not None and not matches(comp, needle):
+                continue
             times = event_times(comp, tz)
             if times is None:
                 unusable = True
@@ -500,6 +537,44 @@ def agenda(events: Iterable[Event], first: date, last: date,
            skipped: Optional[Skipped] = None) -> list[tuple[date, list[Event]]]:
     by_day = _by_day(events, first, last, skipped)
     return [(d, sorted(by_day[d], key=lambda e: e.sort_key)) for d in sorted(by_day)]
+
+
+# -- search ----------------------------------------------------------------------
+
+def _start_order(e: Event) -> tuple:
+    return (_first_day(e), e.sort_key)
+
+
+def _not_over(e: Event, today: date) -> bool:
+    """Whether the event starts today or later, or still runs today."""
+    if e.all_day:
+        return e.end > today
+    start, end = cast(datetime, e.start), cast(datetime, e.end)
+    return start.date() >= today or end > datetime.combine(today, time(), end.tzinfo)
+
+
+def search_results(events: Iterable[Event], today: date,
+                   limit: int) -> tuple[list[Event], int]:
+    """One occurrence of each item in ``events``, sorted by start, and how many
+    more there were than ``limit``.
+
+    An item stands for its next occurrence that isn't over before today, or
+    else its latest one. Over the limit, the next ones stay, soonest first,
+    then the latest of the past ones.
+    """
+    ahead: dict[tuple[str, str], Event] = {}
+    past: dict[tuple[str, str], Event] = {}
+    for e in events:
+        key = (e.collection.id, e.item)
+        if _not_over(e, today):
+            if key not in ahead or _start_order(e) < _start_order(ahead[key]):
+                ahead[key] = e
+        elif key not in past or _start_order(e) > _start_order(past[key]):
+            past[key] = e
+    ranked = sorted(ahead.values(), key=_start_order)
+    ranked += sorted((e for key, e in past.items() if key not in ahead),
+                     key=_start_order, reverse=True)
+    return sorted(ranked[:limit], key=_start_order), max(0, len(ranked) - limit)
 
 
 # -- single event ----------------------------------------------------------------

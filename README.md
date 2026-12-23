@@ -28,6 +28,10 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
   (a recurring task shows its next open occurrence). Show or hide calendars in the month
   and agenda views; the choice is saved per user.
   Works on phones. No JavaScript.
+- **Search**: events by title, location and description, from one year back to two years
+  ahead, in all your calendars, hidden ones too. The search term is part of the page's
+  address: the web image's access log leaves query strings out, but a reverse proxy's log
+  and the browser's history may keep it.
 - **Settings**: create, rename, recolor and delete calendars, task lists and address books;
   export each one as an `.ics` or `.vcf` file;
   import such a file (up to 2 MiB and 2000 entries) into a new one;

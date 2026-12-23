@@ -159,6 +159,8 @@ def test_anonymous_redirected_to_login(app):
     assert c.get("/calendar").status_code == 302
     r = c.get("/settings/collections/anything/export")
     assert r.status_code == 302 and r.headers["Location"] == "/"
+    r = c.get("/search?q=dentist")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
     assert c.post("/settings/collections", data={"csrf": "tok"}).status_code == 400
 
 
@@ -2095,8 +2097,9 @@ def _snapshot(app, user):
             for c in client.list_collections()]
 
 
-def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
+def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app, monkeypatch):
     app = open_app
+    freeze_today(monkeypatch)  # for /search, which looks from today
     bob = signed_in(app, "bob")
     make_calendar(bob, "Bob's secret cal")
     make_calendar(bob, "Bob's secret list", "tasks")
@@ -2126,12 +2129,15 @@ def test_web_app_keeps_users_apart_when_radicale_allows_everything(open_app):
 
     def pages_hide_bobs_data():
         for url in ("/calendar?month=2026-11", "/agenda?start=2026-11-20", "/tasks",
-                    "/settings", "/collections.css"):
+                    "/settings", "/collections.css", "/search?q=Main+St",
+                    "/search?q=private"):
             r = alice.get(url)
             assert r.status_code == 200, url
             for secret in (b"Bob", b"Bobs-private", cal.id.encode(), lst.id.encode(),
                            book.id.encode(), b"bob"):
                 assert secret not in r.data, (url, secret)
+        # Bob's event has this location too: the search finds alice's only.
+        assert b"Dentist" in alice.get("/search?q=Main+St").data
 
     pages_hide_bobs_data()
 
@@ -2241,15 +2247,18 @@ def test_collection_name_is_escaped_on_every_page_that_shows_it(app):
         assert_escaped(r.data)
 
 
-def test_collection_name_is_escaped_in_the_event_page(app):
+def test_collection_name_is_escaped_in_the_event_page(app, monkeypatch):
+    freeze_today(monkeypatch)
     c = signed_in(app)
     make_calendar(c, EVIL)
     client = dav_for(app)
     client.put_item(client.list_collections()[0], "e1.ics", EVENT)
     assert_escaped(c.get(event_href(c.get("/calendar?month=2026-11").data)).data)
+    assert_escaped(c.get("/search?q=dentist").data)
 
 
-def test_event_fields_from_radicale_are_escaped_on_every_page(app):
+def test_event_fields_from_radicale_are_escaped_on_every_page(app, monkeypatch):
+    freeze_today(monkeypatch)
     c = signed_in(app)
     make_calendar(c, "Home")
     client = dav_for(app)
@@ -2263,6 +2272,7 @@ def test_event_fields_from_radicale_are_escaped_on_every_page(app):
     month = c.get("/calendar?month=2026-11").data
     assert_escaped(month, 2)  # the chip's title attribute and its text
     assert_escaped(c.get("/agenda?start=2026-11-20").data, 2)  # summary and location
+    assert_escaped(c.get("/search?q=x-evil").data, 2)  # summary and location
     detail = c.get(event_href(month)).data
     assert_escaped(detail, 5)  # title, heading, location, link and description
     assert b"http://example.com/" + EVIL_HTML in detail
@@ -2559,6 +2569,217 @@ def test_visibility_form_returns_to_its_view(app, monkeypatch, form, location):
     assert r.status_code == 302 and r.headers["Location"] == location
 
 
+def freeze_today(monkeypatch):
+    """The app's clock reads noon on 2026-11-15; sessions keep the real time."""
+    class Meta(type):
+        def __instancecheck__(cls, value):  # for the app's own isinstance() checks
+            return isinstance(value, datetime)
+
+    class Clock(datetime, metaclass=Meta):
+        combine = datetime.combine
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 15, 12, tzinfo=tz)
+
+    monkeypatch.setattr(web, "datetime", Clock)
+    monkeypatch.setattr(web, "time_now", lambda: int(time.time()))
+
+
+def all_day(uid, day, extra=""):
+    return (f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:{uid}\r\n"
+            f"DTSTART;VALUE=DATE:{day}\r\n{extra}END:VEVENT\r\n")
+
+
+def results(client, q):
+    """(date, time, title) of each row on the search page for q."""
+    r = client.get("/search", query_string={"q": q})
+    assert r.status_code == 200
+    rows = re.findall(r'<span class="date">([^<]*)</span>\s*<span class="time">([^<]*)</span>\s*'
+                      r'<span class="what">([^<]*)', r.get_data(as_text=True))
+    return [tuple(html.unescape(v).strip() for v in row) for row in rows]
+
+
+def test_search_finds_events_in_every_calendar_and_states_the_range(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c, _, work = two_calendars(app)
+    assert b'<a href="/search" >Search</a>' in c.get("/tasks").data
+    assert update_legend(c, "/calendar?month=2026-11", "Home").status_code == 302  # hides Work
+    assert app.test_store.hidden_calendars("alice") == {work.id}
+
+    page = c.get("/search?q=+MAIN+st+").get_data(as_text=True)
+    assert ("Searching events from Sat, Nov 15, 2025 to Tue, Nov 14, 2028 in all your calendars."
+            in page)
+    assert 'name="q" value="MAIN st" maxlength="100"' in page
+    assert '<a href="/search" aria-current="page">Search</a>' in page
+    assert results(c, "main st") == [("Fri, Nov 27, 2026", "3pm", "Dentist <b>"),
+                                     ("Fri, Nov 27, 2026", "3pm", "Standup <b>")]
+    assert "\u00b7 Home</span>" in page and "\u00b7 Work</span>" in page
+    assert results(c, "standup") == [("Fri, Nov 27, 2026", "3pm", "Standup <b>")]
+
+    # A row opens its event, whose link back goes to the event's month.
+    href = event_href(c.get("/search?q=standup").data)
+    assert back_link(c, href) == (b"/calendar?month=2026-11", b"Back to calendar")
+
+
+def test_search_looks_from_one_year_back_to_two_years_ahead(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    assert import_file(c, ics_file(
+        all_day("edge-before", "20251114"), all_day("edge-first", "20251115"),
+        all_day("edge-last", "20281114"), all_day("edge-after", "20281115"),
+        # In New York, 23:00 on the last day and 00:00 on the day after it.
+        vevent("edge-late").replace("DTSTART:20260301T100000Z", "DTSTART:20281115T040000Z"),
+        vevent("edge-next").replace("DTSTART:20260301T100000Z", "DTSTART:20281115T050000Z"),
+    )).status_code == 302
+    assert [title for _, _, title in results(c, "edge")] == [
+        "edge-first", "edge-last", "Event edge-late"]
+
+
+def test_search_shows_a_recurring_event_once_at_its_next_occurrence(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    assert import_file(c, ics_file(
+        all_day("gym weekly", "20261102", "RRULE:FREQ=WEEKLY\r\n"),
+        all_day("gym ended", "20261001", "RRULE:FREQ=WEEKLY;COUNT=3\r\n"),
+        all_day("gym once", "20261201"),
+    )).status_code == 302
+    assert results(c, "gym") == [("Thu, Oct 15, 2026", "All day", "gym ended"),
+                                 ("Mon, Nov 16, 2026", "All day", "gym weekly"),
+                                 ("Tue, Dec 1, 2026", "All day", "gym once")]
+    page = c.get("/search?q=gym").get_data(as_text=True)
+    assert page.count('<span class="badge">Repeats</span>') == 2
+
+
+def test_search_says_when_there_are_more_results_than_it_shows(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    assert import_file(c, ics_file(*(all_day(f"party {n}", "20261201")
+                                     for n in range(200)))).status_code == 302
+    assert len(results(c, "party")) == 200
+    assert b"matching events" not in c.get("/search?q=party").data
+
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "old.ics",
+                    ics_file(all_day("party old", "20260101")))
+    rows = results(c, "party")
+    # The past one is left out, though it starts before all the others.
+    assert len(rows) == 200 and {day for day, _, _ in rows} == {"Tue, Dec 1, 2026"}
+    assert (b"Showing 200 of 201 matching events, upcoming ones first."
+            in c.get("/search?q=party").data)
+
+
+def test_search_text_is_escaped(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    page = c.get("/search", query_string={"q": "<script>alert(1)</script>"}).get_data(as_text=True)
+    assert "<script" not in page
+    escaped = "&lt;script&gt;alert(1)&lt;/script&gt;"
+    assert f'value="{escaped}"' in page
+    assert f"No events match \u201c{escaped}\u201d." in page
+    assert_escaped(c.get("/search", query_string={"q": EVIL}).data, 2)
+
+
+def test_search_text_is_cut_to_100_characters(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    assert import_file(c, ics_file(all_day("a" * 100, "20261201"))).status_code == 302
+    long = "a" * 100 + "zzz"
+    assert len(results(c, long)) == 1
+    page = c.get("/search", query_string={"q": long}).get_data(as_text=True)
+    assert f'value="{"a" * 100}"' in page and "zzz" not in page
+
+
+@pytest.mark.parametrize("url", ["/search", "/search?q=", "/search?q=+++"])
+def test_search_without_text_shows_only_the_form(app, monkeypatch, url):
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    methods = []
+    request = DavClient._request
+
+    def watched(self, method, *args, **kwargs):
+        methods.append(method)
+        return request(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(DavClient, "_request", watched)
+    page = c.get(url).get_data(as_text=True)
+    assert 'type="search" name="q" value=""' in page
+    assert "Dentist" not in page and "No events match" not in page
+    assert "REPORT" not in methods
+
+
+def test_search_says_when_an_item_could_not_be_searched(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    client.put_item(cal, "e1.ics", EVENT)
+    assert b"couldn't be shown" not in c.get("/search?q=dentist").data
+    client.put_item(cal, "burst.ics", EVENT.replace("UID:e1", "UID:burst").replace(
+        "END:VEVENT", "RRULE:FREQ=MINUTELY\r\nEND:VEVENT"))
+    page = c.get("/search?q=dentist").get_data(as_text=True)
+    assert "1 item couldn't be shown." in page
+    assert results(c, "dentist") == [("Fri, Nov 27, 2026", "3pm", "Dentist <b>")]
+
+
+def test_search_finds_a_twice_daily_event(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    # About 2,190 occurrences in the search range: more than a page allows.
+    pills = vevent("pills", "RRULE:FREQ=DAILY;BYHOUR=8,20\r\n").replace("20260301", "20250101")
+    assert import_file(c, ics_file(pills)).status_code == 302
+    assert [title for _, _, title in results(c, "pills")] == ["Event pills"]
+    assert b"couldn't be shown" not in c.get("/search?q=pills").data
+
+
+def test_search_stops_at_the_page_deadline_and_says_so(app, monkeypatch):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    client.put_item(client.list_collections()[0], "e1.ics", EVENT)
+    assert len(results(c, "dentist")) == 1
+    # A second in the past: Windows clocks before Python 3.13 tick every 15 ms.
+    monkeypatch.setattr(calview, "page_deadline", lambda: time.monotonic() - 1)
+    assert results(c, "dentist") == []
+    page = c.get("/search?q=dentist").get_data(as_text=True)
+    assert "1 item couldn't be shown." in page
+    assert "No match for \u201cdentist\u201d in the events that could be searched." in page
+    assert "No events match" not in page
+
+
+def test_search_text_is_not_logged(app, monkeypatch, caplog):
+    freeze_today(monkeypatch)
+    c = signed_in(app)
+    make_calendar(c, "Home")
+    client = dav_for(app)
+    cal = client.list_collections()[0]
+    term = "zq-private-term"
+    client.put_item(cal, "e1.ics", EVENT.replace("Main St", term))
+    client.put_item(cal, "burst.ics", EVENT.replace("UID:e1", "UID:burst").replace(
+        "Main St", term).replace("END:VEVENT", "RRULE:FREQ=MINUTELY\r\nEND:VEVENT"))
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger=app.logger.name)  # the app sets its own
+
+    caplog.clear()
+    assert len(results(c, term)) == 1
+    assert "skipping item burst.ics" in caplog.text
+    assert term not in caplog.text.lower()
+
+    def fail(*args):
+        raise DavError("no answer")
+
+    monkeypatch.setattr(DavClient, "events", fail)
+    caplog.clear()
+    assert c.get("/search", query_string={"q": term}).status_code == 502
+    assert "calendar server error" in caplog.text
+    assert term not in caplog.text.lower()
+
+
 @pytest.mark.parametrize("month", ["2026-05\n", "\uff12\uff10\uff12\uff16-\uff10\uff15"])
 def test_calendar_month_param_must_match_exactly(app, month):
     c = signed_in(app)
@@ -2797,6 +3018,7 @@ def test_pages_say_when_items_cannot_be_shown(app, monkeypatch):
 
 
 def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
+    freeze_today(monkeypatch)
     c = signed_in(app)
     make_calendar(c, "Home")
     make_calendar(c, "Chores", "tasks")
@@ -2822,6 +3044,7 @@ def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
     for path, shown in (("/calendar?month=2026-11", "Dentist"),
                         ("/agenda?start=2026-11-20", "Dentist"),
                         (f"/event?c={home.id}&i=e1.ics", "Dentist"),
+                        ("/search?q=dentist", "Dentist"),
                         ("/tasks", "Buy milk")):
         parsed.clear()
         requested.clear()

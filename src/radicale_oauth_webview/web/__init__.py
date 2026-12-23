@@ -52,6 +52,9 @@ from radicale_oauth_webview.web.logsafe import log_safe
 from radicale_oauth_webview.store import MAX_LABEL_LEN, Store, UserSettings, valid_username
 
 MAX_COLLECTION_NAME = 80
+MAX_SEARCH_TEXT = 100  # characters of a search; the rest is cut off
+MAX_SEARCH_RESULTS = 200
+SEARCH_BACK, SEARCH_AHEAD = timedelta(days=365), timedelta(days=730)  # from today
 SESSION_MAX_AGE = timedelta(hours=12)  # from sign-in, however active the session
 MAX_REQUEST_BODY = 64 * 1024  # every form but the import is a few short fields
 MAX_IMPORT_BYTES = 2 * 1024 * 1024  # of the uploaded file
@@ -494,8 +497,8 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return "Expired" if entry.expired else ts(entry.expires_at)
 
     @app.template_global()
-    def event_url(e, origin: str, at: str) -> str:
-        """The event's page, with the view and position to go back to."""
+    def event_url(e, origin: Optional[str] = None, at: Optional[str] = None) -> str:
+        """The event's page, with the view and position to go back to, if any."""
         start = e.start.isoformat()
         back: dict[str, Any] = {"from": origin, "at": at}  # "from" can't be a keyword
         return url_for("event", c=e.collection.id, i=e.item, start=start,
@@ -645,14 +648,15 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         return Response("\n".join(lines) + "\n", mimetype="text/css")
 
     def _load_events(client: DavClient, colls, start: datetime, end: datetime,
-                     skipped: calview.Skipped):
+                     skipped: calview.Skipped, match: Optional[str] = None):
         fetched = [(c, client.events(c, start, end)) for c in colls]
         events = []
         zone = tz()
         # After fetching: Radicale's time doesn't count against the page.
         with calview.expansion_turn() as deadline:
             for c, items in fetched:
-                events += calview.expand_events(items, c, start, end, zone, deadline, skipped)
+                events += calview.expand_events(items, c, start, end, zone, deadline, skipped,
+                                                match)
         return events
 
     @app.get("/calendar")
@@ -761,6 +765,28 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
                 lists.append((c, [t for t in items if not t.completed],
                               [t for t in items if t.completed]))
         return render_template("tasks.html", nav="tasks", lists=lists, skipped=skipped)
+
+    @app.get("/search")
+    @login_required
+    def search():
+        q = request.args.get("q", "").strip()[:MAX_SEARCH_TEXT]
+        zone = tz()
+        today = datetime.now(zone).date()
+        first, last = today - SEARCH_BACK, today + SEARCH_AHEAD
+        skipped = calview.Skipped()
+        results: list[calview.Event] = []
+        left_out = 0
+        if q:
+            client = dav()
+            # Hidden calendars too: hiding one only tidies the month and agenda.
+            cals = [c for c in client.list_collections() if c.events]
+            events = _load_events(client, cals, datetime.combine(first, time(), zone),
+                                  datetime.combine(last + timedelta(days=1), time(), zone),
+                                  skipped, match=q)
+            results, left_out = calview.search_results(events, today, MAX_SEARCH_RESULTS)
+        return render_template("search.html", nav="search", q=q, q_max=MAX_SEARCH_TEXT,
+                               first=first, last=last, results=results, left_out=left_out,
+                               skipped=skipped)
 
     # -- settings -------------------------------------------------------------------
 

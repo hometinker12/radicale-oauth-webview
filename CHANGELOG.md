@@ -48,6 +48,7 @@ All notable changes to this project are documented here. The format follows
 - Import an `.ics` or `.vcf` file (up to 2 MiB and 2000 entries) into a new calendar, task
   list or address book. A reverse proxy that limits request bodies must allow just over
   2 MiB to the web app.
+- Search events by title, location and description, from one year back to two years ahead.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that
