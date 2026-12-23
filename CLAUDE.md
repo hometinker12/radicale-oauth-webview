@@ -156,8 +156,8 @@ the change waits for the person to decide.
   data that came from Radicale, the identity provider, or a form.
 - **Isolation**: routes resolve collections only through `DavClient.get_collection()`
   for the signed-in user, and item names are validated before use. Never build a DAV
-  path from raw request input. Radicale's `owner_only` rights are a second layer, not
-  the only one.
+  path from raw request input. The `owner_only` rights that
+  `radicale_oauth_webview.rights` builds on are a second layer, not the only one.
 - **Service credential**: computed per request from `RADICALE_APPPASS_SERVICE_SECRET`
   and the session user. It is never stored, logged, rendered or sent to a browser.
 - **App passwords**: generated server-side, shown once, stored only as SHA-256 digests,
@@ -172,10 +172,14 @@ the change waits for the person to decide.
 
 - Radicale rejects unknown options in its config file, so plugin settings come from
   environment variables (`RADICALE_APPPASS_*`), not `[auth]` options.
-- `BaseAuth.login()` applies `lc_username` and `strip_domain` before calling `_login()`.
+- `BaseAuth.login()` applies `lc_username` and `strip_domain` before calling the plugin.
   Do not reimplement those in the plugin.
+- Radicale 3.9 and later call the plugin's `_login_ext_with_groups()`, which also returns
+  the login's groups; read-only app passwords depend on them. Older versions call
+  `_login()`, which passes the login on to that method and refuses one that has a group.
+  Put login changes in `_check()` or `_login_ext_with_groups()`, not in `_login()`.
 - Radicale versions newer than 3.9.2 do not pad failed logins for third-party backends,
-  so the plugin's `_login()` pads them itself with Radicale's `[auth]
+  so the plugin's `_login_ext_with_groups()` pads them itself with Radicale's `[auth]
   failed_auth_delay_*` options, and falls back to their defaults on older Radicale.
 - Radicale's `script_name` only applies to proxied requests. The web app calls Radicale
   directly on the internal network with plain paths. Keep both cases working.
