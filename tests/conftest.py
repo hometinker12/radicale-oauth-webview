@@ -28,11 +28,17 @@ def _serve_radicale(tmp_path, monkeypatch, rights, sections=None):
     db = str(tmp_path / "apppass.db")
     monkeypatch.setenv("RADICALE_APPPASS_DB", db)
     monkeypatch.setenv("RADICALE_APPPASS_SERVICE_SECRET", SERVICE_SECRET)
+    # Radicale syncs each write to disk while it holds its storage lock, so requests at
+    # the same time wait for each other, for seconds on a busy disk. This data is thrown
+    # away. Before Radicale 3.9.3 the option's name starts with a "_".
+    fsync = "filesystem_fsync"
+    if fsync not in config.DEFAULT_CONFIG_SCHEMA["storage"]:
+        fsync = "_filesystem_fsync"
     configuration = config.load()
     configuration.update({
         "auth": {"type": "radicale_oauth_webview.auth", "delay": "0", "lc_username": "True"},
         "rights": {"type": rights},
-        "storage": {"filesystem_folder": str(tmp_path / "collections")},
+        "storage": {"filesystem_folder": str(tmp_path / "collections"), fsync: "False"},
         "logging": {"level": "warning"},
         **(sections or {}),
     }, "test", privileged=True)
