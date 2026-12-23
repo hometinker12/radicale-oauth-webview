@@ -28,3 +28,8 @@ updates:
     target-branch: dev
     schedule: { interval: weekly }
     commit-message: { prefix: ci, include: scope }
+    groups:
+      # Minor and patch updates share one pull request; each major gets its own.
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
