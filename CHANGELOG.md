@@ -90,6 +90,9 @@ All notable changes to this project are documented here. The format follows
   the health check (each worker handles four at a time). Calendar data is read one
   request at a time in each worker, and a worker that takes more than 30 seconds to read
   it is restarted.
+- Both containers refuse to start, with a clear error, when
+  `RADICALE_APPPASS_SERVICE_SECRET` is not valid UTF-8. Before, they started and then
+  failed on every request the web app made to Radicale.
 
 ## [0.1.3] - 2026-12-12
 

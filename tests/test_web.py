@@ -95,6 +95,14 @@ def test_short_secret_key_from_environment_is_refused(tmp_path, monkeypatch):
     assert create_app().secret_key == "k" * 40
 
 
+def test_service_secret_that_is_not_utf8_is_refused(tmp_path):
+    cfg = {**BASE_CFG, "DB_PATH": str(tmp_path / "a.db"),
+           "RADICALE_INTERNAL_URL": "http://192.0.2.1:5232"}
+    with pytest.raises(RuntimeError, match="SERVICE_SECRET must be valid UTF-8"):
+        create_app({**cfg, "SERVICE_SECRET": "s" * 40 + "\udc80"})
+    assert create_app({**cfg, "SERVICE_SECRET": "\u00e9" * 40})
+
+
 def signed_in(app, user="alice"):
     c = app.test_client()
     with c.session_transaction() as s:

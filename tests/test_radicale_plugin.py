@@ -176,6 +176,25 @@ def test_dav_prefix_behind_proxy_and_plain_internally(radicale_server, tmp_path,
     assert code == 207 and b"<href>/alice/</href>" in body
 
 
+def test_service_secret_that_is_not_utf8_stops_radicale(tmp_path, monkeypatch):
+    """On Linux os.environ holds a byte that is not UTF-8 as a lone surrogate."""
+    radicale = pytest.importorskip("radicale")
+    from radicale import config
+
+    monkeypatch.setenv("RADICALE_APPPASS_DB", str(tmp_path / "apppass.db"))
+    monkeypatch.setenv("RADICALE_APPPASS_SERVICE_SECRET", "s" * 40 + "\udc80")
+    configuration = config.load()
+    configuration.update({
+        "auth": {"type": "radicale_oauth_webview.auth"},
+        "storage": {"filesystem_folder": str(tmp_path / "collections")},
+    }, "test", privileged=True)
+    with pytest.raises(RuntimeError) as e:
+        radicale.Application(configuration)
+    assert str(e.value) == "RADICALE_APPPASS_SERVICE_SECRET must be valid UTF-8"
+    # An encoding error in the traceback would name the byte and its position.
+    assert e.value.__context__ is None
+
+
 def test_service_credential_disabled_without_secret(radicale_server, monkeypatch):
     # verify() with no secret configured must never succeed
     assert not service.verify(None, "alice", service.service_password("s" * 40, "alice"))

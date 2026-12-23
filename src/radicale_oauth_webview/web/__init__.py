@@ -215,6 +215,7 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         raise RuntimeError(f"WEB_SECRET_KEY must be at least {MIN_SECRET_KEY_LEN} characters")
     if len(app.config["SERVICE_SECRET"]) < service.MIN_SECRET_LEN:
         raise RuntimeError("RADICALE_APPPASS_SERVICE_SECRET is too short")
+    service.check_encodes_as_utf8(app.config["SERVICE_SECRET"])
     app.config.update(
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
