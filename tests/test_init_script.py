@@ -100,3 +100,43 @@ def test_symlinked_data_is_refused(tmp_path, link):
     assert result.returncode != 0
     assert f"{link} is a symlink" in result.stderr
     assert _mode(target) == 0o755
+
+
+@pytest.mark.parametrize(
+    "dotenv, shell, expected",
+    [
+        (None, None, "proxy"),
+        (b"PROXY_NETWORK=edge\n", None, "edge"),
+        (b"PROXY_NETWORK=edge\n", "web", "web"),
+        (b"PROXY_NETWORK=edge\n", "", "proxy"),
+        (b'PROXY_NETWORK="edge"\r\n', None, "edge"),
+        (b"PROXY_NETWORK='edge'\n", None, "edge"),
+        (b"PROXY_NETWORK=edge\r\n", None, "edge"),
+        (b"PROXY_NETWORK= edge\n", None, "edge"),
+        (b"  PROXY_NETWORK=edge  \n", None, "edge"),
+        # Only a space starts a comment; after a tab, "#" is part of the value.
+        (b"PROXY_NETWORK=edge\t# c\n", None, "edge\t# c"),
+        (b"PROXY_NETWORK=edge # traefik\n", None, "edge"),
+        (b'PROXY_NETWORK="edge" # traefik\n', None, "edge"),
+        (b"PROXY_NETWORK=a\n#PROXY_NETWORK=c\nPROXY_NETWORK=b\n", None, "b"),
+        (b"PROXY_NETWORK=a\nPROXY_NETWORK=\n", None, "proxy"),
+        (b"# PROXY_NETWORK=edge\n", None, "proxy"),
+        (b"PROXY_NETWORK=edge", None, "edge"),
+        (b"PROXY_NETWORK=edge\nX=$(touch pwned)\n", None, "edge"),
+        (b"PROXY_NETWORK=$(touch pwned)\n", None, "$(touch pwned)"),
+    ],
+)
+def test_network_name_follows_compose(tmp_path, monkeypatch, dotenv, shell, expected):
+    bin_dir = _setup(tmp_path, fake_chmod=False)
+    log = tmp_path / "docker.log"
+    (bin_dir / "docker").write_text(f'#!/bin/sh\necho "$*" >> "{log}"\n')
+    monkeypatch.delenv("PROXY_NETWORK", raising=False)
+    if shell is not None:
+        monkeypatch.setenv("PROXY_NETWORK", shell)
+    if dotenv is not None:
+        (tmp_path / ".env").write_bytes(dotenv)
+    assert _run(tmp_path, bin_dir).stderr == ""
+    # Bytes: text mode would read a CR left in the name as a newline.
+    assert log.read_bytes() == f"network inspect {expected}\n".encode()
+    # .env is read, never run.
+    assert not (tmp_path / "pwned").exists()

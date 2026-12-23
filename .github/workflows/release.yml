@@ -3,9 +3,45 @@ name: Release
 # Runs after CI succeeds for a push to main (that is, after a pull request is merged).
 # Creates a GitHub release for the version in src/radicale_oauth_webview/__init__.py
 # unless that release already exists, then builds both images and pushes them to
-# Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
+# Docker Hub, and signs a build attestation for each pushed digest. Bump the version
+# (and VERSION.md) in the pull request to cut a release.
 #
-# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
+# Keep DOCKERHUB_USERNAME and DOCKERHUB_TOKEN in the "dockerhub" environment, limited
+# to the main branch, and protect main too (a ruleset that requires a pull request and
+# blocks force-push and deletion); a branch policy doesn't stop anyone who can push to
+# main. DOCKERHUB_USERNAME is the Docker Hub account (or, for an organization access
+# token, the organization) that DOCKERHUB_TOKEN belongs to. Until they are moved, the
+# docker job reads the repository secrets of the same names, which a workflow on any
+# branch can read. To move them:
+#   1. Create the environment (Settings > Environments > dockerhub). Under deployment
+#      branches choose "Selected branches and tags" with one branch rule, main, and
+#      no tag rules. Don't choose "Protected branches only": no branch is protected
+#      by default, so the docker job would fail.
+#   2. Add the two secrets, then check the names with
+#      gh api repos/<owner>/<repo>/environments/dockerhub/secrets (names only).
+#   3. Delete the repository secrets right away. A successful release proves nothing:
+#      a mistyped environment secret silently falls back to the repository one.
+# Runs started by fork pull requests are stopped by the release job's
+# workflow_run.event == 'push' condition, not by the environment (a fork branch named
+# main also matches branches: [main] below).
+#
+# DOCKERHUB_TOKEN must be able to push to the IMAGE_PREFIX repositories below.
+# The images always go to IMAGE_PREFIX, whichever account logs in; a token that can't
+# push there fails the docker job after the GitHub release has been created (fix the
+# secret, then use "Re-run failed jobs"; re-running all jobs finds the release and
+# skips the push). If version tags are immutable on Docker Hub, a re-run can't push an
+# image whose version tag is already there, because the new build has another digest.
+# If a docker job failed after pushing that tag, the image is not signed either, so
+# release a new patch version instead.
+#
+# Make DOCKERHUB_TOKEN a Docker Hub personal access token with the "Repo Read & Write"
+# permission: it can push to any repository the account manages, but cannot delete
+# images or manage repositories. Don't use the account password or a token that can
+# delete. A personal access token can't be limited to particular repositories. When
+# IMAGE_PREFIX is an organization's namespace on a Docker Team or Business plan, an
+# organization access token with the Image Push scope on just these two repositories
+# is narrower. Give the token an expiration date and replace the secret before it
+# expires.
 
 on:
   workflow_run:
@@ -20,6 +56,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The default IMAGE_PREFIX of compose.yaml and .env.example; change them together
+  # (tests/test_web.py checks that they match).
+  IMAGE_PREFIX: hometinker12/radicale-oauth-webview
+
 jobs:
   release:
     if: >-
@@ -32,9 +73,10 @@ jobs:
       created: ${{ steps.version.outputs.created }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
       - name: Read version and check for an existing release
         id: version
         env:
@@ -76,34 +118,115 @@ jobs:
     needs: release
     if: needs.release.outputs.created == 'true'
     runs-on: ubuntu-latest
+    # Don't switch to "deployment: false"; GitHub's docs don't say branch policies
+    # still apply without a deployment.
+    environment: dockerhub
     strategy:
+      # Don't cancel one image's job when the other's fails: it may have pushed its
+      # version tag already, and if version tags are immutable a re-run then fails (see
+      # the top of this file).
+      fail-fast: false
       matrix:
         image: [radicale, web]
+    # Each matrix job sets only its own image's digest.
+    outputs:
+      digest-radicale: ${{ steps.digest.outputs.digest-radicale }}
+      digest-web: ${{ steps.digest.outputs.digest-web }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+          persist-credentials: false
+      # The emulator that runs the arm64 build steps. It comes before setup-buildx
+      # because the builder must see it, and before the login, so the Docker Hub
+      # token is not yet on disk when its privileged container runs.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # It runs privileged in the job that pushes, so pin it by digest and don't
+          # load it from the Actions cache. Dependabot does not update this. To bump
+          # it, take a qemu-v* tag of tonistiigi/binfmt and copy its index digest as
+          # described for BuildKit below. Change the tag and the digest together; the
+          # digest decides what runs.
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Do not restore or save the buildx binary through the shared Actions cache.
+          cache-binary: false
+          # The builder pushes with the Docker Hub credentials, so pin it by digest
+          # instead of the mutable buildx-stable-1 tag. Dependabot does not update
+          # this. To bump it, take the latest release from moby/buildkit's GitHub
+          # releases (check its security advisories), run
+          # `docker buildx imagetools inspect moby/buildkit:<tag>` and copy the
+          # top-level index Digest. Change the tag and the digest together, here and
+          # in ci.yml; the digest decides what runs.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Build date
         id: date
         run: echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
           push: true
-          # Same names as compose.yaml's default ${IMAGE_PREFIX}-radicale / -web,
-          # as long as DOCKERHUB_USERNAME is the namespace compose.yaml names.
+          # ci.yml's compose-smoke job starts both images on each of these.
+          platforms: linux/amd64,linux/arm64
+          # The names compose.yaml pulls by default: ${IMAGE_PREFIX}-radicale and -web.
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:${{ needs.release.outputs.version }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/radicale-oauth-webview-${{ matrix.image }}:latest
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:${{ needs.release.outputs.version }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.image }}:latest
           build-args: |
             VERSION=${{ needs.release.outputs.version }}
             REVISION=${{ github.event.workflow_run.head_sha }}
             CREATED=${{ steps.date.outputs.created }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          # No cache-from/cache-to: the Actions cache CI writes is not a trust boundary,
+          # so a poisoned layer there must not reach the pushed images. no-cache also
+          # skips any local cache.
+          no-cache: true
+      - name: Pass the digest to the attest job
+        id: digest
+        env:
+          IMAGE: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "digest-$IMAGE=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  # Signs a statement that this workflow built each pushed digest and stores it on
+  # GitHub, so operators can check an image without trusting Docker Hub (see README.md).
+  # A job of its own, so that "Re-run failed jobs" after a signing failure doesn't push
+  # the images again (Docker Hub refuses that when version tags are immutable), and so
+  # that the docker job can't sign and this one doesn't see the Docker Hub token.
+  # The attestation names main's latest commit when this run started, which can be newer
+  # than head_sha, the commit the images are built from.
+  attest:
+    needs: docker
+    # Also when one docker job failed, so that the image the other pushed is signed. The
+    # failed one has no digest, which fails below. Skipped when there was no release.
+    if: ${{ !cancelled() && needs.docker.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [radicale, web]
+    steps:
+      # Without a digest the action would look for other files to sign.
+      - name: Check the digest
+        env:
+          DIGEST: ${{ needs.docker.outputs[format('digest-{0}', matrix.image)] }}
+        run: |
+          if ! printf '%s\n' "$DIGEST" | grep -qxE 'sha256:[0-9a-f]{64}'; then
+            echo "No digest from the docker job: '$DIGEST'" >&2
+            exit 1
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ env.IMAGE_PREFIX }}-${{ matrix.image }}
+          subject-digest: ${{ needs.docker.outputs[format('digest-{0}', matrix.image)] }}

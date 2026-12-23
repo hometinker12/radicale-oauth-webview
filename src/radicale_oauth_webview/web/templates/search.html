@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Search{% endblock %}
+{% block content %}
+<div class="toolbar"><h1>Search</h1></div>
+<form method="get" action="{{ url_for('search') }}" class="grid-form">
+  <label>Title, location or description <input type="search" name="q" value="{{ q }}" maxlength="{{ q_max }}"></label>
+  <button type="submit">Search</button>
+</form>
+<p class="muted">Searching events from {{ first | date }} to {{ last | date }} in all your calendars.</p>
+{% if q %}
+{% include "_skipped.html" %}
+{% if left_out %}
+<p class="flash" role="status">Showing {{ results | length }} of {{ results | length + left_out }} matching events, upcoming ones first. Use a longer search to narrow it down.</p>
+{% endif %}
+{% if results %}
+<ol class="agenda found">
+  <li>
+    <ul>
+      {% for e in results %}
+      <li>
+        <a class="row {{ e.collection.css }}" href="{{ event_url(e) }}">
+          <span class="dot {{ e.collection.css }}"></span>
+          <span class="date">{{ e.start | date }}</span>
+          <span class="time">{% if e.all_day %}All day{% else %}{{ e.start | clock }}{% endif %}</span>
+          <span class="what">{{ e.summary }}{% if e.location %} <span class="muted">· {{ e.location }}</span>{% endif %} <span class="muted">· {{ e.collection.name }}</span>{% if e.recurring %} <span class="badge">Repeats</span>{% endif %}</span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+  </li>
+</ol>
+{% elif skipped.items %}
+<p class="empty">No match for “{{ q }}” in the events that could be searched.</p>
+{% else %}
+<p class="empty">No events match “{{ q }}”.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Delete {{ e.summary }}{% endblock %}
+{% block content %}
+<p><a href="{{ back }}">‹ {{ back_label }}</a></p>
+<section class="card narrow">
+  <h1>Delete “{{ e.summary }}”?</h1>
+  <p>This permanently deletes the event on every device that syncs it. It can't be undone.</p>
+  {% if e.series %}
+  <p>This event repeats, so every occurrence is deleted.</p>
+  {% endif %}
+  {% if e.attendees %}
+  <p>This event has attendees. No cancellation or reply is sent to anyone from here.</p>
+  {% endif %}
+  <dl class="details">
+    <dt>{{ 'Series starts' if e.recurring else 'When' }}</dt><dd>{{ when_text }}</dd>
+    <dt>Calendar</dt><dd><span class="dot {{ coll.css }}"></span>{{ coll.name }}</dd>
+  </dl>
+  <form method="post" action="{{ url_for('delete_event') }}" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="c" value="{{ coll.id }}">
+    <input type="hidden" name="i" value="{{ item }}">
+    <input type="hidden" name="etag" value="{{ etag }}">
+    <input type="hidden" name="from" value="{{ origin.get('from', '') }}">
+    <input type="hidden" name="at" value="{{ origin.get('at', '') }}">
+    <div class="buttons">
+      <button type="submit" class="danger-solid">Delete event</button>
+      <a href="{{ back }}">Cancel</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

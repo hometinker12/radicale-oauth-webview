@@ -2,10 +2,23 @@
 {% block title %}Tasks{% endblock %}
 {% block content %}
 <div class="toolbar"><h1>Tasks</h1></div>
+{% include "_skipped.html" %}
 {% if not lists %}
 <p class="empty">You don't have any task lists yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
 {% endif %}
-{% for coll, open_tasks, done in lists %}
+{% macro change_form(endpoint, label, coll, t, etags) %}
+{% if t.editable and t.item in etags %}
+<form method="post" action="{{ url_for(endpoint) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="c" value="{{ coll.id }}">
+  <input type="hidden" name="i" value="{{ t.item }}">
+  <input type="hidden" name="etag" value="{{ etags[t.item] }}">
+  <input type="hidden" name="rid" value="{{ t.rid }}">
+  <button type="submit" class="button ghost" aria-label="{{ label }} {{ t.summary }}">{{ label }}</button>
+</form>
+{% endif %}
+{% endmacro %}
+{% for coll, open_tasks, done, etags in lists %}
 <section class="card">
   <h2><span class="dot {{ coll.css }}"></span>{{ coll.name }} <span class="muted count">{{ open_tasks | length }} open</span></h2>
   {% if open_tasks %}
@@ -19,6 +32,7 @@
         {% if t.description %}<span class="note">{{ t.description }}</span>{% endif %}
       </span>
       {% if t.due %}<span class="due">{% if t.overdue %}Overdue · {% endif %}{{ t.due | date }}{% if t.due.hour is defined %} {{ t.due | clock }}{% endif %}</span>{% endif %}
+      {{ change_form('complete_task', 'Complete', coll, t, etags) }}
     </li>
     {% endfor %}
   </ul>
@@ -31,7 +45,8 @@
     <ul class="tasks done">
       {% for t in done %}
       <li><span class="box checked" aria-hidden="true"></span><span class="what">{{ t.summary }}</span>
-        {% if t.completed_at %}<span class="due">{{ t.completed_at | date }}</span>{% endif %}</li>
+        {% if t.completed_at %}<span class="due">{{ t.completed_at | date }}</span>{% endif %}
+        {{ change_form('reopen_task', 'Reopen', coll, t, etags) }}</li>
       {% endfor %}
     </ul>
   </details>

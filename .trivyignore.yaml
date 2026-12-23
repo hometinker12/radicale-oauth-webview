@@ -1,0 +1,6 @@
+# Findings the image scan (.github/workflows/scan.yml) leaves out, in both images; none
+# now. To add one, replace [] with a list of entries. Every entry needs an id, purls (the
+# packages it is for; without them it covers every package), a statement (why it is
+# acceptable for now) and an expired_at date, from which (00:00 UTC) the scan fails on it
+# again.
+vulnerabilities: []

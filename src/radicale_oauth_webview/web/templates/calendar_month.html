@@ -7,12 +7,16 @@
   <h1>{{ title }}</h1>
   <a class="button ghost" href="{{ url_for('calendar') }}">Today</a>
   <span class="spacer"></span>
+  {% if calendars %}
+  <a class="button" href="{{ url_for('new_event', date=agenda_start, from='month', at=month_at) }}">New event</a>
+  {% endif %}
   <div class="segmented">
     <a href="{{ url_for('calendar') }}" aria-current="page">Month</a>
-    <a href="{{ url_for('agenda') }}">Agenda</a>
+    <a href="{{ url_for('agenda', start=agenda_start) }}">Agenda</a>
   </div>
 </div>
 {% include "_legend.html" %}
+{% include "_skipped.html" %}
 <table class="month">
   <thead><tr>{% for h in headers %}<th scope="col">{{ h }}</th>{% endfor %}</tr></thead>
   <tbody>
@@ -22,7 +26,7 @@
       <td class="{% if not day.in_month %}out{% endif %}{% if day.is_today %} today{% endif %}">
         <a class="daynum" href="{{ url_for('agenda', start=day.date.isoformat()) }}">{{ day.date.day }}</a>
         {% for e in day.events[:4] %}
-        <a class="chip {{ e.collection.css }}{% if e.all_day %} allday{% endif %}" href="{{ event_url(e) }}" title="{{ e.summary }}">
+        <a class="chip {{ e.collection.css }}{% if e.all_day %} allday{% endif %}" href="{{ event_url(e, 'month', month_at) }}" title="{{ e.summary }}">
           {%- if not e.all_day %}<span class="t">{{ e.start | clock }}</span> {% endif %}{{ e.summary -}}
         </a>
         {% endfor %}

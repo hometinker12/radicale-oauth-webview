@@ -21,7 +21,9 @@ lc_username = True
 delay = 0
 
 [rights]
-type = owner_only
+# Each user reaches only their own collections, as with owner_only, and a read-only app
+# password can't write. The plugin refuses read-only passwords with any other type.
+type = radicale_oauth_webview.rights
 
 [storage]
 filesystem_folder = /var/lib/radicale/collections

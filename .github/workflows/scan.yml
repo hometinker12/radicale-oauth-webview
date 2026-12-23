@@ -1,0 +1,49 @@
+name: Image scan
+
+# Builds both images and fails on HIGH or CRITICAL vulnerabilities that have a fix,
+# except those listed in .trivyignore.yaml. ci.yml calls it on every push and pull
+# request it runs for, so release.yml waits for it as for any CI job. The weekly run
+# finds vulnerabilities published while nothing changes here; GitHub runs a schedule
+# on the default branch only, and disables it in a public repository after 60 days
+# without activity. Only linux/amd64 is scanned.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "27 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [radicale, web]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build -f docker/${{ matrix.image }}.Dockerfile -t scan/${{ matrix.image }}:ci .
+      - name: Scan
+        env:
+          # Pinned by digest. Dependabot does not update this. To bump it, take a
+          # release of aquasecurity/trivy (check its security advisories), run
+          # `docker buildx imagetools inspect aquasec/trivy:<version>` and copy the
+          # top-level index Digest. Change the tag and the digest together; the
+          # digest decides what runs.
+          TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+        # Trivy reads a saved copy of the image, so it gets no Docker socket.
+        run: |
+          mkdir "$RUNNER_TEMP/scan"
+          docker save scan/${{ matrix.image }}:ci -o "$RUNNER_TEMP/scan/image.tar"
+          docker run --rm \
+            -v "$RUNNER_TEMP/scan:/scan:ro" \
+            -v "$PWD/.trivyignore.yaml:/trivyignore.yaml:ro" \
+            "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /trivyignore.yaml \
+            --exit-code 1 --no-progress

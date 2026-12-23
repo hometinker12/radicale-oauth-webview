@@ -36,7 +36,21 @@ $as_root chown -R 1000:1000 data
 $as_root chmod 700 data data/collections data/apppass
 echo "data/ ready (owned by uid 1000, mode 700)"
 
-network="${PROXY_NETWORK:-proxy}"
+# Compose's order: the shell environment (even when empty), then .env, then "proxy".
+if [ -n "${PROXY_NETWORK+set}" ]; then
+  network=$PROXY_NETWORK
+elif [ -f .env ]; then
+  # Read the one line; sourcing .env would run it. Quoted: what is between the
+  # quotes. Unquoted: without a " #" comment and trailing blanks (a CR is one).
+  # Only plain KEY=value lines are read, not export, blanks before =, or ${VAR};
+  # this only affects the note below.
+  network=$(sed -n 's/^[[:space:]]*PROXY_NETWORK=[[:space:]]*//p' .env | tail -n 1 |
+    sed -e 's/^"\([^"]*\)".*$/\1/' -e t -e "s/^'\([^']*\)'.*\$/\1/" -e t \
+      -e 's/ #.*$//' -e 's/[[:space:]]*$//')
+else
+  network=""
+fi
+network="${network:-proxy}"
 docker network inspect "$network" >/dev/null 2>&1 || {
   echo "note: Docker network '$network' doesn't exist. Create it, or set PROXY_NETWORK"
   echo "      in .env to the network your reverse proxy is attached to."

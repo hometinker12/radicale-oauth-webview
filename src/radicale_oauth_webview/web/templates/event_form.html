@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit event' if event else 'New event' }}{% endblock %}
+{% block content %}
+<p><a href="{{ back }}">‹ {{ back_label }}</a></p>
+<section class="card narrow">
+  <h1>{{ 'Edit event' if event else 'New event' }}</h1>
+  {% if event or calendars %}
+  {% if error %}<p class="flash error" role="alert">{{ error }}</p>{% endif %}
+  {% if event and event.repeats %}
+  <p>Editing changes the whole series. Occurrences changed individually keep their own details. The dates here are the first occurrence's.</p>
+  {% endif %}
+  {% if event and event.attendees %}
+  <p>This event has attendees. No invitations or updates are sent to them from here.</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('update_event' if event else 'create_event') }}" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="tz" value="{{ zone }}">
+    <input type="hidden" name="from" value="{{ values.get('from', '') }}">
+    <input type="hidden" name="at" value="{{ values.get('at', '') }}">
+    {% if event %}
+    <input type="hidden" name="c" value="{{ coll.id }}">
+    <input type="hidden" name="i" value="{{ item }}">
+    <input type="hidden" name="etag" value="{{ etag }}">
+    {% else %}
+    <label>Calendar
+      <select name="c">
+        {% for c in calendars %}<option value="{{ c.id }}"{% if c.id == values.get('c') %} selected{% endif %}>{{ c.name }}{% if c.id in hidden %} (hidden){% endif %}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    {% if 'title' in too_long %}
+    <p>Title: <span class="muted">Too long to edit here.</span></p>
+    {% else %}
+    <label>Title <input name="title" maxlength="{{ max_text }}" value="{{ values.get('title', '') }}"></label>
+    {% endif %}
+    {% set start_locked = event and event.start_locked %}
+    {% set timed = not (start_locked and event.all_day) %}
+    {% if start_locked %}
+    <p>Starts: {{ starts }}. The start of this series can't be changed here.</p>
+    {% else %}
+    <label class="check"><input type="checkbox" name="all_day"{% if values.get('all_day') %} checked{% endif %}> All day</label>
+    <div class="pair">
+      <label>Start date <input type="date" name="start_date" required{% if date_limits %} min="1900-01-01" max="2200-12-31"{% endif %} value="{{ values.get('start_date', '') }}"></label>
+      <label>Start time <input type="time" name="start_time" value="{{ values.get('start_time', '') }}"></label>
+    </div>
+    {% endif %}
+    <div class="pair">
+      <label>End date <input type="date" name="end_date" required{% if date_limits %} min="1900-01-01" max="2200-12-31"{% endif %} value="{{ values.get('end_date', '') }}"></label>
+      {% if timed %}<label>End time <input type="time" name="end_time" value="{{ values.get('end_time', '') }}"></label>{% endif %}
+    </div>
+    {% if timed %}
+    <p class="muted">Times are in {{ zone }}.{% if not start_locked %} An all-day event ignores them.{% endif %}</p>
+    {% endif %}
+    {% if 'location' in too_long %}
+    <p>Location: <span class="muted">Too long to edit here.</span></p>
+    {% else %}
+    <label>Location <input name="location" maxlength="{{ max_text }}" value="{{ values.get('location', '') }}"></label>
+    {% endif %}
+    {% if 'description' in too_long %}
+    <p>Description: <span class="muted">Too long to edit here.</span></p>
+    {% else %}
+    {# The browser drops a line break right after the tag, so one is written there
+       to keep a description's own first line break. #}
+    <label>Description <textarea name="description" rows="6" maxlength="{{ max_description }}">
+{{ values.get('description', '') }}</textarea></label>
+    {% endif %}
+    <div class="buttons">
+      <button type="submit">Save</button>
+      <a href="{{ back }}">Cancel</a>
+    </div>
+  </form>
+  {% else %}
+  <p>You don't have any calendars yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
+  {% endif %}
+</section>
+{% endblock %}

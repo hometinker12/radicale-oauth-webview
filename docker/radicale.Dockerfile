@@ -6,12 +6,13 @@
 # Only the files the package build needs. The final stage mounts this stage for one
 # RUN instead of copying it, so no image layer contains the sources.
 FROM scratch AS pkgsrc
-COPY pyproject.toml README.md LICENSE.md /
+COPY pyproject.toml README.md LICENSE.md docker/requirements-build.txt /
 COPY src /src
 
-# The base image is pinned by tag and digest, so builds are reproducible and
-# Dependabot can update the pin. To use another Radicale release, edit this line.
-FROM ghcr.io/kozea/radicale:3.9.3@sha256:93f3677e53cab716562b33fa377457ffc994f684ef7df3764ec391bc51b42797
+# The base image is pinned by tag and digest, so every build starts from the same
+# image and Dependabot can update the pin. To use another Radicale release, edit this
+# line.
+FROM ghcr.io/kozea/radicale:3.9.4@sha256:4a257f79ff001850d3b1e94943fc303ef22f24807e2f583289c803ca24c29cff
 
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -25,10 +26,30 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
       org.opencontainers.image.created="${CREATED}"
 
 USER root
+# The pinned base image holds busybox and SQLite packages with vulnerabilities that
+# Alpine has since fixed (CVE-2026-124747, CVE-2026-119586), so upgrade just those.
+# No versions: Alpine's repository drops old ones, which would break a later build.
+# This layer therefore depends on the day of the build (a cached one isn't run again).
+# It can go once the base image has the fixes.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client sqlite-libs
 # The mount is writable so pip can build in place; BuildKit discards what is
-# written to it when the RUN ends.
+# written to it when the RUN ends. The build backend (setuptools) comes from hashed
+# pins and goes into a tmpfs: no image layer keeps it, and it is never installed into
+# /app, so a setuptools that a later base image may ship there stays as it is. The
+# package itself is installed without resolving or downloading anything.
+# Then pip is removed: it carries a copy of setuptools' pkg_resources that the image
+# scan reports (CVE-2025-47273), and nothing here runs it afterwards. That means
+# /app's pip, the base Python's, and the wheel ensurepip would bring it back from.
+# The base image's layers still hold the files, so the image gets no smaller.
 RUN --mount=type=bind,from=pkgsrc,target=/src,rw \
-    /app/bin/python -m pip install --no-cache-dir /src
+    --mount=type=tmpfs,target=/buildtools \
+    /app/bin/python -m pip install --no-cache-dir --require-hashes --target /buildtools \
+        -r /src/requirements-build.txt \
+    && PYTHONPATH=/buildtools /app/bin/python -m pip install --no-cache-dir --no-deps \
+        --no-build-isolation /src \
+    && /app/bin/python -m pip uninstall -y pip \
+    && /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -r /usr/local/lib/python3.*/ensurepip/_bundled
 USER radicale
 
 ENV RADICALE_APPPASS_DB=/var/lib/radicale/apppass/apppass.db

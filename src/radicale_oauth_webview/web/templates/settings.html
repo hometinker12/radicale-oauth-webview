@@ -15,6 +15,7 @@
         <td class="muted">{{ c.kind_label }}</td>
         <td class="actions">
           <a href="{{ url_for('edit_collection', collection_id=c.id) }}">Edit</a>
+          <a href="{{ url_for('export_collection', collection_id=c.id) }}">Export</a>
           <a class="danger" href="{{ url_for('confirm_delete_collection', collection_id=c.id) }}">Delete</a>
         </td>
       </tr>
@@ -39,6 +40,16 @@
     <label>Color <input type="color" name="color" value="#2f5bd3"></label>
     <button type="submit">Create</button>
   </form>
+
+  <h3>Import a file</h3>
+  <p class="muted">Put an .ics file (events, tasks) or a .vcf file (contacts) into a new calendar, task list or address book; what you have stays as it is. The limits are {{ import_mib }} MiB and {{ import_entries }} entries. A large file can take a minute; until the server has stored it, no one's devices can sync and other pages may fail to load.</p>
+  <form method="post" action="{{ url_for('import_collection') }}" enctype="multipart/form-data" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>File <input type="file" name="file" accept=".ics,.vcf" required></label>
+    <label>Name <input name="name" required maxlength="{{ name_max }}" placeholder="e.g. Holidays"></label>
+    <label>Color <input type="color" name="color" value="#2f5bd3"></label>
+    <button type="submit">Import</button>
+  </form>
 </section>
 
 <section class="card" id="devices">
@@ -46,18 +57,16 @@
   <p class="muted">Each phone or computer gets its own password. Revoke one and only that device stops syncing.</p>
   {% if entries %}
   <table class="list">
-    <thead><tr><th>Device</th><th>Created</th><th>Last synced</th><th></th></tr></thead>
+    <thead><tr><th>Device</th><th>Created</th><th>Last synced</th><th>Expires</th><th></th></tr></thead>
     <tbody>
     {% for e in entries %}
       <tr>
-        <td>{{ e.label }}</td>
+        <td>{{ e.label }}{% if e.read_only %} <span class="badge">Read-only</span>{% endif %}</td>
         <td class="muted">{{ e.created_at | ts }}</td>
         <td class="muted">{{ e.last_used_at | ts }}</td>
+        <td class="muted">{{ expiry(e) }}</td>
         <td class="actions">
-          <form method="post" action="{{ url_for('revoke_app_password', entry_id=e.id) }}">
-            <input type="hidden" name="csrf" value="{{ csrf }}">
-            <button type="submit" class="danger small">Revoke</button>
-          </form>
+          <a class="danger" href="{{ url_for('confirm_revoke_app_password', entry_id=e.id) }}">Revoke</a>
         </td>
       </tr>
     {% endfor %}
@@ -67,19 +76,18 @@
   <form method="post" action="{{ url_for('create_app_password') }}" class="grid-form">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Device name <input name="label" required maxlength="{{ label_max }}" placeholder="e.g. Pixel 9 (DAVx⁵)"></label>
+    <label>Expires
+      <select name="expires">
+        <option value="">Never</option>
+        <option value="30">After 30 days</option>
+        <option value="90">After 90 days</option>
+        <option value="365">After 365 days</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="read_only" value="1"> Read-only (the device can't change anything)</label>
     <button type="submit">Create password</button>
   </form>
-  {% if radicale_url %}
-  <details class="help">
-    <summary>How to set up DAVx⁵ on Android</summary>
-    <ol>
-      <li>Create a password above and keep the page open.</li>
-      <li>In DAVx⁵ tap <strong>+</strong> → <strong>Login with URL and user name</strong>.</li>
-      <li>Base URL <code>{{ radicale_url }}</code>, user name <code>{{ user }}</code>, and the new password.</li>
-      <li>Pick the calendars, task lists and address books to sync.</li>
-    </ol>
-  </details>
-  {% endif %}
+  {% include "_client_setup.html" %}
 </section>
 
 <section class="card" id="preferences">
@@ -93,6 +101,7 @@
     </label>
     <label>Week starts on
       <select name="week_start">
+        <option value="5" {% if prefs.week_start == 5 %}selected{% endif %}>Saturday</option>
         <option value="6" {% if prefs.week_start == 6 %}selected{% endif %}>Sunday</option>
         <option value="0" {% if prefs.week_start == 0 %}selected{% endif %}>Monday</option>
       </select>
