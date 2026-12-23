@@ -1,0 +1,50 @@
+{% if radicale_url %}
+<details class="help">
+  <summary>How to set up DAVx⁵ on Android</summary>
+  <ol>
+    {% if not password %}
+    <li>Create an app password for this device and keep the page that shows it open.</li>
+    {% endif %}
+    <li>In DAVx⁵ tap <strong>+</strong> → <strong>Login with URL and user name</strong>.</li>
+    <li>Base URL <code>{{ radicale_url }}</code>, user name <code>{{ user }}</code>, and the new password.</li>
+    <li>Pick the calendars, task lists and address books to sync.</li>
+  </ol>
+</details>
+{% if dav_host is defined %}
+{% set server_path = dav_path ~ user ~ '/' %}
+<details class="help">
+  <summary>How to set up an iPhone or iPad</summary>
+  <p>Calendars and contacts are two separate accounts. Add both, each with server
+    <code>{% if dav_path == '/' %}{{ dav_host }}{% else %}{{ dav_host ~ server_path }}{% endif %}</code>,
+    user name <code>{{ user }}</code> and the app password.</p>
+  <ol>
+    <li>Calendars: <strong>Settings</strong> → <strong>Apps</strong> → <strong>Calendar</strong> → <strong>Calendar Accounts</strong> → <strong>Add Account</strong> → <strong>Add Other Account</strong> → <strong>CalDAV account</strong>.</li>
+    <li>Contacts: <strong>Settings</strong> → <strong>Apps</strong> → <strong>Contacts</strong> → <strong>Contact Accounts</strong> → <strong>Add Account</strong> → <strong>Other</strong> → <strong>Add CardDAV Account</strong>.</li>
+  </ol>
+  <p class="muted">Menu names differ between versions; older ones place these elsewhere in Settings.</p>
+</details>
+<details class="help">
+  <summary>How to set up a Mac</summary>
+  <p>Calendars and contacts are two separate accounts. Add both, each with user name <code>{{ user }}</code> and the app password.</p>
+  <ol>
+    <li>Calendars: in Calendar, <strong>Calendar</strong> → <strong>Add Account</strong> → <strong>Other CalDAV Account</strong>.</li>
+    <li>Contacts: in Contacts, <strong>Contacts</strong> → <strong>Add Account</strong> → <strong>Other Contacts Account</strong>, type CardDAV.</li>
+    {% if dav_path == '/' %}
+    <li>For each, choose the account type <strong>Manual</strong>, with server address <code>{{ dav_host }}</code>.</li>
+    {% else %}
+    <li>For each, choose the account type <strong>Advanced</strong>, with server address <code>{{ dav_name }}</code>, server path <code>{{ server_path }}</code>, port <code>{{ dav_port }}</code> and <strong>Use SSL</strong> {{ 'on' if dav_ssl else 'off' }}.</li>
+    {% endif %}
+  </ol>
+  <p class="muted">Menu names differ between versions; older ones place these elsewhere.</p>
+</details>
+{% endif %}
+<details class="help">
+  <summary>How to set up Thunderbird</summary>
+  <p>Calendars and address books are added separately. For both, use user name <code>{{ user }}</code>,
+    location <code>{{ radicale_url }}</code>, and the app password when Thunderbird asks for it.</p>
+  <ol>
+    <li>Calendars: right-click the calendar list → <strong>New Calendar</strong> → <strong>On the Network</strong> → <strong>Next</strong>. Enter the user name and location, click <strong>Find Calendars</strong>, select yours and click <strong>Subscribe</strong>.</li>
+    <li>Address books: in the Address Book tab, click the button for a new address book → <strong>Add CardDAV Address Book</strong>. Enter the user name and location, click <strong>Continue</strong> and pick yours.</li>
+  </ol>
+</details>
+{% endif %}

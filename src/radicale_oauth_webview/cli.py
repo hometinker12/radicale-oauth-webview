@@ -1,4 +1,4 @@
-"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,prune}."""
+"""Admin CLI: radicale-apppass {create,list,revoke,revoke-user,delete-user,prune}."""
 
 import argparse
 import sys
@@ -24,6 +24,13 @@ def _shown(text: str) -> str:
                    else ch.encode("unicode_escape").decode("ascii") for ch in text)
 
 
+def _unknown_user(username: str) -> int:
+    # Usernames are stored as signed in, lowercased by default.
+    print(f"error: {username} has no app passwords and has never signed in"
+          " (check the spelling and case)", file=sys.stderr)
+    return 1
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     # A label the output encoding can't represent (an emoji when output is redirected
     # on Windows, where it is cp1252, or with PYTHONIOENCODING=ascii) is printed as a
@@ -40,6 +47,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("create", help="create an app password")
     p.add_argument("username")
     p.add_argument("label")
+    p.add_argument("--expires-days", type=int, metavar="N",
+                   help="stop accepting it after N days (default: never)")
+    p.add_argument("--read-only", action="store_true",
+                   help="let it read but not write (needs Radicale 3.9 or later and"
+                        " its rights backend; see README.md)")
     p.add_argument("--keep-case", action="store_true",
                    help="allow uppercase letters in the username; only for"
                         " deployments where Radicale doesn't lowercase logins")
@@ -55,9 +67,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                                            " and sign out their web sessions")
     p.add_argument("username")
 
-    p = sub.add_parser("prune", help="delete app passwords revoked a while ago")
+    p = sub.add_parser("delete-user", help="delete a former user's app password entries,"
+                                           " display settings, hidden calendar"
+                                           " choices and web session key")
+    p.add_argument("username")
+    p.add_argument("--yes", action="store_true",
+                   help="delete; without it, only show what would be deleted")
+
+    p = sub.add_parser("prune", help="delete app passwords revoked or expired a while ago")
     p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
-                   help="delete rows revoked more than DAYS days ago (at least 1)")
+                   help="delete rows revoked or expired more than DAYS days ago (at least 1)")
 
     args = parser.parse_args(argv)
     # Command-line bytes that aren't valid in the filesystem encoding reach us as lone
@@ -90,21 +109,32 @@ def main(argv: Optional[list[str]] = None) -> int:
                   " deployment.", file=sys.stderr)
             return 2
         try:
-            entry, password = store.create(args.username, args.label)
+            entry, password = store.create(args.username, args.label, args.expires_days,
+                                           read_only=args.read_only)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
         print(f"id:       {entry.id}")
         print(f"user:     {_shown(entry.username)}")
         print(f"label:    {_shown(entry.label)}")
+        print("expires:  never" if entry.expires_at is None
+              else f"expires:  {_ts(entry.expires_at)} UTC")
+        if entry.read_only:
+            print("access:   read-only")
         print(f"password: {password}")
         print("This password is shown only once.")
+        if entry.read_only:
+            print("Radicale refuses it unless it is 3.9 or later, has [rights] type ="
+                  " radicale_oauth_webview.rights and leaves [group] type and [sharing]"
+                  " type at none.")
     elif args.cmd == "list":
-        for e in store.list(args.username, include_revoked=args.all):
-            status = "revoked" if e.revoked_at else "active"
-            print(f"{e.id}  {_shown(e.username):<20} {_shown(e.label):<24}"
-                  f" created {_ts(e.created_at)}"
-                  f"  last used {_ts(e.last_used_at)}  {status}")
+        for row in store.list(args.username, include_revoked=args.all):
+            status = "revoked" if row.revoked_at else "expired" if row.expired else "active"
+            print(f"{row.id}  {_shown(row.username):<20} {_shown(row.label):<24}"
+                  f" created {_ts(row.created_at)}"
+                  f"  last used {_ts(row.last_used_at)}"
+                  f"  expires {_ts(row.expires_at)}  {status}"
+                  f"{'  ro' if row.read_only else ''}")
     elif args.cmd == "revoke":
         if not store.revoke(args.id):
             print("error: no active app password with that id", file=sys.stderr)
@@ -117,23 +147,39 @@ def main(argv: Optional[list[str]] = None) -> int:
         known = (store.list(args.username, include_revoked=True)
                  or store.session_key(args.username) is not None)
         if not known:
-            # Usernames are stored as signed in, lowercased by default.
-            print(f"error: {args.username} has no app passwords and has never signed in"
-                  " (check the spelling and case)", file=sys.stderr)
-            return 1
+            return _unknown_user(args.username)
         # Sessions first: a request that adds an app password checks the key
         # again afterwards and revokes its own password if it changed.
         store.end_sessions(args.username)
         count = store.revoke_all(args.username)
         print(f"revoked {count} app password{'' if count == 1 else 's'};"
               " web sessions signed out")
+    elif args.cmd == "delete-user":
+        if not valid_username(args.username):
+            print("error: invalid username", file=sys.stderr)
+            return 2
+        counts = store.user_rows(args.username)
+        if not any(counts.values()):
+            return _unknown_user(args.username)
+        if args.yes:
+            counts = store.delete_user(args.username)
+        print(f"{'deleted' if args.yes else 'would delete'} for {args.username}:")
+        print(f"  app password entries: {counts['app_passwords']}")
+        print(f"  display settings:     {counts['user_settings']}")
+        print(f"  hidden calendars:     {counts['hidden_calendars']}")
+        print(f"  web session key:      {counts['web_sessions']}")
+        print("Calendars and address books are not deleted: they stay in"
+              f" data/collections/collection-root/{args.username}/.")
+        if not args.yes:
+            print("error: nothing was deleted; add --yes to delete", file=sys.stderr)
+            return 2
     elif args.cmd == "prune":
         try:
             count = store.prune_revoked(args.older_than)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        print(f"removed {count} revoked app password{'' if count == 1 else 's'}")
+        print(f"removed {count} revoked or expired app password{'' if count == 1 else 's'}")
     return 0
 
 

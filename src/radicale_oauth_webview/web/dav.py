@@ -25,14 +25,29 @@ for _prefix, _uri in (("d", D), ("c", C), ("card", CARD), ("ical", ICAL)):
 DEFAULT_COLOR = "#2f5bd3"
 _COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$")
 KINDS = ("calendar", "tasks", "addressbook")
+# DAV privileges (RFC 3744) that allow any change.
+_WRITE_PRIVILEGES = ("all", "write", "write-content", "write-properties", "bind", "unbind")
+ETAG_RE = re.compile(r'"[0-9a-f]{64}"')  # the form Radicale sends
+EXPORT_TIMEOUT = 60  # seconds; Radicale joins every item before it answers
+IMPORT_TIMEOUT = 120  # seconds; Radicale reads and writes a whole file, storage locked
 
 
 class DavError(Exception):
-    pass
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status  # of the server's answer, None when it sent none
 
 
 class DavNotFound(DavError):
-    """The server answered 404 for an item that was asked for by name."""
+    """The server answered 404 for an item or collection that was asked for."""
+
+
+class DavTimeout(DavError):
+    """The server got a request but didn't answer in time; it may still act on it."""
+
+
+class DavConflict(DavError):
+    """A write was refused: the item changed or is gone, or one to create exists."""
 
 
 def clean_color(value: Optional[str]) -> str:
@@ -47,6 +62,15 @@ def css_class(collection_id: str) -> str:
 
 def _segment(href: str) -> str:
     return unquote(href.rstrip("/").rsplit("/", 1)[-1])
+
+
+def _if_match(etag: str) -> dict:
+    # On a PUT, Radicale takes an empty If-Match for no condition and overwrites,
+    # and newer Radicale versions take "*" for any version. So only an ETag in
+    # Radicale's own form is sent.
+    if not ETAG_RE.fullmatch(etag):
+        raise ValueError("invalid ETag")
+    return {"If-Match": etag}
 
 
 @dataclass(frozen=True)
@@ -105,25 +129,30 @@ class DavClient:
 
     def _request(self, method: str, href: str, body: Optional[bytes] = None,
                  depth: Optional[str] = None, ok: tuple = (200, 201, 204, 207),
-                 content_type: str = 'application/xml; charset="utf-8"') -> requests.Response:
-        headers = {}
+                 content_type: str = 'application/xml; charset="utf-8"',
+                 headers: Optional[dict] = None,
+                 timeout: Optional[float] = None) -> requests.Response:
+        headers = dict(headers or {})
         if body is not None:
             headers["Content-Type"] = content_type
         if depth is not None:
             headers["Depth"] = depth
         try:
             resp = self.session.request(method, self.base + href, data=body,
-                                        headers=headers, timeout=self.timeout,
-                                        allow_redirects=False)
+                                        headers=headers, allow_redirects=False,
+                                        timeout=self.timeout if timeout is None else timeout)
         except requests.RequestException as e:
-            raise DavError(f"cannot reach calendar server: {e.__class__.__name__}") from e
+            error = DavTimeout if isinstance(e, requests.ReadTimeout) else DavError
+            raise error(f"cannot reach calendar server: {e.__class__.__name__}") from e
         if 300 <= resp.status_code < 400:
             # Never follow: the server would choose where the credential and the
             # request body (replayed on 307/308) go.
             raise DavError(f"{method} {href} failed: unexpected redirect "
-                           f"(HTTP {resp.status_code}) from the calendar server")
+                           f"(HTTP {resp.status_code}) from the calendar server",
+                           status=resp.status_code)
         if resp.status_code not in ok:
-            raise DavError(f"{method} {href} failed: HTTP {resp.status_code}")
+            raise DavError(f"{method} {href} failed: HTTP {resp.status_code}",
+                           status=resp.status_code)
         return resp
 
     @staticmethod
@@ -140,6 +169,22 @@ class DavClient:
                     for child in prop:
                         props[child.tag] = child
             yield href, props
+
+    def can_write(self) -> bool:
+        """Whether the server grants these credentials any write privilege on the home.
+
+        Raises DavError unless the answer lists the privileges, reading among them.
+        """
+        root = ET.Element(_q("propfind"))
+        ET.SubElement(ET.SubElement(root, _q("prop")), _q("current-user-privilege-set"))
+        resp = self._request("PROPFIND", self.home, _xml(root), depth="0")
+        granted = {privilege.tag
+                   for _, props in self._multistatus(resp.content)
+                   for entry in props.get(_q("current-user-privilege-set"), ())
+                   for privilege in entry}
+        if _q("read") not in granted:
+            raise DavError(f"PROPFIND {self.home} failed: no privileges in the answer")
+        return any(_q(name) in granted for name in _WRITE_PRIVILEGES)
 
     # -- collections --------------------------------------------------------
 
@@ -171,10 +216,11 @@ class DavClient:
             cid = _segment(href)
             name_el = props.get(_q("displayname"))
             color_el = props.get(_q("calendar-color", ICAL))
+            name = (name_el.text or "").strip() if name_el is not None else ""
             result.append(Collection(
                 id=cid,
                 href=href if href.endswith("/") else href + "/",
-                name=(name_el.text or "").strip() if name_el is not None and name_el.text else cid,
+                name=name or cid,
                 color=clean_color(color_el.text if color_el is not None else None),
                 events=is_cal and "VEVENT" in comps,
                 tasks=is_cal and "VTODO" in comps,
@@ -208,22 +254,58 @@ class DavClient:
             self._request("MKCALENDAR", href, _xml(root), ok=(201,))
         return cid
 
-    def update_collection(self, coll: Collection, name: str, color: Optional[str]) -> None:
+    def update_collection(self, coll: Collection, name: Optional[str], color: Optional[str],
+                          components: bool = False, timeout: Optional[float] = None) -> None:
+        """Set the display name and color. A name of None leaves the stored one.
+
+        With ``components``, also limit a calendar to the kinds that ``coll`` names.
+        """
         root = ET.Element(_q("propertyupdate"))
         prop = ET.SubElement(ET.SubElement(root, _q("set")), _q("prop"))
-        ET.SubElement(prop, _q("displayname")).text = name
+        if name is not None:
+            ET.SubElement(prop, _q("displayname")).text = name
         if color is not None and not coll.contacts:
             ET.SubElement(prop, _q("calendar-color", ICAL)).text = clean_color(color)
-        self._request("PROPPATCH", coll.href, _xml(root))
+        if components and not coll.contacts:
+            comps = ET.SubElement(prop, _q("supported-calendar-component-set", C))
+            for component, held in (("VEVENT", coll.events), ("VTODO", coll.tasks)):
+                if held:
+                    ET.SubElement(comps, _q("comp", C), name=component)
+        self._request("PROPPATCH", coll.href, _xml(root), timeout=timeout)
 
-    def delete_collection(self, coll: Collection) -> None:
-        self._request("DELETE", coll.href, ok=(200, 204))
+    def import_collection(self, data: bytes, events: bool, tasks: bool) -> Collection:
+        """Make a new collection out of one whole iCalendar or vCard file.
+
+        ``events`` and ``tasks`` say what an iCalendar file holds; with neither,
+        the file is vCard and makes an address book. Radicale stores all of the
+        file or, if it refuses any of it, nothing. The new collection has the name
+        the file gives, or its id, until update_collection() sets one.
+        """
+        cid = str(uuid.uuid4())
+        href = self.home + cid + "/"
+        contacts = not (events or tasks)
+        mimetype = "text/vcard" if contacts else "text/calendar"
+        self._request("PUT", href, data, ok=(201,), content_type=f"{mimetype}; charset=utf-8",
+                      headers={"If-None-Match": "*"}, timeout=IMPORT_TIMEOUT)
+        return Collection(id=cid, href=href, name=cid, color=DEFAULT_COLOR,
+                          events=events, tasks=tasks, contacts=contacts)
+
+    def delete_collection(self, coll: Collection, timeout: Optional[float] = None) -> None:
+        self._request("DELETE", coll.href, ok=(200, 204), timeout=timeout)
+
+    def export_collection(self, coll: Collection) -> bytes:
+        """The whole collection as the one iCalendar or vCard file Radicale makes of it."""
+        resp = self._request("GET", coll.href, ok=(200, 404), timeout=EXPORT_TIMEOUT)
+        if resp.status_code == 404:
+            raise DavNotFound(f"GET {coll.href} failed: HTTP 404", status=404)
+        return resp.content
 
     # -- items --------------------------------------------------------------
 
     def _calendar_query(self, href: str, component: str,
                         start: Optional[datetime] = None,
-                        end: Optional[datetime] = None) -> list[tuple[str, str]]:
+                        end: Optional[datetime] = None,
+                        etags: Optional[dict] = None) -> list[tuple[str, str]]:
         root = ET.Element(_q("calendar-query", C))
         prop = ET.SubElement(root, _q("prop"))
         ET.SubElement(prop, _q("getetag"))
@@ -237,25 +319,74 @@ class DavClient:
         for item_href, props in self._multistatus(resp.content):
             data = props.get(_q("calendar-data", C))
             if data is not None and data.text:
-                items.append((_segment(item_href), data.text))
+                name = _segment(item_href)
+                items.append((name, data.text))
+                etag = props.get(_q("getetag"))
+                value = "" if etag is None else etag.text or ""
+                if etags is not None and ETAG_RE.fullmatch(value):
+                    etags[name] = value
         return items
 
     def events(self, coll: Collection, start: datetime, end: datetime) -> list[tuple[str, str]]:
         return self._calendar_query(coll.href, "VEVENT", start, end)
 
-    def todos(self, coll: Collection) -> list[tuple[str, str]]:
-        return self._calendar_query(coll.href, "VTODO")
+    def todos(self, coll: Collection, etags: Optional[dict] = None) -> list[tuple[str, str]]:
+        """The items that hold a task. A given ``etags`` is filled with each one's
+        ETag under its name, to send back when changing it. An item without an
+        ETag that can be sent back gets no entry."""
+        return self._calendar_query(coll.href, "VTODO", etags=etags)
 
-    def get_item(self, coll: Collection, item: str) -> str:
+    @staticmethod
+    def _item_href(coll: Collection, item: str) -> str:
         if not item or "/" in item or item in (".", ".."):
             raise ValueError("invalid item name")
-        href = coll.href + quote(item)
+        return coll.href + quote(item)
+
+    def get_item(self, coll: Collection, item: str) -> str:
+        return self.get_item_with_etag(coll, item)[0]
+
+    def get_item_with_etag(self, coll: Collection, item: str) -> tuple[str, str]:
+        """The item's text and the ETag to send back when changing it."""
+        href = self._item_href(coll, item)
         resp = self._request("GET", href, ok=(200, 404))
         if resp.status_code == 404:
-            raise DavNotFound(f"GET {href} failed: HTTP 404")
-        return resp.text
+            raise DavNotFound(f"GET {href} failed: HTTP 404", status=404)
+        return resp.text, resp.headers.get("ETag", "")
 
-    def put_item(self, coll: Collection, item: str, ics: str) -> None:
-        """Used by tests and future editing features."""
-        self._request("PUT", coll.href + quote(item), ics.encode("utf-8"), ok=(201, 204),
-                      content_type="text/calendar; charset=utf-8")
+    def _stored_etag(self, coll: Collection, item: str) -> Optional[str]:
+        """The stored item's ETag, or None if there is no such item."""
+        try:
+            return self.get_item_with_etag(coll, item)[1]
+        except DavNotFound:
+            return None
+
+    def put_item(self, coll: Collection, item: str, ics: str,
+                 etag: Optional[str] = None) -> None:
+        """Create an item, or with an ETag replace that version of it.
+
+        Raises DavConflict, and stores nothing, if the item to create already
+        exists, or the version to replace has changed or is gone, alone or with
+        its calendar. Other refusals are a plain DavError, among them a UID that
+        another item has, an item over Radicale's size limit and a create in a
+        calendar that is gone.
+        """
+        href = self._item_href(coll, item)
+        condition = {"If-None-Match": "*"} if etag is None else _if_match(etag)
+        try:
+            self._request("PUT", href, ics.encode("utf-8"), ok=(201, 204),
+                          content_type="text/calendar; charset=utf-8", headers=condition)
+        except DavError as e:
+            # Radicale also answers 412 for an item over its size limit, and 409
+            # for a taken UID or a missing calendar. So look at what is stored:
+            # for a create etag is None, which only a missing item matches.
+            if e.status in (409, 412) and self._stored_etag(coll, item) != etag:
+                raise DavConflict(str(e), status=e.status) from e
+            raise
+
+    def delete_item(self, coll: Collection, item: str, etag: str) -> None:
+        """Delete that version of an item; DavConflict if it changed or is gone."""
+        href = self._item_href(coll, item)
+        resp = self._request("DELETE", href, ok=(200, 204, 404, 412), headers=_if_match(etag))
+        if resp.status_code in (404, 412):
+            raise DavConflict(f"DELETE {href} failed: HTTP {resp.status_code}",
+                              status=resp.status_code)

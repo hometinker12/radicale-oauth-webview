@@ -1,0 +1,6 @@
+{% if skipped.items or skipped.truncated %}
+<p class="flash" role="status">
+  {%- if skipped.items == 1 %}1 item couldn't be shown.{% elif skipped.items %}{{ skipped.items }} items couldn't be shown.{% endif %}
+  {%- if skipped.truncated %} Some events were left out because there are too many to show.{% endif -%}
+</p>
+{% endif %}

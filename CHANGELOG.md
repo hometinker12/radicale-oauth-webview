@@ -6,6 +6,151 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- App passwords can expire after 30, 90 or 365 days, chosen in Settings, or after N days
+  with `radicale-apppass create --expires-days N`. Existing passwords never expire. An
+  expired one is refused like a wrong one and no longer counts toward the limit of 50 per
+  user, `prune` now also removes passwords that expired more than DAYS days ago, and the
+  `app-password-create` audit line has an `expires_days` field. Update both the web and
+  Radicale images: an older Radicale image refuses every password that has an expiry.
+- App passwords can be read-only, for a device that should show calendars and contacts but
+  never change them: tick the box in Settings, or use `radicale-apppass create --read-only`.
+  They need Radicale 3.9 or later, `[rights] type = radicale_oauth_webview.rights` (set in
+  the reference `config/radicale/config`), and `[group] type` and `[sharing] type` left at
+  `none`; otherwise they are refused. The new `config/radicale/config` needs the matching
+  Radicale image (an older one doesn't start with it), so update the checkout and the image
+  together. If you keep your own Radicale config, change the rights type to use them.
+- `RADICALE_IMAGE` and `WEB_IMAGE` in `.env` set the full reference of each Compose
+  image, so you can pin the images by digest (`...@sha256:...`) rather than by a tag that
+  can be pushed again; set both, and `IMAGE_TAG` to the same version. When they are
+  unset, `IMAGE_PREFIX` and `IMAGE_TAG` choose the images as before. Compose can't build
+  an image named by digest, so leave them unset when you use `--build`; see README.md.
+- `radicale-apppass delete-user USERNAME --yes` deletes a former user's app password
+  entries, display settings, hidden calendar choices and web session key, which also
+  stops their devices syncing and ends their web sessions. Without `--yes` it only shows
+  what would be deleted. Calendars and address books are not touched.
+- The web app logs an `audit action=...` line for sign-ins, refused sign-ins, sign-outs,
+  app passwords created and revoked, and collections created, renamed and deleted. See
+  README.md. The warning for a sign-in error sent back to `/callback` now escapes quotes,
+  so that a request can't copy a quoted audit field into it.
+- Images are now also published for `linux/arm64`; releases up to 0.1.3 are `linux/amd64`
+  only.
+- Released images now have a signed build attestation on GitHub, so you can check with
+  `gh attestation verify` that this repository's release workflow built the digest you
+  pin; see README.md.
+- Settings and the new-password page explain setup for iPhone, iPad, Mac and Thunderbird,
+  besides DAVx⁵, with your server address and user name filled in (shown when
+  `RADICALE_URL` is set). If that value can't be parsed as a URL, the iPhone, iPad and Mac
+  steps are left out and a warning is logged.
+- The week can start on Saturday.
+- Show or hide calendars in the month and agenda views; the choice is saved per user.
+- Export a calendar, task list or address book from Settings, as an `.ics` or `.vcf` file.
+- Import an `.ics` or `.vcf` file (up to 2 MiB and 2000 entries) into a new calendar, task
+  list or address book. A reverse proxy that limits request bodies must allow just over
+  2 MiB to the web app.
+- Search events by title, location and description, from one year back to two years ahead.
+- Mark tasks done and reopen them in the web view. A change made on a device in the meantime
+  is kept and reported. Marking a recurring task done completes only the occurrence shown.
+  Each change is logged as an `audit action=...` line.
+- Create events in the web view: all-day or with a start and end in your time zone, with a
+  title, location and description. The web view sends no invitations, updates or
+  cancellations to attendees. Calendars you have hidden are listed last in the form
+  and marked. Each one is logged as an `audit action=event-create` line.
+- Edit events in the web view. Recurring events are edited as a whole series; data the web
+  view doesn't show is kept, apart from another client's formatted copy of a description,
+  or map point of a location, that you change. If an event's stored end is too early for
+  the form to show, changing the start also writes the end the form showed. Each change is
+  logged as an `audit action=event-update` line.
+- Delete events in the web view, after a confirmation page. A repeating event is deleted
+  with all its occurrences. A change made on a device in the meantime is kept and reported,
+  and each deletion is logged as an `audit action=event-delete` line.
+
+### Changed
+- Revoking an app password in Settings now asks for confirmation first, on a page that
+  shows the device's name and when it was created and last synced.
+- The event page's back link returns to the month or agenda you came from, and the month
+  page's Agenda link opens at the first day of the month you are viewing, or at today for
+  the current month.
+- The `web` extra now requires `python-dateutil` below 3.0, which the recurrence limits
+  are written against. The published web image already uses 2.9.0.post0.
+- The app password database now records its schema version and is migrated when the web
+  app, the plugin or the CLI opens it. Nothing to do on upgrade.
+- The images are built on Radicale 3.9.4 and on Alpine 3.25.1, which brings their
+  security fixes. Radicale 3.9.4 also refuses more kinds of malformed calendar and contact
+  data. Some items stored earlier with such data, such as an event with a recurrence
+  INTERVAL of 0, now count as broken: by default Radicale leaves them out and logs a
+  warning, so they disappear from clients and the web app. If you added
+  `validate_path_value = unicode-none` to `config/radicale/config`, Radicale now refuses
+  requests for collections and items whose names have characters above U+00FF, which it
+  used to accept; set it to `none` to keep the former behavior. See Radicale's changelog
+  for the rest.
+- The web image updates urllib3 to 2.8.1, which fixes CVE-2026-141412, CVE-2026-141413,
+  CVE-2026-141414 and CVE-2026-141415, and Authlib to 1.9.12, which fixes a flaw in its
+  OAuth 1 signatures (GHSA-2mw8-rwrm-44hv); the web app doesn't use OAuth 1.
+- **Breaking:** neither image contains pip any more. The image scan reported
+  CVE-2025-47273 for the setuptools 70.3.0 `pkg_resources` that pip carries, also in its
+  newest release, 26.3.1. The vulnerable code (setuptools' `PackageIndex`) was not in the
+  images. Nothing to do for the reference deployment. If you build your own image `FROM`
+  one of these and run `pip`, `python -m ensurepip` or `python -m venv` there, that step
+  now fails; see README.md (Container images) for how to add a package.
+
+### Fixed
+- Both images upgrade busybox (CVE-2026-124747) and the SQLite library (CVE-2026-119586)
+  to Alpine's fixed packages, which the base images don't hold yet. Neither was reachable
+  in these images: they don't use busybox's `wget` for FTP and don't ship the `sqlite3`
+  shell. Building the images now also needs access to Alpine's package repository.
+- `scripts/init.sh` checks the Docker network named by a `PROXY_NETWORK=name` line in
+  `.env`. Before, only the shell environment was read, so its note about a missing
+  network could name the wrong one. Other forms that Compose accepts, such as `export`
+  or `${VAR}`, are still not read.
+- The "Delete forever" button is readable in dark mode (contrast 6.7:1, was 2.5:1).
+- Today's day number is readable when the month view shows it outside the month you are
+  viewing. Before, it was gray on the blue highlight (contrast below 1.2:1).
+- A collection whose name has repeated spaces or line breaks, or only whitespace, can be
+  deleted by typing the name the confirmation page shows. A whitespace-only name is now
+  shown as the collection id.
+- A collection name holding a control character, U+FFFE or U+FFFF is refused with a
+  message when you create or rename a collection. Before, DEL and the C1 controls were
+  saved, though they are normally invisible, and the rest showed the "Calendar server
+  unavailable" page. Tabs, line breaks and other whitespace still become a single space.
+  A collection already stored with DEL or a C1 control in its name can still have its color
+  changed if you leave the name as it is; a changed name can't hold these characters.
+- A recurring task shows its earliest occurrence that isn't completed or cancelled, with
+  that occurrence's due date and title. Before, changed occurrences were ignored, so a
+  finished first occurrence stayed listed as overdue. A series with every occurrence
+  completed is listed once as completed, and one with every occurrence cancelled isn't
+  listed. If the next open occurrence can't be worked out (a recurrence limit, the page
+  time limit, a DUE that is before its DTSTART or a different kind of value, or none
+  within about five years of a series that goes on), the task is shown with the series'
+  own dates and counted in the page's notice.
+- The month, agenda and tasks pages say when events or tasks couldn't be shown (unreadable
+  items, recurrence limits, the page time limit, or too many events for one view). Before,
+  they were only logged.
+- Starting both containers, or both web workers, at once on a new app password database
+  could fail with "database is locked".
+- A correct app password is accepted while another process holds the database's write
+  lock. When the "last synced" time was due for an update, the login used to wait 10
+  seconds and then fail. Recording that time now waits at most about a quarter of a
+  second for the lock, and a failure to record it is logged as a warning.
+- A login whose password Radicale decoded to text that cannot be encoded as UTF-8 (a
+  lone surrogate) now fails like a wrong password, with 401 after the failed-login
+  padding. A client could cause this by naming a charset such as `unicode_escape` or
+  `utf-7` in the request's `Content-Type`; Radicale used to answer 500 at once, without
+  the padding.
+- Building the Radicale image no longer downloads an unpinned setuptools from PyPI; it
+  installs the build backend from the hashed pins in `docker/requirements-build.txt`,
+  as the web image does.
+- The web image serves requests with four threads in each of its two workers, so a few
+  requests waiting on Radicale or the identity provider no longer block other users or
+  the health check (each worker handles four at a time). Calendar data is read one
+  request at a time in each worker, and a worker that takes more than 30 seconds to read
+  it is restarted.
+- Both containers refuse to start, with a clear error, when
+  `RADICALE_APPPASS_SERVICE_SECRET` is not valid UTF-8. Before, they started and then
+  failed on every request the web app made to Radicale.
+
 ## [0.1.3] - 2026-12-12
 
 ### Changed
@@ -268,7 +413,8 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.0...v0.1.1

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ e.summary }}{% endblock %}
 {% block content %}
-<p><a href="{{ back }}">‹ Back to calendar</a></p>
+<p><a href="{{ back }}">‹ {{ back_label }}</a></p>
 <section class="card">
   <h1>{{ e.summary }}</h1>
   <dl class="details">
@@ -11,5 +11,8 @@
     {% if e.url %}<dt>Link</dt><dd class="wrap">{{ e.url }}</dd>{% endif %}
   </dl>
   {% if e.description %}<div class="description">{{ e.description }}</div>{% endif %}
+  {% if delete_url %}
+  <p class="buttons">{% if edit_url %}<a href="{{ edit_url }}">Edit</a>{% endif %} <a class="danger" href="{{ delete_url }}">Delete</a></p>
+  {% endif %}
 </section>
 {% endblock %}

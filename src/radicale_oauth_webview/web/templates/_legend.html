@@ -1,7 +1,16 @@
 {% if calendars %}
-<ul class="legend">
-  {% for c in calendars %}<li><span class="dot {{ c.css }}"></span>{{ c.name }}</li>{% endfor %}
-</ul>
+<form method="post" action="{{ url_for('set_visibility') }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="from" value="{{ legend_from }}">
+  <input type="hidden" name="at" value="{{ legend_at }}">
+  <ul class="legend">
+    {% for c in calendars %}<li>
+      <input type="hidden" name="listed" value="{{ c.id }}">
+      <label><input type="checkbox" name="show" value="{{ c.id }}"{% if c.id not in hidden %} checked{% endif %}><span class="dot {{ c.css }}"></span>{{ c.name }}</label>
+    </li>{% endfor %}
+    <li><button type="submit" class="button ghost">Update</button></li>
+  </ul>
+</form>
 {% else %}
 <p class="empty">You don't have any calendars yet. <a href="{{ url_for('settings') }}#collections">Create one in Settings</a>.</p>
 {% endif %}

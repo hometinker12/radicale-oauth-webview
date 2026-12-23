@@ -7,12 +7,16 @@
   <h1>{{ first | date }} – {{ last | date }}</h1>
   <a class="button ghost" href="{{ url_for('agenda') }}">Today</a>
   <span class="spacer"></span>
+  {% if calendars %}
+  <a class="button" href="{{ url_for('new_event', date=first.isoformat(), from='agenda', at=first.isoformat()) }}">New event</a>
+  {% endif %}
   <div class="segmented">
     <a href="{{ url_for('calendar', month=first.strftime('%Y-%m')) }}">Month</a>
     <a href="{{ url_for('agenda') }}" aria-current="page">Agenda</a>
   </div>
 </div>
 {% include "_legend.html" %}
+{% include "_skipped.html" %}
 {% if days %}
 <ol class="agenda">
   {% for day, events in days %}
@@ -21,7 +25,7 @@
     <ul>
       {% for e in events %}
       <li>
-        <a class="row {{ e.collection.css }}" href="{{ event_url(e) }}">
+        <a class="row {{ e.collection.css }}" href="{{ event_url(e, 'agenda', first.isoformat()) }}">
           <span class="dot {{ e.collection.css }}"></span>
           <span class="time">{% if e.all_day %}All day{% else %}{{ e.start | clock }}{% endif %}</span>
           <span class="what">{{ e.summary }}{% if e.location %} <span class="muted">· {{ e.location }}</span>{% endif %}</span>
@@ -33,6 +37,6 @@
   {% endfor %}
 </ol>
 {% elif calendars %}
-<p class="empty">Nothing scheduled in these 60 days.</p>
+<p class="empty">Nothing scheduled in these 60 days{% if calendars | selectattr('id', 'in', hidden) | first %} in the calendars shown{% endif %}.</p>
 {% endif %}
 {% endblock %}

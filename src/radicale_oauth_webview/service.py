@@ -25,7 +25,25 @@ def secret_from_env() -> Optional[str]:
     if len(secret) < MIN_SECRET_LEN:
         raise RuntimeError(
             f"RADICALE_APPPASS_SERVICE_SECRET must be at least {MIN_SECRET_LEN} characters")
+    check_encodes_as_utf8(secret)
     return secret
+
+
+def encodes_as_utf8(text: str) -> bool:
+    """Whether `text` encodes as UTF-8, which hashing it in store.digest,
+    service_password and verify needs. A lone surrogate does not."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def check_encodes_as_utf8(secret: str) -> None:
+    """Raise RuntimeError unless service_password can encode `secret`. On Linux
+    os.environ holds a byte that is not UTF-8 as a lone surrogate."""
+    if not encodes_as_utf8(secret):
+        raise RuntimeError("RADICALE_APPPASS_SERVICE_SECRET must be valid UTF-8")
 
 
 def service_password(secret: str, username: str) -> str:
