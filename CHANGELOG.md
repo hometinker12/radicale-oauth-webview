@@ -71,6 +71,10 @@ All notable changes to this project are documented here. The format follows
   for the rest.
 
 ### Fixed
+- Both images upgrade busybox (CVE-2026-124747) and the SQLite library (CVE-2026-119586)
+  to Alpine's fixed packages, which the base images don't hold yet. Neither was reachable
+  in these images: they don't use busybox's `wget` for FTP and don't ship the `sqlite3`
+  shell. Building the images now also needs access to Alpine's package repository.
 - `scripts/init.sh` checks the Docker network named by a `PROXY_NETWORK=name` line in
   `.env`. Before, only the shell environment was read, so its note about a missing
   network could name the wrong one. Other forms that Compose accepts, such as `export`

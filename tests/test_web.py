@@ -1341,6 +1341,35 @@ def test_image_scan_ignore_entries_have_a_reason_and_an_expiry():
         assert type(entry.get("expired_at")) is date, entry
 
 
+@pytest.mark.parametrize("image", ["radicale", "web"])
+def test_images_upgrade_alpine_packages_instead_of_ignoring_them(image):
+    # The pinned base images hold a busybox and an SQLite library with fixed
+    # vulnerabilities. The shipped stage upgrades them, unpinned, while still root,
+    # and the scan's ignore list leaves none of them out. An entry there without
+    # purls would cover every package, so each one has to name its packages.
+    root = Path(__file__).parent.parent
+    text = (root / "docker" / f"{image}.Dockerfile").read_text(encoding="utf-8")
+    final = re.split(r"^FROM\s", text.replace("\\\n", " "), flags=re.M)[-1]
+    steps = [shlex.split(line) for line in final.splitlines()
+             if line.startswith(("USER ", "RUN "))]
+    packages = ["busybox", "busybox-binsh", "ssl_client", "sqlite-libs"]
+    upgrade = ["RUN", "apk", "upgrade", "--no-cache", *packages]
+    assert upgrade in steps
+    before = [step[1] for step in steps[:steps.index(upgrade)] if step[0] == "USER"]
+    # The Radicale base image's user is radicale; python:alpine's is already root.
+    assert before[-1:] == {"radicale": ["root"], "web": []}[image]
+    # Each image still ends as its own user, not as root.
+    users = [step[1] for step in steps if step[0] == "USER"]
+    assert users[-1] == image
+    ignore = yaml.safe_load((root / ".trivyignore.yaml").read_text(encoding="utf-8"))
+    entries = [entry for section in ignore.values() for entry in section]
+    for entry in entries:
+        assert entry.get("purls"), entry
+    # A purl's version and qualifiers only narrow which builds of a package it covers.
+    ignored = {re.split(r"[@?]", purl)[0] for entry in entries for purl in entry["purls"]}
+    assert not ignored & {f"pkg:apk/alpine/{name}" for name in packages}
+
+
 def test_ci_and_a_weekly_run_scan_both_images():
     # The scan is a CI job, so release.yml waits for it, and also runs weekly. It
     # fails on HIGH and CRITICAL findings that have a fix, with a scanner pinned by

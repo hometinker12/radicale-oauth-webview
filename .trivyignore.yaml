@@ -1,25 +1,8 @@
 # Findings the image scan (.github/workflows/scan.yml) leaves out, in both images. Every
-# entry needs a statement (why it is acceptable for now) and an expired_at date, from
-# which (00:00 UTC) the scan fails on it again.
+# entry needs purls (the packages it is for; without them it covers every package), a
+# statement (why it is acceptable for now) and an expired_at date, from which (00:00 UTC)
+# the scan fails on it again.
 vulnerabilities:
-  - id: CVE-2026-124747
-    purls:
-      - pkg:apk/alpine/busybox
-      - pkg:apk/alpine/busybox-binsh
-      - pkg:apk/alpine/ssl_client
-    statement: >-
-      Heap overflow in busybox wget when it resumes an FTP download. Nothing in the
-      images does that: their one use of wget is the web image's health check, a plain
-      HTTP request to 127.0.0.1. Fixed in Alpine, waiting for rebuilt base images.
-    expired_at: 2027-01-31
-  - id: CVE-2026-119586
-    purls:
-      - pkg:apk/alpine/sqlite-libs
-    statement: >-
-      Command injection through the .recover command of the sqlite3 shell. The images
-      ship the SQLite library without the shell. Fixed in Alpine, waiting for rebuilt
-      base images.
-    expired_at: 2027-01-31
   - id: CVE-2025-47273
     purls:
       - pkg:pypi/setuptools@70.3.0

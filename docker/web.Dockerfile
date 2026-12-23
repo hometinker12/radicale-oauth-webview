@@ -1,7 +1,7 @@
 # Web calendar (OIDC sign-in, calendar/task views, settings).
 #   docker build -f docker/web.Dockerfile -t radicale-oauth-webview-web .
-# Both stages pin the base image by tag and digest, so builds are reproducible and
-# Dependabot can update the pins. Keep the two FROM lines identical.
+# Both stages pin the base image by tag and digest, so every build starts from the
+# same image and Dependabot can update the pins. Keep the two FROM lines identical.
 FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b AS build
 RUN python -m venv /venv
 # Dependencies and the build backend (setuptools) come from hashed pins; see the README
@@ -25,6 +25,13 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (web)" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}"
+
+# The pinned base image holds busybox and SQLite packages with vulnerabilities that
+# Alpine has since fixed (CVE-2026-124747, CVE-2026-119586), so upgrade just those.
+# No versions: Alpine's repository drops old ones, which would break a later build.
+# This layer therefore depends on the day of the build (a cached one isn't run again).
+# It can go once the base image has the fixes.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client sqlite-libs
 
 # Same uid as the radicale user so both containers can write the shared SQLite db.
 RUN addgroup -g 1000 web && adduser -D -u 1000 -G web web

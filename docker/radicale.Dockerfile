@@ -9,8 +9,9 @@ FROM scratch AS pkgsrc
 COPY pyproject.toml README.md LICENSE.md docker/requirements-build.txt /
 COPY src /src
 
-# The base image is pinned by tag and digest, so builds are reproducible and
-# Dependabot can update the pin. To use another Radicale release, edit this line.
+# The base image is pinned by tag and digest, so every build starts from the same
+# image and Dependabot can update the pin. To use another Radicale release, edit this
+# line.
 FROM ghcr.io/kozea/radicale:3.9.4@sha256:4a257f79ff001850d3b1e94943fc303ef22f24807e2f583289c803ca24c29cff
 
 ARG VERSION=dev
@@ -25,6 +26,12 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (radicale)" \
       org.opencontainers.image.created="${CREATED}"
 
 USER root
+# The pinned base image holds busybox and SQLite packages with vulnerabilities that
+# Alpine has since fixed (CVE-2026-124747, CVE-2026-119586), so upgrade just those.
+# No versions: Alpine's repository drops old ones, which would break a later build.
+# This layer therefore depends on the day of the build (a cached one isn't run again).
+# It can go once the base image has the fixes.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client sqlite-libs
 # The mount is writable so pip can build in place; BuildKit discards what is
 # written to it when the RUN ends. The build backend (setuptools) comes from hashed
 # pins and goes into a tmpfs: no image layer keeps it, and it is never installed into

@@ -619,6 +619,13 @@ CRITICAL vulnerabilities that have a fix, except those listed in
 [`.trivyignore.yaml`](.trivyignore.yaml), each with a reason and the date it expires. It
 scans a fresh build of the repository, not the images already on Docker Hub.
 
+Where Alpine has fixed a vulnerability that the pinned base image still holds, the
+Dockerfile upgrades the affected packages with `apk upgrade`; for now these are busybox and
+the SQLite library, in both images. No versions are pinned there, so a build gets what
+Alpine's repository holds that day, needs to reach that repository, and two builds of one
+commit can differ. Docker reuses a cached upgrade layer; build with `--no-cache` to run it
+again. Releases are built without a cache.
+
 Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
 Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`
 since Docker 23.0, of Compose v2 and of buildx. Each Dockerfile
