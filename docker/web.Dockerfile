@@ -6,13 +6,14 @@ FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15e
 RUN python -m venv /venv
 # Dependencies and the build backend (setuptools) come from hashed pins; see the README
 # for how to regenerate them. The package itself is installed without resolving or
-# downloading anything, and setuptools is removed again so it stays out of the image.
+# downloading anything, then setuptools and pip are removed so they stay out of the
+# image.
 COPY docker/requirements-web.txt docker/requirements-build.txt /
 RUN /venv/bin/pip install --no-cache-dir --require-hashes -r /requirements-web.txt -r /requirements-build.txt
 COPY pyproject.toml README.md LICENSE.md /src/
 COPY src /src/src
 RUN /venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation /src \
-    && /venv/bin/pip uninstall -y setuptools
+    && /venv/bin/pip uninstall -y setuptools pip
 
 FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 ARG VERSION=dev
@@ -32,6 +33,13 @@ LABEL org.opencontainers.image.title="radicale-oauth-webview (web)" \
 # This layer therefore depends on the day of the build (a cached one isn't run again).
 # It can go once the base image has the fixes.
 RUN apk upgrade --no-cache busybox busybox-binsh ssl_client sqlite-libs
+
+# pip carries a copy of setuptools' pkg_resources that the image scan reports
+# (CVE-2025-47273), and nothing here runs it. /venv has none (see above); remove the
+# base Python's, and the wheel ensurepip would bring it back from. The base image's
+# layers still hold the files, so this step doesn't make the image smaller.
+RUN /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -r /usr/local/lib/python3.*/ensurepip/_bundled
 
 # Same uid as the radicale user so both containers can write the shared SQLite db.
 RUN addgroup -g 1000 web && adduser -D -u 1000 -G web web

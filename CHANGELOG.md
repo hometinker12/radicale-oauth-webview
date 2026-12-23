@@ -69,6 +69,12 @@ All notable changes to this project are documented here. The format follows
   requests for collections and items whose names have characters above U+00FF, which it
   used to accept; set it to `none` to keep the former behavior. See Radicale's changelog
   for the rest.
+- **Breaking:** neither image contains pip any more. The image scan reported
+  CVE-2025-47273 for the setuptools 70.3.0 `pkg_resources` that pip carries, also in its
+  newest release, 26.3.1. The vulnerable code (setuptools' `PackageIndex`) was not in the
+  images. Nothing to do for the reference deployment. If you build your own image `FROM`
+  one of these and run `pip`, `python -m ensurepip` or `python -m venv` there, that step
+  now fails; see README.md (Container images) for how to add a package.
 
 ### Fixed
 - Both images upgrade busybox (CVE-2026-124747) and the SQLite library (CVE-2026-119586)

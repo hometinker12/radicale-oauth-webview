@@ -615,9 +615,9 @@ set the prefix there too.
 
 CI builds both images for `linux/amd64` and scans them with Trivy, on pushes to `main` and
 `dev`, on pull requests, and once a week for the default branch. The scan fails on HIGH and
-CRITICAL vulnerabilities that have a fix, except those listed in
-[`.trivyignore.yaml`](.trivyignore.yaml), each with a reason and the date it expires. It
-scans a fresh build of the repository, not the images already on Docker Hub.
+CRITICAL vulnerabilities that have a fix, except any listed in
+[`.trivyignore.yaml`](.trivyignore.yaml), each with a reason and the date it expires (none
+now). It scans a fresh build of the repository, not the images already on Docker Hub.
 
 Where Alpine has fixed a vulnerability that the pinned base image still holds, the
 Dockerfile upgrades the affected packages with `apk upgrade`; for now these are busybox and
@@ -625,6 +625,24 @@ the SQLite library, in both images. No versions are pinned there, so a build get
 Alpine's repository holds that day, needs to reach that repository, and two builds of one
 commit can differ. Docker reuses a cached upgrade layer; build with `--no-cache` to run it
 again. Releases are built without a cache.
+
+After 0.1.3 neither image has pip. pip carries a copy of setuptools' `pkg_resources` that
+the scan reports (CVE-2025-47273) and running the images doesn't need pip, so the
+Dockerfiles remove it, with the wheel that `python -m ensurepip` and `python -m venv`
+install it from. To add a Python package in an image of your own built `FROM` one of
+these, take pip from a Python image for that one `RUN`:
+
+```dockerfile
+FROM python:3.15-alpine AS pip
+FROM hometinker12/radicale-oauth-webview-radicale:<version>
+USER root
+RUN --mount=type=bind,from=pip,source=/usr/local/lib/python3.15/site-packages,target=/pip \
+    PYTHONPATH=/pip /app/bin/python -m pip install --no-cache-dir <package>
+USER radicale
+```
+
+For the web image, start from `hometinker12/radicale-oauth-webview-web:<version>`, use
+`/venv/bin/python` and end with `USER web`.
 
 Both accept `VERSION`, `REVISION` and `CREATED` build args for OCI labels. The Radicale
 Dockerfile uses `RUN --mount`, so it needs BuildKit, the default builder of `docker build`

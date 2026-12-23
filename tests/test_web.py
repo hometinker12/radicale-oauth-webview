@@ -747,7 +747,7 @@ def test_radicale_image_installs_only_hashed_downloads():
     run, = [run for run in re.findall(r"^\s*RUN\s+(.*)$", text, re.M | re.I) if "pip" in run]
     # The whole RUN, so another requirement, option or command fails here: the hashed
     # build backend goes into the tmpfs, then it builds the package, with nothing left
-    # for pip to download.
+    # for pip to download, and then pip is removed.
     assert [shlex.split(part) for part in run.split("&&")] == [
         ["--mount=type=bind,from=pkgsrc,target=/src,rw",
          "--mount=type=tmpfs,target=/buildtools",
@@ -755,6 +755,9 @@ def test_radicale_image_installs_only_hashed_downloads():
          "--target", "/buildtools", "-r", "/src/requirements-build.txt"],
         ["PYTHONPATH=/buildtools", "/app/bin/python", "-m", "pip", "install",
          "--no-cache-dir", "--no-deps", "--no-build-isolation", "/src"],
+        ["/app/bin/python", "-m", "pip", "uninstall", "-y", "pip"],
+        ["/usr/local/bin/python", "-m", "pip", "uninstall", "-y", "pip"],
+        ["rm", "-r", "/usr/local/lib/python3.*/ensurepip/_bundled"],
     ]
 
 
@@ -1335,6 +1338,8 @@ def test_image_scan_ignore_entries_have_a_reason_and_an_expiry():
     # does that.
     root = Path(__file__).parent.parent
     ignore = yaml.safe_load((root / ".trivyignore.yaml").read_text(encoding="utf-8"))
+    # The list stays, empty when nothing is left out.
+    assert isinstance(ignore["vulnerabilities"], list)
     for entry in [entry for section in ignore.values() for entry in section]:
         assert entry.get("id"), entry
         assert str(entry.get("statement") or "").strip(), entry
@@ -1368,6 +1373,41 @@ def test_images_upgrade_alpine_packages_instead_of_ignoring_them(image):
     # A purl's version and qualifiers only narrow which builds of a package it covers.
     ignored = {re.split(r"[@?]", purl)[0] for entry in entries for purl in entry["purls"]}
     assert not ignored & {f"pkg:apk/alpine/{name}" for name in packages}
+
+
+@pytest.mark.parametrize("image", ["radicale", "web"])
+def test_images_remove_pip_instead_of_ignoring_its_setuptools(image):
+    # pip carries a copy of setuptools' pkg_resources that the scan reports
+    # (CVE-2025-47273). The shipped image gets no pip, nor the wheel ensurepip would
+    # bring one back from, and the ignore list no longer leaves the finding out.
+    root = Path(__file__).parent.parent
+    text = (root / "docker" / f"{image}.Dockerfile").read_text(encoding="utf-8")
+    stages = re.split(r"^FROM\s", text.replace("\\\n", " "), flags=re.M)[1:]
+    *earlier, final = [
+        [shlex.split(command) for line in stage.splitlines() if line.startswith("RUN ")
+         for command in line[4:].split("&&")]
+        for stage in stages]
+    uninstall = ["-m", "pip", "uninstall", "-y", "pip"]
+    removals = [["/usr/local/bin/python", *uninstall],
+                ["rm", "-r", "/usr/local/lib/python3.*/ensurepip/_bundled"]]
+    if image == "radicale":
+        removals.insert(0, ["/app/bin/python", *uninstall])
+    # Commands that can install pip: ones that name pip or ensurepip, and `-m venv`,
+    # which runs ensurepip.
+    def naming_pip(commands):
+        return [command for command in commands
+                if re.search(r"\bpip\b|ensurepip|-m ?venv\b", " ".join(command))]
+
+    if image == "web":
+        # /venv is copied from the build stage, so it has to lose pip there, and
+        # nothing there may put it back.
+        uninstall_venv = ["/venv/bin/pip", "uninstall", "-y", "setuptools", "pip"]
+        assert naming_pip(earlier[-1])[-1] == uninstall_venv
+    # The last such commands in the shipped stage, so none installs it again.
+    assert naming_pip(final)[-len(removals):] == removals
+    ignore = yaml.safe_load((root / ".trivyignore.yaml").read_text(encoding="utf-8"))
+    ids = [entry["id"] for section in ignore.values() for entry in section]
+    assert "CVE-2025-47273" not in ids
 
 
 def test_ci_and_a_weekly_run_scan_both_images():
