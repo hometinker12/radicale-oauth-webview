@@ -53,8 +53,8 @@ All notable changes to this project are documented here. The format follows
   is kept and reported. Marking a recurring task done completes only the occurrence shown.
   Each change is logged as an `audit action=...` line.
 - Create events in the web view: all-day or with a start and end in your time zone, with a
-  title, location and description. Each one is logged as an `audit action=event-create`
-  line.
+  title, location and description. Calendars you have hidden are listed last in the form
+  and marked. Each one is logged as an `audit action=event-create` line.
 - Edit events in the web view. Recurring events are edited as a whole series; data the web
   view doesn't show is kept, apart from another client's formatted copy of a description,
   or map point of a location, that you change. If an event's stored end is too early for

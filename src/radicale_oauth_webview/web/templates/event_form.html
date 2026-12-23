@@ -24,7 +24,7 @@
     {% else %}
     <label>Calendar
       <select name="c">
-        {% for c in calendars %}<option value="{{ c.id }}"{% if c.id == values.get('c') %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+        {% for c in calendars %}<option value="{{ c.id }}"{% if c.id == values.get('c') %} selected{% endif %}>{{ c.name }}{% if c.id in hidden %} (hidden){% endif %}</option>{% endfor %}
       </select>
     </label>
     {% endif %}

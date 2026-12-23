@@ -3614,6 +3614,16 @@ def test_new_event_form_offers_only_calendars(app):
     assert form_fields(page)["start_date"] == today
 
 
+def test_new_event_form_puts_hidden_calendars_last_and_says_so(app):
+    c, client, _ = calendar_of(app)
+    make_calendar(c, "Work")
+    first, second = [x for x in client.list_collections() if x.events]
+    app.test_store.set_hidden_calendars("alice", {first.id})
+    options = re.findall(r'<option value="([^"]*)">([^<]*)</option>',
+                         c.get("/event/new").get_data(as_text=True))
+    assert options == [(second.id, second.name), (first.id, first.name + " (hidden)")]
+
+
 @pytest.mark.parametrize("last, end", [("2026-12-30", "20261231"), ("2027-01-02", "20270103")])
 def test_new_all_day_event(app, last, end):
     c, client, home = calendar_of(app)

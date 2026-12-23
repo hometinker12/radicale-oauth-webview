@@ -759,8 +759,12 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         """The form for a new event holding ``values``, its times read in ``zone``."""
         day = edits.day_arg(values.get("start_date", "")) or datetime.now(tz()).date()
         back, back_label = _back_url(values.get("from", ""), values.get("at", ""), day)
+        hidden = store.hidden_calendars(user())
+        # Shown ones first: the first is preselected, and month and agenda would leave
+        # out an event in a hidden one.
+        calendars = sorted((c for c in colls if c.events), key=lambda c: c.id in hidden)
         return render_template(
-            "event_form.html", nav="calendar", calendars=[c for c in colls if c.events],
+            "event_form.html", nav="calendar", calendars=calendars, hidden=hidden,
             values=values, zone=zone, error=error, back=back, back_label=back_label,
             event=None, too_long=(), date_limits=True,
             max_text=edits.MAX_SHORT_TEXT, max_description=edits.MAX_DESCRIPTION), status

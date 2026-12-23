@@ -48,7 +48,8 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 
 In the web view you can create, edit and delete events, and mark tasks done and reopen them.
 An event's form has a title, a location, a description of up to 4000 characters, and a start
-and end that are times in your time zone or whole days. A new event doesn't repeat. Editing
+and end that are times in your time zone or whole days. Calendars you have hidden come last
+in the form for a new event and are marked. A new event doesn't repeat. Editing
 keeps what the form doesn't show, such as reminders, attendees and repeat rules, but changing
 a description or location drops another client's formatted copy of the description or map
 point for the location. Deleting an event asks for confirmation first, can't be undone, and
