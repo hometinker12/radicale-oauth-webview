@@ -52,8 +52,6 @@ def _serve_radicale(tmp_path, monkeypatch, rights, sections=None):
 @pytest.fixture
 def groups_support():
     """Skip on a Radicale without read-only app passwords (before 3.9)."""
-    # Not looked up at import time: importing Radicale then, before web/dav.py, would
-    # change which XML prefix for DAV: wins, which the dav_prefix test can see.
     auth = pytest.importorskip("radicale.auth")
     if not hasattr(auth.BaseAuth, "_login_ext_with_groups"):
         pytest.skip("this Radicale can't mark a login as read-only")

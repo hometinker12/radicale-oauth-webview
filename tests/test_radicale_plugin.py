@@ -3,6 +3,7 @@
 import re
 import sqlite3
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
@@ -441,12 +442,13 @@ def test_dav_prefix_behind_proxy_and_plain_internally(radicale_server, tmp_path,
             environ["HTTP_X_FORWARDED_PROTO"] = "https"
         status = {}
         body = b"".join(app(environ, lambda s, h: status.setdefault("code", int(s.split()[0]))))
-        return status["code"], body
+        # Parsed, because the prefix Radicale writes for DAV: depends on whether
+        # web/dav.py, which registers another one, was imported before or after it.
+        assert status["code"] == 207, body
+        return ET.fromstring(body).findtext("{DAV:}response/{DAV:}href")
 
-    code, body = call("/dav/alice/", proxied=True)
-    assert code == 207 and b"<href>/dav/alice/</href>" in body
-    code, body = call("/alice/", proxied=False)
-    assert code == 207 and b"<href>/alice/</href>" in body
+    assert call("/dav/alice/", proxied=True) == "/dav/alice/"
+    assert call("/alice/", proxied=False) == "/alice/"
 
 
 def test_service_secret_that_is_not_utf8_stops_radicale(tmp_path, monkeypatch):
