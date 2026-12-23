@@ -60,6 +60,9 @@ All notable changes to this project are documented here. The format follows
   or map point of a location, that you change. If an event's stored end is too early for
   the form to show, changing the start also writes the end the form showed. Each change is
   logged as an `audit action=event-update` line.
+- Delete events in the web view, after a confirmation page. A repeating event is deleted
+  with all its occurrences. A change made on a device in the meantime is kept and reported,
+  and each deletion is logged as an `audit action=event-delete` line.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

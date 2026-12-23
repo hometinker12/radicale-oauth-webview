@@ -612,6 +612,8 @@ class EventDetail:
     recurring: bool
     url: str
     editable: bool  # whether the page may offer to edit it
+    series: bool  # the item repeats, or holds several occurrences, all deleted with it
+    attendees: bool
 
 
 def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
@@ -727,7 +729,9 @@ def event_detail(ics: str, tz: tzinfo, occurrence: Optional[str] = None,
         location=_text(master, "LOCATION"), description=_text(master, "DESCRIPTION"),
         recurring=recurring, url=_text(master, "URL"),
         editable=any(c.name == "VEVENT" and c.get("RECURRENCE-ID") is None
-                     for c in cal.subcomponents))
+                     for c in cal.subcomponents),
+        series=recurring or len(comps) > 1,
+        attendees=any(c.get("ATTENDEE") is not None for c in comps))
 
 
 def _first_text(comp, name: str) -> str:

@@ -46,20 +46,21 @@ doesn't stop their devices; see [Removing a user](#removing-a-user).
 - **Admin CLI** for creating and revoking app passwords without the web app, and for
   removing a user's access, settings and app password entries.
 
-In the web view you can create and edit events, and mark tasks done and reopen them. An
-event's form has a title, a location, a description of up to 4000 characters, and a start and
-end that are times in your time zone or whole days. A new event doesn't repeat. Editing keeps
-what the form doesn't show, such as reminders, attendees and repeat rules, but changing a
-description or location drops another client's formatted copy of the description or map
-point for the location. No invitations are sent. A repeating event is edited as a whole
-series, and occurrences changed one by one keep their own details. Its start can't be changed
-there if the series has skipped, added or changed occurrences, repeats more often than daily,
-or has a rule that picks days (such as "every Monday and Friday") or ends on a date. A title
-or location over 255 characters, or a description over 4000, can't be edited there. Marking a
-repeating task done completes only the occurrence shown. Reopen appears once the whole series
-is completed; until then, undo it in a task app. Some repeating tasks have no button, such as
-one with a change to "this and all later occurrences". You do everything else about tasks in
-your calendar apps.
+In the web view you can create, edit and delete events, and mark tasks done and reopen them.
+An event's form has a title, a location, a description of up to 4000 characters, and a start
+and end that are times in your time zone or whole days. A new event doesn't repeat. Editing
+keeps what the form doesn't show, such as reminders, attendees and repeat rules, but changing
+a description or location drops another client's formatted copy of the description or map
+point for the location. Deleting an event asks for confirmation first, can't be undone, and
+for a repeating event removes every occurrence. No invitations or cancellations are sent. A
+repeating event is edited as a whole series, and occurrences changed one by one keep their
+own details. Its start can't be changed there if the series has skipped, added or changed
+occurrences, repeats more often than daily, or has a rule that picks days (such as "every
+Monday and Friday") or ends on a date. A title or location over 255 characters, or a
+description over 4000, can't be edited there. Marking a repeating task done completes only
+the occurrence shown. Reopen appears once the whole series is completed; until then, undo it
+in a task app. Some repeating tasks have no button, such as one with a change to "this and
+all later occurrences". You do everything else about tasks in your calendar apps.
 
 ## Screenshots
 
@@ -138,8 +139,9 @@ Month view on a phone:
   however active (sign in again to continue); signing out of a signed-in session ends
   all of the user's sessions, in every browser and in any copy of the cookie; strict
   CSP with no scripts; `no-store` caching. Deleting a collection requires typing its name.
-- **Web edits**: completing or reopening a task is written with `If-Match`, only over the
-  version the page showed, so a change made on a device in the meantime is kept.
+- **Web edits**: completing or reopening a task, and changing or deleting an event, is sent
+  with `If-Match`, only for the version the page showed, so a change made on a device in the
+  meantime is kept.
 - **Usernames come from one claim** (`OIDC_USERNAME_CLAIM`): up to 128 ASCII letters,
   digits and `._@+-`, starting with a letter or digit, with at most one `@`, and not
   at the end. `+` is allowed (as in `alice+work@example.com`) because Radicale's
@@ -452,6 +454,7 @@ search or filter to the start of the line.
 | `collection-delete` | one is deleted | `id`, `name` |
 | `event-create` | an event is created in the web app | `collection`, `item` |
 | `event-update` | an event is changed in the web app | `collection`, `item` |
+| `event-delete` | an event is deleted in the web app | `collection`, `item` |
 | `task-complete` | a task is marked done in the web app | `collection`, `item` |
 | `task-reopen` | a task is reopened in the web app | `collection`, `item` |
 

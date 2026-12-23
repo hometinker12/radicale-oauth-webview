@@ -1584,6 +1584,8 @@ CSRF_ROUTES = {
                      "tz": "UTC", "title": "Lunch", "start_date": "2026-11-27",
                      "start_time": "20:00", "end_date": "2026-11-27", "end_time": "21:00"},
                     "events"),
+    "/event/delete": ({"c": _calendar_id, "i": "e1.ics", "etag": _event_etag("e1.ics")},
+                      "events"),
 }
 
 
@@ -3240,6 +3242,18 @@ def test_calendar_data_is_only_parsed_in_a_turn(app, monkeypatch):
     assert parsed == [True, True]  # the item, then the zone's definition
     assert requested and not any(requested)
 
+    # Deleting reads the item in a turn, on the confirmation page and again for the post.
+    parsed.clear()
+    requested.clear()
+    fields = delete_fields(c, home, "e1.ics")
+    assert parsed == [True]
+    assert requested and not any(requested)
+    parsed.clear()
+    requested.clear()
+    assert c.post("/event/delete", data=fields).status_code == 302
+    assert parsed == [True]
+    assert requested and not any(requested)
+
 
 def test_turn_deadline_starts_when_the_turn_does():
     deadlines, holding = [], threading.Event()
@@ -4559,6 +4573,220 @@ def test_edit_cannot_reach_another_users_event(open_app, monkeypatch):
     assert alices.get_item(private, "e.ics") == before
     assert save_edit(bob, fields, title="y").status_code == 302  # his own takes it
     assert "SUMMARY:y" in bobs.get_item(own, "e.ics")
+    assert alices.get_item(private, "e.ics") == before
+
+
+# -- deleting events ---------------------------------------------------------------
+
+def delete_url(home, item="e.ics", **query):
+    return "/event/delete?" + urlencode({"c": home.id, "i": item, **query})
+
+
+def delete_fields(c, home, item="e.ics", **query):
+    page = c.get(delete_url(home, item, **query))
+    assert page.status_code == 200
+    return form_fields(page.get_data(as_text=True), "/event/delete")
+
+
+def delete_audit(caplog):
+    return [line for line in _audit(caplog) if " action=event-delete " in line]
+
+
+def test_delete_event_from_the_event_page(app, caplog):
+    c, client, home, before = saved_event(app, EVENT)
+    month = c.get("/calendar?month=2026-11").data
+    page = c.get(event_href(month)).get_data(as_text=True)
+    link = html.unescape(re.search(r'<a class="danger" href="([^"]*)">Delete</a>', page).group(1))
+    assert link == delete_url(home, **{"from": "month", "at": "2026-11"})
+
+    confirm = c.get(link).get_data(as_text=True)
+    assert "Delete \u201cDentist &lt;b&gt;\u201d?" in confirm
+    assert "<dt>When</dt><dd>Fri, Nov 27, 2026 \u00b7 3pm \u2013 4pm</dd>" in confirm
+    assert '"></span>Home</dd>' in confirm and "It can't be undone." in confirm
+    assert "every occurrence" not in confirm and "has attendees" not in confirm
+    assert 'href="/calendar?month=2026-11">Cancel</a>' in confirm
+    assert 'href="/calendar?month=2026-11">\u2039 Back to calendar</a>' in confirm
+    assert client.get_item(home, "e.ics") == before  # asking deletes nothing
+    fields = form_fields(confirm, "/event/delete")
+    assert fields == {"csrf": "tok", "c": home.id, "i": "e.ics", "from": "month",
+                      "at": "2026-11", "etag": client.get_item_with_etag(home, "e.ics")[1]}
+    assert delete_audit(caplog) == []
+
+    r = c.post("/event/delete", data=fields)
+    assert r.status_code == 302 and r.headers["Location"] == "/calendar?month=2026-11"
+    assert client.events(home, None, None) == []
+    body = c.get(r.headers["Location"]).get_data(as_text=True)
+    assert "Event deleted." in body and "Dentist" not in body
+    assert delete_audit(caplog) == [
+        f'audit action=event-delete user="alice" collection="{home.id}" item="e.ics"']
+
+
+@pytest.mark.parametrize("origin, at, location", [
+    ("agenda", "2026-10-01", "/agenda?start=2026-10-01"),
+    ("", "", "/calendar?month=2026-11"),  # the event's own month
+    ("https://evil.example", "2026-10-01", "/calendar?month=2026-11"),
+    ("agenda", "https://evil.example", "/calendar?month=2026-11"),
+])
+def test_delete_returns_only_to_a_view_of_this_app(app, origin, at, location):
+    c, client, home, before = saved_event(app, EVENT)
+    fields = delete_fields(c, home)
+    r = c.post("/event/delete", data={**fields, "from": origin, "at": at})
+    assert r.status_code == 302 and r.headers["Location"] == location
+    assert client.events(home, None, None) == []
+
+
+_CHANGE = ["SUMMARY:Moved", "RECURRENCE-ID:20261204T120000Z", "DTSTART:20261204T130000Z"]
+
+
+@pytest.mark.parametrize("events, series, editable", [
+    ([["SUMMARY:Weekly", "DTSTART:20261127T120000Z", "RRULE:FREQ=WEEKLY"], _CHANGE], True, True),
+    ([["SUMMARY:Twice", "DTSTART:20261127T120000Z", "RDATE:20261204T120000Z"]], True, True),
+    ([["SUMMARY:Once", "DTSTART:20261127T120000Z"], _CHANGE], True, True),
+    # Only a changed occurrence of a series, as after an invitation to that one.
+    ([_CHANGE], False, False),
+], ids=["series with a change", "extra date", "a change without a rule",
+        "only a changed occurrence"])
+def test_delete_says_when_every_occurrence_goes(app, events, series, editable):
+    c, client, home, before = saved_event(app, event_ics(*events))
+    month = c.get("/calendar?month=2026-12").data
+    page = c.get(event_href(month)).get_data(as_text=True)
+    assert (">Edit</a>" in page) is editable
+    link = html.unescape(re.search(r'<a class="danger" href="([^"]*)">Delete</a>', page).group(1))
+    confirm = c.get(link).get_data(as_text=True)
+    assert ("every occurrence is deleted" in confirm) is series
+    assert client.get_item(home, "e.ics") == before
+    assert c.post("/event/delete",
+                  data=form_fields(confirm, "/event/delete")).status_code == 302
+    assert client.events(home, None, None) == []
+
+
+def test_delete_shows_where_a_series_starts_and_that_attendees_are_not_told(app):
+    c, client, home, before = saved_event(app, event_ics(
+        ["SUMMARY:Planning", "DTSTART;VALUE=DATE:20261127", "RRULE:FREQ=WEEKLY"],
+        ["SUMMARY:Planning", "RECURRENCE-ID;VALUE=DATE:20261204",
+         "DTSTART;VALUE=DATE:20261205", "ATTENDEE:mailto:bob@example.com"]))
+    confirm = c.get(delete_url(home)).get_data(as_text=True)
+    assert "<dt>Series starts</dt><dd>Fri, Nov 27, 2026 \u00b7 all day</dd>" in confirm
+    assert "has attendees. No cancellation or reply is sent" in confirm
+
+
+def test_delete_page_escapes_the_event_and_calendar_names(app):
+    c = signed_in(app)
+    make_calendar(c, EVIL)
+    client = dav_for(app)
+    home, = client.list_collections()
+    client.put_item(home, "e.ics", event_ics(["SUMMARY:<x-evil>\"'&</style>",
+                                              "DTSTART:20261127T120000Z"]))
+    r = c.get(delete_url(home))
+    assert r.status_code == 200
+    assert_escaped(r.data, 3)  # the page's title, its heading and the calendar
+
+
+@pytest.mark.parametrize("when", ["before the post", "between its read and its write",
+                                  "deleted"])
+def test_delete_of_an_event_changed_on_a_device_is_409(app, monkeypatch, caplog, when):
+    c, client, home, before = saved_event(app, EVENT)
+    fields = delete_fields(c, home)
+    put = DavClient.put_item
+    device = before.replace("Dentist", "Device")
+    if when == "deleted":
+        client.delete_item(home, "e.ics", fields["etag"])
+    elif when == "before the post":
+        put(client, home, "e.ics", device, fields["etag"])
+    else:
+        read = DavClient.get_item_with_etag
+
+        def device_saves_after_the_read(self, coll, item):
+            found = read(self, coll, item)
+            monkeypatch.setattr(DavClient, "get_item_with_etag", read)  # only once
+            put(client, coll, item, device, found[1])
+            return found
+
+        monkeypatch.setattr(DavClient, "get_item_with_etag", device_saves_after_the_read)
+    r = c.post("/event/delete", data=fields)
+    assert r.status_code == 409 and b"Changed on another device" in r.data
+    if when == "deleted":
+        assert client.events(home, None, None) == []
+    else:
+        assert "Device" in client.get_item(home, "e.ics")
+    assert delete_audit(caplog) == []
+
+
+@pytest.mark.parametrize("target, status", [
+    ({"i": "../x"}, 404),
+    ({"i": ""}, 404),
+    ({"etag": ""}, 400),
+    ({"etag": "*"}, 400),
+    ({"c": "no-such-calendar"}, 404),
+    ({"c": "task list"}, 404),  # even an event that is stored there
+    ({"c": "address book"}, 404),
+    ({"i": "t.ics"}, 404),  # a task in a calendar
+])
+def test_delete_refuses_bad_targets(app, caplog, target, status):
+    c, client, home, before = saved_event(app, EVENT)
+    client.put_item(home, "t.ics", TODO)
+    make_calendar(c, "Chores", "tasks")
+    make_calendar(c, "People", "addressbook")
+    colls = client.list_collections()
+    lst, = [x for x in colls if x.tasks]
+    client.put_item(lst, "e.ics", EVENT)
+    fields = delete_fields(c, home)
+    ids = {"task list": lst.id, "address book": next(x.id for x in colls if x.contacts)}
+    bad = {**fields, **{k: ids.get(v, v) for k, v in target.items()}}
+    if bad["i"] == "t.ics":
+        bad["etag"] = client.get_item_with_etag(home, "t.ics")[1]
+    task = client.get_item(home, "t.ics")
+    assert c.post("/event/delete", data=bad).status_code == status
+    if status == 404:
+        assert c.get("/event/delete?" + urlencode(
+            {"c": bad["c"], "i": bad["i"]})).status_code == 404
+    assert client.get_item(home, "e.ics") == before == client.get_item(lst, "e.ics")
+    assert client.get_item(home, "t.ics") == task and delete_audit(caplog) == []
+    assert c.post("/event/delete", data=fields).status_code == 302  # the right target
+
+
+def test_task_list_event_page_has_no_delete_link(app):
+    c, client, home = calendar_of(app)
+    make_calendar(c, "Chores", "tasks")
+    lst, = [x for x in client.list_collections() if x.tasks]
+    for coll, offered in ((lst, False), (home, True)):  # the same event in each
+        client.put_item(coll, "e.ics", EVENT)
+        page = c.get("/event?" + urlencode({"c": coll.id, "i": "e.ics"})).get_data(as_text=True)
+        assert "Dentist" in page and (">Delete</a>" in page) is offered
+
+
+def test_delete_needs_sign_in(app):
+    c, client, home, before = saved_event(app, EVENT)
+    fields = delete_fields(c, home)
+    anonymous = app.test_client()
+    r = anonymous.get(delete_url(home))
+    assert r.status_code == 302 and r.headers["Location"] == "/"
+    with anonymous.session_transaction() as s:
+        s["csrf"] = "tok"  # past the CSRF check, still without a user
+    assert anonymous.post("/event/delete", data=fields).status_code == 401
+    assert client.get_item(home, "e.ics") == before
+
+
+def test_delete_cannot_reach_another_users_event(open_app, monkeypatch):
+    app = open_app  # Radicale would let bob delete alice's items: only the app stops him
+    with monkeypatch.context() as m:
+        m.setattr("uuid.uuid4", lambda: "alice-only")
+        _, alices, private, before = saved_event(app, EVENT)
+    bob, bobs, own = calendar_of(app, "bob")
+    bobs.put_item(own, "e.ics", EVENT)
+    fields = delete_fields(bob, own)
+    # The same text, so only the path tells them apart.
+    assert fields["etag"] == alices.get_item_with_etag(private, "e.ics")[1]
+
+    for cid, item in (("alice-only", "e.ics"), ("../alice/alice-only", "e.ics"),
+                      ("/alice/alice-only/", "e.ics"),
+                      (own.id, "../../alice/alice-only/e.ics")):
+        assert bob.get("/event/delete?" + urlencode({"c": cid, "i": item})).status_code == 404
+        r = bob.post("/event/delete", data={**fields, "c": cid, "i": item})
+        assert r.status_code == 404, (cid, item)
+    assert alices.get_item(private, "e.ics") == before
+    assert bob.post("/event/delete", data=fields).status_code == 302  # his own goes
+    assert bobs.events(own, None, None) == []
     assert alices.get_item(private, "e.ics") == before
 
 

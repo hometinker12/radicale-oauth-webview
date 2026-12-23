@@ -742,12 +742,15 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             abort(404)
         origin, at = request.args.get("from", ""), request.args.get("at", "")
         back, back_label = _back_url(origin, at, detail.start)
-        edit_url = None
-        if coll.events and detail.editable:
+        edit_url = delete_url = None
+        if coll.events:
             query: dict[str, Any] = _origin_args(origin, at)  # "from" can't be a keyword
-            edit_url = url_for("edit_event", c=coll.id, i=item, **query)
+            delete_url = url_for("confirm_delete_event", c=coll.id, i=item, **query)
+            if detail.editable:
+                edit_url = url_for("edit_event", c=coll.id, i=item, **query)
         return render_template("event.html", nav="calendar", e=detail, coll=coll,
                                back=back, back_label=back_label, edit_url=edit_url,
+                               delete_url=delete_url,
                                when_text=fmt_range(detail.start, detail.end, detail.all_day,
                                                    prefs().clock24))
 
@@ -883,6 +886,51 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
             flash("Event saved.")
         back, _ = _back_url(request.form.get("from", ""), request.form.get("at", ""),
                             current.start)
+        return redirect(back)
+
+    @app.get("/event/delete")
+    @login_required
+    def confirm_delete_event():
+        client = dav()
+        coll = collection_or_404(client, request.args.get("c", ""))
+        if not coll.events:
+            abort(404)
+        item = request.args.get("i", "")
+        try:
+            ics, etag = client.get_item_with_etag(coll, item)
+        except (ValueError, DavNotFound):
+            abort(404)
+        zone = tz()
+        with calview.expansion_turn():
+            detail = calview.event_detail(ics, zone)
+        if detail is None:
+            abort(404)
+        origin, at = request.args.get("from", ""), request.args.get("at", "")
+        back, back_label = _back_url(origin, at, detail.start)
+        return render_template("event_delete.html", nav="calendar", e=detail, coll=coll,
+                               item=item, etag=etag, origin=_origin_args(origin, at),
+                               back=back, back_label=back_label,
+                               when_text=fmt_range(detail.start, detail.end, detail.all_day,
+                                                   prefs().clock24))
+
+    @app.post("/event/delete")
+    @login_required
+    def delete_event():
+        client = dav()
+        coll = collection_or_404(client, request.form.get("c", ""))
+        if not coll.events:
+            abort(404)
+        item, ics, etag = _item_form(client, coll)
+        zone = tz()
+        with calview.expansion_turn():
+            detail = calview.event_detail(ics, zone)
+        if detail is None:
+            abort(404)
+        client.delete_item(coll, item, etag)  # refused if it changed since the read
+        audit("event-delete", user(), collection=coll.id, item=item)
+        flash("Event deleted.")
+        back, _ = _back_url(request.form.get("from", ""), request.form.get("at", ""),
+                            detail.start)
         return redirect(back)
 
     @app.get("/tasks")
