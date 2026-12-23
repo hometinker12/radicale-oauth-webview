@@ -22,6 +22,9 @@ All notable changes to this project are documented here. The format follows
   so that a request can't copy a quoted audit field into it.
 - Images are now also published for `linux/arm64`; releases up to 0.1.3 are `linux/amd64`
   only.
+- Released images now have a signed build attestation on GitHub, so you can check with
+  `gh attestation verify` that this repository's release workflow built the digest you
+  pin; see README.md.
 
 ### Changed
 - Revoking an app password in Settings now asks for confirmation first, on a page that

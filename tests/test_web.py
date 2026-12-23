@@ -989,6 +989,45 @@ def test_release_workflow_keeps_docker_hub_secrets_in_the_push_job():
     assert "needs.release.outputs.created" in docker["if"]
 
 
+def test_release_workflow_attests_the_digests_it_pushes():
+    # The attest job signs the digests the docker job pushed, and only when that job
+    # succeeded. Only it may sign, and it gets no other permission. README.md's command
+    # accepts only this workflow on main.
+    root = Path(__file__).parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    docker, attest = workflow["jobs"]["docker"], workflow["jobs"]["attest"]
+    images = docker["strategy"]["matrix"]["image"]
+    assert attest["strategy"]["matrix"]["image"] == images
+    assert attest["needs"] == "docker" and "if" not in attest
+    assert attest["permissions"] == {"id-token": "write", "attestations": "write"}
+    for name, job in workflow["jobs"].items():
+        if name != "attest":
+            permissions = job.get("permissions", workflow["permissions"])
+            # A string such as write-all would grant id-token too.
+            assert isinstance(permissions, dict) and "id-token" not in permissions, name
+    assert docker["outputs"] == {
+        f"digest-{image}": f"${{{{ steps.digest.outputs.digest-{image} }}}}" for image in images}
+    [push] = [step for step in docker["steps"]
+              if str(step.get("uses", "")).startswith("docker/build-push-action@")]
+    [digest] = [step for step in docker["steps"] if step.get("id") == "digest"]
+    assert digest["env"] == {"IMAGE": "${{ matrix.image }}",
+                             "DIGEST": f"${{{{ steps.{push['id']}.outputs.digest }}}}"}
+    assert digest["run"] == 'echo "digest-$IMAGE=$DIGEST" >> "$GITHUB_OUTPUT"'
+    check, step = attest["steps"]
+    assert check["env"] == {"DIGEST": step["with"]["subject-digest"]}
+    assert "exit 1" in check["run"]
+    assert re.match(r"actions/attest@[0-9a-f]{40}$", step["uses"])
+    assert step["with"] == {
+        "subject-name": "docker.io/${{ env.IMAGE_PREFIX }}-${{ matrix.image }}",
+        "subject-digest": "${{ needs.docker.outputs[format('digest-{0}', matrix.image)] }}"}
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    repo = "hometinker12/radicale-oauth-webview"
+    assert (f"gh attestation verify oci://docker.io/<image>@sha256:<digest> \\\n"
+            f"  --repo {repo} \\\n"
+            f"  --signer-workflow {repo}/.github/workflows/release.yml \\\n"
+            f"  --source-ref refs/heads/main\n") in readme
+
+
 def test_dependabot_leaves_dateutil_major_updates_alone():
     # pyproject.toml caps python-dateutil below 3 for calview's recurrence guard.
     root = Path(__file__).parent.parent

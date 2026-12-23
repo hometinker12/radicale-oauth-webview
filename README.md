@@ -485,14 +485,32 @@ which asks Docker Hub, or, for an image you have pulled from it, with
 you built locally). Docker pulls by digest and ignores the tag, so copy the digest of the
 tag you mean. For a release after 0.1.3 it is the digest of the multi-platform index, so
 it pins both `linux/amd64` and `linux/arm64`. The digest pins what Docker Hub served when
-you looked it up; it doesn't prove who pushed it. Run `docker compose pull` before the
-first `docker compose up -d`, so that a digest that can't be pulled (a typo, or a host the
-release has no image for) fails there, and then check that each image is the release you
-checked out:
+you looked it up; it doesn't prove who built it (see the check below). Run
+`docker compose pull` before the first `docker compose up -d`, so that a digest that
+can't be pulled (a typo, or a host the release has no image for) fails there, and then
+check that each image is the release you checked out:
 `docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' <image>@sha256:<digest>`
 must print that version. To update, check out the new tag, replace the version and both
 digests, and run `docker compose pull && docker compose up -d`. A pinned digest gets no
 security fixes until you change it.
+
+Releases after 0.1.3 are signed on GitHub when they are built. To check that an image was
+built by this repository's release workflow on `main`, without trusting Docker Hub, use the
+[GitHub CLI](https://cli.github.com/), signed in with `gh auth login`. `<image>` is
+`hometinker12/radicale-oauth-webview-radicale` or `hometinker12/radicale-oauth-webview-web`:
+
+```sh
+gh attestation verify oci://docker.io/<image>@sha256:<digest> \
+  --repo hometinker12/radicale-oauth-webview \
+  --signer-workflow hometinker12/radicale-oauth-webview/.github/workflows/release.yml \
+  --source-ref refs/heads/main
+```
+
+Use the digest you pin; it must be the one `imagetools inspect` prints for the tag. The
+check fails for 0.1.3 and earlier, and for images you built yourself. It shows where the
+image was built, not that it has no vulnerabilities. The commit it names is the latest on
+`main` when the release ran, which can be newer than the one the image was built from, so
+don't add `--source-digest`; the release's tag names the commit that was built.
 
 Observed with Docker Compose v5.7.0: `docker compose build` and `--build` fail with
 "build tag cannot contain a digest" while an override has a digest, and plain

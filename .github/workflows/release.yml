@@ -3,7 +3,8 @@ name: Release
 # Runs after CI succeeds for a push to main (that is, after a pull request is merged).
 # Creates a GitHub release for the version in src/radicale_oauth_webview/__init__.py
 # unless that release already exists, then builds both images and pushes them to
-# Docker Hub. Bump the version (and VERSION.md) in the pull request to cut a release.
+# Docker Hub, and signs a build attestation for each pushed digest. Bump the version
+# (and VERSION.md) in the pull request to cut a release.
 #
 # Keep DOCKERHUB_USERNAME and DOCKERHUB_TOKEN in the "dockerhub" environment, limited
 # to the main branch, and protect main too (a ruleset that requires a pull request and
@@ -120,6 +121,10 @@ jobs:
     strategy:
       matrix:
         image: [radicale, web]
+    # Each matrix job sets only its own image's digest.
+    outputs:
+      digest-radicale: ${{ steps.digest.outputs.digest-radicale }}
+      digest-web: ${{ steps.digest.outputs.digest-web }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -157,7 +162,8 @@ jobs:
       - name: Build date
         id: date
         run: echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
@@ -176,3 +182,40 @@ jobs:
           # so a poisoned layer there must not reach the pushed images. no-cache also
           # skips any local cache.
           no-cache: true
+      - name: Pass the digest to the attest job
+        id: digest
+        env:
+          IMAGE: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "digest-$IMAGE=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  # Signs a statement that this workflow built each pushed digest and stores it on
+  # GitHub, so operators can check an image without trusting Docker Hub (see README.md).
+  # A job of its own, so that "Re-run failed jobs" after a signing failure doesn't push
+  # the images again (Docker Hub refuses that when version tags are immutable), and so
+  # that the docker job can't sign and this one doesn't see the Docker Hub token.
+  # The attestation names main's latest commit when this run started, which can be newer
+  # than head_sha, the commit the images are built from.
+  attest:
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        image: [radicale, web]
+    steps:
+      # Without a digest the action would look for other files to sign.
+      - name: Check the digest
+        env:
+          DIGEST: ${{ needs.docker.outputs[format('digest-{0}', matrix.image)] }}
+        run: |
+          if ! printf '%s\n' "$DIGEST" | grep -qxE 'sha256:[0-9a-f]{64}'; then
+            echo "No digest from the docker job: '$DIGEST'" >&2
+            exit 1
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ env.IMAGE_PREFIX }}-${{ matrix.image }}
+          subject-digest: ${{ needs.docker.outputs[format('digest-{0}', matrix.image)] }}
