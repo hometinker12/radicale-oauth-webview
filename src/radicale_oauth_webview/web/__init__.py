@@ -613,8 +613,11 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         needs_more = (app.config["USERNAME_CLAIM"] not in claims or
                       (app.config["ALLOWED_GROUPS"] and app.config["GROUPS_CLAIM"] not in claims))
         if needs_more:
+            # Authlib 1.10 and later compare the subjects too, but raise. Leave out the ID
+            # token's claims, so that only the check below does it, on every version.
+            bearer = {k: v for k, v in token.items() if k != "userinfo"}
             try:
-                info = oidc().userinfo(token=token)
+                info = oidc().userinfo(token=bearer)
             except requests.Timeout as e:
                 return idp_timeout_page(e)
             # OIDC Core 5.3.2: a UserInfo response about anyone other than the

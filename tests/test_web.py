@@ -733,6 +733,45 @@ def test_callback_checks_userinfo_subject_when_asking_for_groups(app, monkeypatc
         assert app.test_store.session_key("bob") is None
 
 
+def test_userinfo_about_another_user_is_refused_with_authlibs_own_client(app, monkeypatch, caplog):
+    # Only the token is made up: Authlib itself fetches UserInfo, and may check it too.
+    asked = []
+
+    class UserInfo(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.headers["Authorization"])
+            body = json.dumps({"sub": "s-2", "preferred_username": "bob"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), UserInfo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = app.extensions["oidc_client"]
+        client.server_metadata.update({
+            "_loaded_at": time.time(),
+            "userinfo_endpoint": f"http://127.0.0.1:{server.server_port}/userinfo"})
+        monkeypatch.setattr(client, "authorize_access_token", lambda: {
+            "access_token": "at", "token_type": "Bearer", "userinfo": {"sub": "s-1"}})
+        c = app.test_client()
+        r = c.get("/callback")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert asked == ["Bearer at"]
+    assert r.status_code == 403 and b"couldn&#39;t be verified" in r.data
+    assert "UserInfo subject doesn't match the ID token's" in caplog.text
+    with c.session_transaction() as s:
+        assert "user" not in s
+    assert app.test_store.session_key("bob") is None
+
+
 def test_callback_denies_unmapped_user(app, monkeypatch):
     monkeypatch.setattr(app.extensions["oidc_client"], "authorize_access_token",
                         lambda: {"userinfo": {"preferred_username": "../evil"}})

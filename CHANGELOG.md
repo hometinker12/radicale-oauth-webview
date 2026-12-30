@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
   provider's own issuer differed only by a trailing slash, or when the client secret had a
   character such as `+` or `/` and the provider doesn't URL-decode it. Both work again. The
   images up to 0.2.1 have an older Authlib and were not affected.
+- With Authlib 1.10.0 or later, a sign-in where UserInfo names another user than the ID
+  token, or none, was refused with a server error instead of the page that explains it,
+  and without the warning in the log. The images up to 0.2.1 were not affected.
 
 ## [0.2.1] - 2026-12-30
 
