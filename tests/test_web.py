@@ -267,6 +267,56 @@ def silent_idp():
         conn.close()
 
 
+@pytest.mark.parametrize("configured, issuer", [
+    ("/o/cal/", "/o/cal/"), ("/o/cal", "/o/cal/"), ("/o/cal/", "/o/cal"), ("/o/cal", "/o/cal")])
+def test_sign_in_with_a_provider_over_http(radicale_server, configured, issuer):
+    # The issuers may differ by a trailing slash, and the secret is sent as it is.
+    sent = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def answer(self, data):
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.answer({
+                "/o/cal/.well-known/openid-configuration": {
+                    "issuer": base + issuer, "authorization_endpoint": base + "/authorize",
+                    "token_endpoint": base + "/token", "userinfo_endpoint": base + "/userinfo"},
+                "/userinfo": {"sub": "1", "preferred_username": "alice"},
+            }[self.path])
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            sent.append(self.headers["Authorization"])
+            self.answer({"access_token": "at", "token_type": "Bearer"})
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    base = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        c = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],
+                        "RADICALE_INTERNAL_URL": radicale_server["url"],
+                        "SERVICE_SECRET": radicale_server["secret"],
+                        "OIDC_ISSUER": base + configured,
+                        "OIDC_CLIENT_SECRET": "a+b/c%2B="}).test_client()
+        state = re.search(r"state=([^&]+)", c.get("/login").headers["Location"]).group(1)
+        assert c.get(f"/callback?code=abc&state={state}").status_code == 302
+        with c.session_transaction() as s:
+            assert s["user"] == "alice"
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sent == ["Basic " + base64.b64encode(b"calendar:a+b/c%2B=").decode()]
+
+
 def silent_idp_app(radicale_server, monkeypatch, base, loaded):
     monkeypatch.setattr(web, "IDP_TIMEOUT", 0.5)
     app = create_app({**BASE_CFG, "DB_PATH": radicale_server["db"],

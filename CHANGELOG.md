@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- With Authlib 1.10.0 or later, signing in failed when `OIDC_ISSUER` and the identity
+  provider's own issuer differed only by a trailing slash, or when the client secret had a
+  character such as `+` or `/` and the provider doesn't URL-decode it. Both work again. The
+  images up to 0.2.1 have an older Authlib and were not affected.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

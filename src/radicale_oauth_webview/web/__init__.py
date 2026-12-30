@@ -377,6 +377,16 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
         client_id=app.config["OIDC_CLIENT_ID"],
         client_secret=app.config["OIDC_CLIENT_SECRET"] or None,
         server_metadata_url=issuer + "/.well-known/openid-configuration",
+        # Without this, Authlib 1.10 and later take the issuer from
+        # app.config["OIDC_ISSUER"] and refuse a provider whose issuer differs from it
+        # only by a trailing slash. With None they check that the metadata URL is built
+        # from the provider's issuer, which allows for the slash.
+        issuer=None,
+        # Those versions also URL-encode the client ID and secret in the token request, so
+        # a provider that doesn't decode them refuses a secret with a character such as +
+        # or /. Off, as before 1.10; a provider that does decode them can't take a secret
+        # with % or +.
+        encode_client_credentials=False,
         # default_timeout reaches every request Authlib makes to the identity
         # provider: metadata, JWKS, token exchange and UserInfo.
         client_kwargs={"scope": app.config["OIDC_SCOPES"], "code_challenge_method": "S256",
