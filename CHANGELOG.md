@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Breaking** for some identity providers: the web image updates Authlib to 1.10.0, which
+  checks more at sign-in. Sign-in now fails with a server error when:
+  - the issuer your provider reports in its `/.well-known/openid-configuration` differs
+    from `OIDC_ISSUER` by more than a trailing slash. Set `OIDC_ISSUER` to the reported
+    issuer if the provider also serves that document under it. Otherwise change the issuer
+    at the provider: in Authentik, keep `OIDC_ISSUER` and set the provider's issuer mode
+    to a different issuer for each provider, based on the application slug (the default).
+  - the ID token's `aud` doesn't contain `OIDC_CLIENT_ID`, even if its `azp` does. Have the
+    provider include the client ID in the audience.
+  - the provider doesn't list its ID token signing algorithms and uses another than RS256.
+    Have it sign with RS256, or list its algorithm in that document's
+    `id_token_signing_alg_values_supported`.
+
 ### Fixed
 - With Authlib 1.10.0 or later, signing in failed when `OIDC_ISSUER` and the identity
   provider's own issuer differed only by a trailing slash, or when the client secret had a

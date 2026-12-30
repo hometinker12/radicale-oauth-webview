@@ -5,6 +5,7 @@ Configuration (environment variables):
   WEB_SECRET_KEY                   required, 32+ characters, signs session cookies
   RADICALE_APPPASS_SERVICE_SECRET  required, shared with the Radicale plugin
   OIDC_ISSUER                      required, e.g. https://auth.example.com/application/o/calendar/
+                                   (the issuer the provider reports, apart from a trailing slash)
   OIDC_CLIENT_ID                   required
   OIDC_CLIENT_SECRET               required for confidential clients
   OIDC_USERNAME_CLAIM              default: preferred_username
