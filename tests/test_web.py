@@ -99,6 +99,19 @@ def test_short_secret_key_from_environment_is_refused(tmp_path, monkeypatch):
     assert create_app().secret_key == "k" * 40
 
 
+def test_secret_key_that_is_not_utf8_is_refused(tmp_path):
+    cfg = {**BASE_CFG, "DB_PATH": str(tmp_path / "a.db"),
+           "RADICALE_INTERNAL_URL": "http://192.0.2.1:5232"}
+    with pytest.raises(RuntimeError, match="WEB_SECRET_KEY must be valid UTF-8"):
+        create_app({**cfg, "SECRET_KEY": "k" * 40 + "\udc80"})
+    # A key outside ASCII still signs a session cookie.
+    c = create_app({**cfg, "SECRET_KEY": "\u00e9" * 40}).test_client()
+    with c.session_transaction() as s:
+        s["csrf"] = "tok"
+    with c.session_transaction() as s:
+        assert s["csrf"] == "tok"
+
+
 def test_service_secret_that_is_not_utf8_is_refused(tmp_path):
     cfg = {**BASE_CFG, "DB_PATH": str(tmp_path / "a.db"),
            "RADICALE_INTERNAL_URL": "http://192.0.2.1:5232"}

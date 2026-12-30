@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The web app refuses to start, with a clear error, when `WEB_SECRET_KEY` is not valid
+  UTF-8. Before, it started and then answered every request, `/healthz` included, with a
+  server error.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
