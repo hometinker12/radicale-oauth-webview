@@ -31,7 +31,7 @@ def secret_from_env() -> Optional[str]:
 
 def encodes_as_utf8(text: str) -> bool:
     """Whether `text` encodes as UTF-8, which hashing it in store.digest,
-    service_password and verify needs. A lone surrogate does not."""
+    service_password and verify, and Flask's session signing, need. A lone surrogate does not."""
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:

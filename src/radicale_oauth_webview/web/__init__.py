@@ -340,6 +340,9 @@ def create_app(test_config: Optional[dict] = None) -> Flask:
     app.config.update(config_from_env() if test_config is None else test_config)
     if len(app.config["SECRET_KEY"]) < MIN_SECRET_KEY_LEN:
         raise RuntimeError(f"WEB_SECRET_KEY must be at least {MIN_SECRET_KEY_LEN} characters")
+    # Flask encodes the key on every request, to sign and read session cookies.
+    if not service.encodes_as_utf8(app.config["SECRET_KEY"]):
+        raise RuntimeError("WEB_SECRET_KEY must be valid UTF-8")
     if len(app.config["SERVICE_SECRET"]) < service.MIN_SECRET_LEN:
         raise RuntimeError("RADICALE_APPPASS_SERVICE_SECRET is too short")
     service.check_encodes_as_utf8(app.config["SERVICE_SECRET"])
