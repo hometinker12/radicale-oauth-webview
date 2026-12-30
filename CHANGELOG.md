@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Fixed
 - The web app refuses to start, with a clear error, when `WEB_SECRET_KEY` is not valid
   UTF-8. Before, it started and then answered every request, `/healthz` included, with a
@@ -418,7 +420,8 @@ All notable changes to this project are documented here. The format follows
   useless without the PKCE verifier, which is kept in the user's signed session
   cookie and not in the log, but they shouldn't be kept.
 
-[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hometinker12/radicale-oauth-webview/compare/v0.1.1...v0.1.2
